@@ -12,6 +12,7 @@ import pytest
 from app.connectors.base import ConnectorError
 from app.connectors.catalog import get_builtin
 from app.connectors.rss import MAX_BYTES, FeedEntry, RssConnector, _public_ip, configured_feeds, fetch_feed, parse_feed
+from app.services.tools import CONNECTOR_ERRORS
 
 
 def test_rss_and_atom_preserve_sources_dates_and_safe_summaries() -> None:
@@ -82,6 +83,23 @@ async def test_dns_private_targets_are_blocked(monkeypatch: pytest.MonkeyPatch) 
         await _public_ip("example.com")
 
 
+async def test_rss_non_public_dns_reports_network_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    """公开源解析为代理虚拟地址时，健康检查和问答都应提示检查 DNS。"""
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "getaddrinfo",
+        AsyncMock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.1", 443))]),
+    )
+    connector = RssConnector({"feeds": ["https://example.com/rss"]})
+    health = await connector.check_health()
+    assert (health.status, health.auth_status) == ("degraded", "not_required")
+    assert health.error_code == "rss_non_public_address"
+    assert "DNS" in health.message and "账号" not in health.message
+    with pytest.raises(ConnectorError) as caught:
+        await connector.call("recent", {})
+    assert caught.value.code == health.error_code
+    assert "DNS" in CONNECTOR_ERRORS[caught.value.code][1]
+
+
 async def test_download_pins_dns_and_rechecks_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
     """请求只连已验证的 IP，保留 TLS 域名，重定向到本机在第二跳被拦截。"""
     real_client = httpx.AsyncClient
@@ -93,7 +111,7 @@ async def test_download_pins_dns_and_rechecks_redirects(monkeypatch: pytest.Monk
 
     client = real_client(transport=httpx.MockTransport(serve))
     monkeypatch.setattr("app.connectors.rss.httpx.AsyncClient", lambda **kwargs: client)
-    resolver = AsyncMock(side_effect=["8.8.8.8", ConnectorError("permission_denied", "private address")])
+    resolver = AsyncMock(side_effect=["8.8.8.8", ConnectorError("rss_non_public_address", "private address")])
     monkeypatch.setattr("app.connectors.rss._public_ip", resolver)
     with pytest.raises(ConnectorError, match="private"):
         await fetch_feed("https://example.com/rss")

@@ -22,6 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.capabilities.spec import ToolContext, ToolSpec
 from app.connectors.base import (
+    RSS_NON_PUBLIC_ADDRESS,
+    RSS_NON_PUBLIC_MESSAGE,
     ConfigField,
     ConnectorError,
     ConnectorKind,
@@ -240,8 +242,10 @@ async def _public_ip(host: str) -> str:
     except OSError as exc:
         raise ConnectorError("network_error", "订阅源域名解析失败") from exc
     ips = [str(item[4][0]) for item in addresses]
-    if not ips or any(not ipaddress.ip_address(ip).is_global for ip in ips):
-        raise ConnectorError("permission_denied", "RSS 订阅仅允许访问公网地址")
+    if not ips:
+        raise ConnectorError("network_error", "订阅源域名未解析到 IP 地址")
+    if any(not ipaddress.ip_address(ip).is_global for ip in ips):
+        raise ConnectorError(RSS_NON_PUBLIC_ADDRESS, RSS_NON_PUBLIC_MESSAGE)
     return ips[0]
 
 

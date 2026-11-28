@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.capabilities.registry import ToolRegistry, build_default_registry
 from app.capabilities.spec import AgentAssembly, ToolContext, ToolSpec
-from app.connectors.base import ConnectorError
+from app.connectors.base import RSS_NON_PUBLIC_ADDRESS, RSS_NON_PUBLIC_MESSAGE, ConnectorError
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.models.agent import WorkspaceToolPolicy
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 ACCESS_CODES = ("ACCESS_REVOKED", "WORKSPACE_ACCESS_DENIED", "WORKSPACE_ARCHIVED")
 CONNECTOR_ERRORS = {
+    RSS_NON_PUBLIC_ADDRESS: ("CONNECTOR_NETWORK_ERROR", RSS_NON_PUBLIC_MESSAGE),
     "not_logged_in": ("CONNECTOR_NOT_LOGGED_IN", "连接器账号未登录，请在连接器页面完成账号授权后重试"),
     "permission_denied": ("CONNECTOR_PERMISSION_DENIED", "连接器账号没有访问权限，请检查账号授权范围"),
     "timeout": ("TOOL_TIMEOUT", "连接器请求超时，请稍后重试"),
@@ -51,6 +52,7 @@ CONNECTOR_ERRORS = {
     "upstream_error": ("CONNECTOR_UPSTREAM_ERROR", "上游服务未能完成请求"),
 }
 CONNECTOR_PHASES = {
+    RSS_NON_PUBLIC_ADDRESS: "transport",
     "invalid_arguments": "request_validation",
     "invalid_output": "response_validation",
     "not_logged_in": "auth",

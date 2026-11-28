@@ -20,6 +20,8 @@ ConnectorAuthStatus = Literal["unknown", "authorized", "required", "not_required
 RiskLevelName = Literal["read", "write", "delete", "external"]
 ApprovalModeName = Literal["never", "always"]
 ConfigFieldType = Literal["text", "secret", "number", "boolean", "select", "json"]
+RSS_NON_PUBLIC_ADDRESS = "rss_non_public_address"
+RSS_NON_PUBLIC_MESSAGE = "RSS 订阅地址解析结果包含非公网 IP。请检查订阅地址和部署环境的 DNS 或代理设置，再重新检查。"
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,10 @@ def health_failure(code: str) -> ConnectorStatusInfo:
     Returns:
         可保存和公开的健康结果。
     """
+    if code == RSS_NON_PUBLIC_ADDRESS:
+        return ConnectorStatusInfo(
+            status="degraded", auth_status="not_required", error_code=code, message=RSS_NON_PUBLIC_MESSAGE,
+        )
     if code in {"not_logged_in", "auth_failed", "missing_api_key"}:
         return ConnectorStatusInfo(
             status="error",
