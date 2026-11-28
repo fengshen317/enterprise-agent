@@ -33,10 +33,13 @@ from app.connectors.base import (
     health_exception,
     make_tool_key,
 )
+from app.connectors.rss_sources import RSS_SOURCE_PRESETS
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_ENTRIES = 200
 FEED_TIMEOUT = 8
+FAKE_IP_RANGE = ipaddress.IPv4Network("198.18.0.0/15")
+PRESET_HOSTS = frozenset(httpx.URL(source["url"]).host for source in RSS_SOURCE_PRESETS if source["url"])
 ATOM = "{http://www.w3.org/2005/Atom}"
 XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
 
@@ -235,21 +238,50 @@ def parse_feed(data: bytes, base_url: str) -> list[FeedEntry]:
     return result
 
 
-async def _public_ip(host: str) -> str:
-    """验证所有 DNS 结果，并返回实际连接的公网 IP，避免二次解析改变目标。"""
+@dataclass(frozen=True)
+class FeedRead:
+    """一起缓存解析结果和本次实际使用的解析路径。"""
+
+    entries: list[FeedEntry]
+    recovered_fake_ip: bool = False
+
+
+async def _preset_public_ipv4(host: str) -> str:
+    """用固定 HTTPS 解析端点查询预置域名，防止客户端输入改变查询目标。"""
+    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=FEED_TIMEOUT) as client:
+        response = await client.get("https://8.8.8.8/resolve", params={"name": host, "type": "A"})
+        response.raise_for_status()
+    try:
+        body = response.json()
+        if body["Status"] != 0 or body.get("TC"):
+            raise ValueError
+        ips = [ipaddress.IPv4Address(record["data"]) for record in body["Answer"] if record["type"] == 1]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ConnectorError("network_error", "公开订阅域名未返回有效的 A 记录") from exc
+    if not ips:
+        raise ConnectorError("network_error", "公开订阅域名未返回 A 记录")
+    if any(not ip.is_global or ip.is_multicast for ip in ips):
+        raise ConnectorError(RSS_NON_PUBLIC_ADDRESS, RSS_NON_PUBLIC_MESSAGE)
+    return str(ips[0])
+
+
+async def _public_ip(host: str) -> tuple[str, bool]:
+    """返回已验证的连接地址和 Fake-IP 恢复标记，供逐源结果核实。"""
     try:
         addresses = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ConnectorError("network_error", "订阅源域名解析失败") from exc
-    ips = [str(item[4][0]) for item in addresses]
+    ips = [ipaddress.ip_address(str(item[4][0])) for item in addresses]
     if not ips:
         raise ConnectorError("network_error", "订阅源域名未解析到 IP 地址")
-    if any(not ipaddress.ip_address(ip).is_global for ip in ips):
+    if host in PRESET_HOSTS and all(ip in FAKE_IP_RANGE for ip in ips):
+        return await _preset_public_ipv4(host), True
+    if any(not ip.is_global or ip.is_multicast for ip in ips):
         raise ConnectorError(RSS_NON_PUBLIC_ADDRESS, RSS_NON_PUBLIC_MESSAGE)
-    return ips[0]
+    return str(ips[0]), False
 
 
-async def fetch_feed(url: str) -> list[FeedEntry]:
+async def fetch_feed(url: str) -> FeedRead:
     """读取订阅，每跳都连接已校验的公网 IP。
 
     Args:
@@ -262,6 +294,7 @@ async def fetch_feed(url: str) -> list[FeedEntry]:
         ConnectorError: 请求超时、网络失败、目标不公开或内容格式异常。
     """
     current = feed_url(url)
+    recovered_fake_ip = False
     try:
         async with (
             asyncio.timeout(FEED_TIMEOUT),
@@ -274,7 +307,8 @@ async def fetch_feed(url: str) -> list[FeedEntry]:
             ) as client,
         ):
             for _ in range(4):
-                ip = await _public_ip(current.host)
+                ip, recovered = await _public_ip(current.host)
+                recovered_fake_ip = recovered_fake_ip or recovered
                 target = current.copy_with(host=ip)
                 # TLS 仍校验原域名证书，HTTP Host 保留订阅域名。
                 async with client.stream(
@@ -295,7 +329,7 @@ async def fetch_feed(url: str) -> list[FeedEntry]:
                         content.extend(chunk)
                         if len(content) > MAX_BYTES:
                             raise ConnectorError("invalid_output", "RSS 响应超过 2 MiB")
-                    return parse_feed(bytes(content), str(current))
+                    return FeedRead(parse_feed(bytes(content), str(current)), recovered_fake_ip)
         raise ConnectorError("invalid_output", "RSS 订阅重定向过多")
     except (TimeoutError, httpx.TimeoutException) as exc:
         raise ConnectorError("timeout", "订阅源响应超时") from exc
@@ -312,7 +346,7 @@ class RssConnector:
     def __init__(self, config: dict[str, object]) -> None:
         """保存共享订阅配置，缓存只保留本实例最近五分钟的解析结果。"""
         self._config = config
-        self._cache: dict[str, tuple[float, list[FeedEntry]]] = {}
+        self._cache: dict[str, tuple[float, FeedRead]] = {}
         self._lock = asyncio.Lock()
 
     def config_fields(self) -> tuple[ConfigField, ...]:
@@ -375,10 +409,12 @@ class RssConnector:
 
         def audit(arguments: BaseModel, result: object) -> dict[str, object]:
             data = result if isinstance(result, dict) else {}
+            feeds = data.get("feeds", [])
             return {
                 "hours": arguments.model_dump().get("hours"),
                 "status": data.get("status"),
                 "returned_count": data.get("returned_count"),
+                "recovered_fake_ip_feeds": sum(row.get("recovered_fake_ip") is True for row in feeds),
             }
 
         return [
@@ -421,18 +457,18 @@ class RssConnector:
         urls = configured_feeds(self._config)
         semaphore = asyncio.Semaphore(5)
 
-        async def load(url: str) -> tuple[str, list[FeedEntry], str | None]:
+        async def load(url: str) -> tuple[str, FeedRead, str | None]:
             """有界并发抓取单个源，失败不写入缓存。"""
             async with semaphore:
                 cached = self._cache.get(url)
                 if cached is not None and monotonic() - cached[0] < 300:
                     return url, cached[1], None
                 try:
-                    entries = await fetch_feed(url)
+                    read = await fetch_feed(url)
                 except ConnectorError as exc:
-                    return url, [], exc.code
-                self._cache[url] = (monotonic(), entries)
-                return url, entries, None
+                    return url, FeedRead([]), exc.code
+                self._cache[url] = (monotonic(), read)
+                return url, read, None
 
         async with self._lock:
             feeds = await asyncio.gather(*(load(url) for url in urls))
@@ -441,12 +477,14 @@ class RssConnector:
         items: dict[str, FeedEntry] = {}
         undated = 0
         reports: list[dict[str, object]] = []
-        for url, entries, error in feeds:
+        for url, read, error in feeds:
+            entries = read.entries
             reports.append(
                 {
                     "url": url,
                     "status": "failed" if error else "ok",
                     "error_code": error,
+                    "recovered_fake_ip": read.recovered_fake_ip,
                     "parsed_count": len(entries),
                     "entry_limit_reached": len(entries) >= MAX_ENTRIES,
                 }

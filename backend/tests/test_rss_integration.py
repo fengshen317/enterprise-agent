@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import delete, select
 
-from app.connectors.rss import FeedEntry
+from app.connectors.rss import FeedEntry, FeedRead
 from app.connectors.rss_sources import RSS_SOURCE_PRESETS
 from app.models.connector import Connector
 from app.models.identity import Workspace
@@ -42,7 +42,7 @@ async def test_rss_install_configure_call_and_restart(
         datetime.now(UTC).isoformat(),
         "pubDate",
     )
-    monkeypatch.setattr("app.connectors.rss.fetch_feed", AsyncMock(return_value=[entry]))
+    monkeypatch.setattr("app.connectors.rss.fetch_feed", AsyncMock(return_value=FeedRead([entry])))
     try:
         presets = await client.get("/api/connectors/rss/sources")
         assert presets.status_code == 200 and len(presets.json()) == len(RSS_SOURCE_PRESETS)
@@ -91,12 +91,12 @@ async def test_rss_install_configure_call_and_restart(
             audit = await session.scalar(select(ToolCall).where(ToolCall.run_id == snapshot.run.id))
             assert audit is not None and audit.status == "completed" and audit.tool_name == "rss__recent"
 
-        async def partially_available(url: str) -> list[FeedEntry]:
+        async def partially_available(url: str) -> FeedRead:
             if "broken" in url:
                 from app.connectors.base import ConnectorError
 
                 raise ConnectorError("timeout", "timeout")
-            return [entry]
+            return FeedRead([entry])
 
         monkeypatch.setattr("app.connectors.rss.fetch_feed", partially_available)
         partial = await client.put(

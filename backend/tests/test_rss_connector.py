@@ -11,7 +11,16 @@ import pytest
 
 from app.connectors.base import ConnectorError
 from app.connectors.catalog import get_builtin
-from app.connectors.rss import MAX_BYTES, FeedEntry, RssConnector, _public_ip, configured_feeds, fetch_feed, parse_feed
+from app.connectors.rss import (
+    MAX_BYTES,
+    FeedEntry,
+    FeedRead,
+    RssConnector,
+    _public_ip,
+    configured_feeds,
+    fetch_feed,
+    parse_feed,
+)
 from app.services.tools import CONNECTOR_ERRORS
 
 
@@ -86,7 +95,8 @@ async def test_dns_private_targets_are_blocked(monkeypatch: pytest.MonkeyPatch) 
 async def test_rss_non_public_dns_reports_network_action(monkeypatch: pytest.MonkeyPatch) -> None:
     """公开源解析为代理虚拟地址时，健康检查和问答都应提示检查 DNS。"""
     monkeypatch.setattr(
-        asyncio.get_running_loop(), "getaddrinfo",
+        asyncio.get_running_loop(),
+        "getaddrinfo",
         AsyncMock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.1", 443))]),
     )
     connector = RssConnector({"feeds": ["https://example.com/rss"]})
@@ -100,6 +110,63 @@ async def test_rss_non_public_dns_reports_network_action(monkeypatch: pytest.Mon
     assert "DNS" in CONNECTOR_ERRORS[caught.value.code][1]
 
 
+@pytest.mark.parametrize("extra", [None, "10.0.0.1", "8.8.8.8"])
+async def test_only_exclusively_fake_preset_answers_use_public_dns(
+    monkeypatch: pytest.MonkeyPatch, extra: str | None
+) -> None:
+    """预置域名只有在全部 DNS 应答为 Fake-IP 时才复核公网记录。"""
+    addresses = ["198.18.1.2"] + ([extra] if extra else [])
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "getaddrinfo",
+        AsyncMock(
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)) for ip in addresses],
+        ),
+    )
+    fallback = AsyncMock(return_value="8.8.4.4")
+    monkeypatch.setattr("app.connectors.rss._preset_public_ipv4", fallback)
+    if extra:
+        with pytest.raises(ConnectorError, match="公网"):
+            await _public_ip("github.com")
+        fallback.assert_not_awaited()
+    else:
+        assert await _public_ip("github.com") == ("8.8.4.4", True)
+        fallback.assert_awaited_once_with("github.com")
+
+
+@pytest.mark.parametrize("ip", ["8.8.4.4", "127.0.0.1", "198.18.0.1", "bad-record"])
+async def test_preset_public_dns_validates_before_fetch(monkeypatch: pytest.MonkeyPatch, ip: str) -> None:
+    """公网复核也要验证全部地址，并以原域名校验证书。"""
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "getaddrinfo",
+        AsyncMock(
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.1.2", 443))],
+        ),
+    )
+    requests = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        """用独立 DNS 与订阅应答断言真实请求目标。"""
+        requests.append(request)
+        if request.url.path == "/resolve":
+            assert request.url.host == "8.8.8.8" and request.url.params["name"] == "github.com"
+            return httpx.Response(200, json={"Status": 0, "Answer": [{"type": 1, "data": ip}]})
+        assert request.url.host == ip and request.extensions["sni_hostname"] == "github.com"
+        return httpx.Response(200, content=b"<rss><channel><title>RSS</title></channel></rss>")
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "app.connectors.rss.httpx.AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(serve))
+    )
+    if ip == "8.8.4.4":
+        assert await fetch_feed("https://github.com/a/b/releases.atom") == FeedRead([], True)
+    else:
+        with pytest.raises(ConnectorError):
+            await fetch_feed("https://github.com/a/b/releases.atom")
+        assert len(requests) == 1
+
+
 async def test_download_pins_dns_and_rechecks_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
     """请求只连已验证的 IP，保留 TLS 域名，重定向到本机在第二跳被拦截。"""
     real_client = httpx.AsyncClient
@@ -111,7 +178,7 @@ async def test_download_pins_dns_and_rechecks_redirects(monkeypatch: pytest.Monk
 
     client = real_client(transport=httpx.MockTransport(serve))
     monkeypatch.setattr("app.connectors.rss.httpx.AsyncClient", lambda **kwargs: client)
-    resolver = AsyncMock(side_effect=["8.8.8.8", ConnectorError("rss_non_public_address", "private address")])
+    resolver = AsyncMock(side_effect=[("8.8.8.8", False), ConnectorError("rss_non_public_address", "private address")])
     monkeypatch.setattr("app.connectors.rss._public_ip", resolver)
     with pytest.raises(ConnectorError, match="private"):
         await fetch_feed("https://example.com/rss")
@@ -139,10 +206,10 @@ async def test_recent_filters_dates_deduplicates_and_exposes_partial_failure(mon
 
     rows = [item("one", 0), item("one", 0), item("two", 0), item("old", 48), item("future", -3), item("no-date", None)]
 
-    async def load(url: str) -> list[FeedEntry]:
+    async def load(url: str) -> FeedRead:
         if "broken" in url:
             raise ConnectorError("timeout", "timed out")
-        return rows
+        return FeedRead(rows)
 
     fetch = AsyncMock(side_effect=load)
     monkeypatch.setattr("app.connectors.rss.fetch_feed", fetch)
@@ -187,9 +254,9 @@ async def test_fetch_empty_forbidden_and_oversize(
     """真正空源与 HTTP、响应大小失败具有不同结果。"""
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(status, content=body)))
     monkeypatch.setattr("app.connectors.rss.httpx.AsyncClient", lambda **kwargs: client)
-    monkeypatch.setattr("app.connectors.rss._public_ip", AsyncMock(return_value="8.8.8.8"))
+    monkeypatch.setattr("app.connectors.rss._public_ip", AsyncMock(return_value=("8.8.8.8", False)))
     if status == 200 and len(body) < MAX_BYTES:
-        assert await fetch_feed("https://example.com/rss") == []
+        assert await fetch_feed("https://example.com/rss") == FeedRead([])
     else:
         with pytest.raises(ConnectorError):
             await fetch_feed("https://example.com/rss")
@@ -224,7 +291,7 @@ async def test_dns_lookup_failure_and_valid_public_ip(monkeypatch: pytest.Monkey
             ]
         ),
     )
-    assert await _public_ip("example.com") == "8.8.8.8"
+    assert await _public_ip("example.com") == ("8.8.8.8", False)
 
 
 @pytest.mark.parametrize("failure", ["timeout", "missing_location", "redirect_loop"])
@@ -241,7 +308,7 @@ async def test_fetch_network_failures_are_bounded(monkeypatch: pytest.MonkeyPatc
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
     monkeypatch.setattr("app.connectors.rss.httpx.AsyncClient", lambda **kwargs: client)
-    monkeypatch.setattr("app.connectors.rss._public_ip", AsyncMock(return_value="8.8.8.8"))
+    monkeypatch.setattr("app.connectors.rss._public_ip", AsyncMock(return_value=("8.8.8.8", False)))
     with pytest.raises(ConnectorError) as caught:
         await fetch_feed("https://example.com/rss")
     assert caught.value.code == ("timeout" if failure == "timeout" else "invalid_output")
