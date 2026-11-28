@@ -45,7 +45,9 @@ X 入口显示为不可勾选，并提示通过自建或可访问的 RSSHub 服�
 
 源需要返回实际 RSS / Atom XML，网站首页和登录页会被标记为格式异常。某些网站没有公开订阅源，需要先提供可访问的 RSS 服务。请勿在源地址中放登录凭据或私人订阅令牌，配置和来源链接对成员可见。
 
-当系统 DNS 对预置订阅域名的所有应答都落入 `198.18.0.0/15` 时，RSS 会通过固定 HTTPS 端点向 Google Public DNS 查询该域名的 A 记录。复核到的地址必须全部为公网单播地址。每跳重新检查，按已验证的 IP 连接，并校验原域名的 TLS 证书。逐源结果的 `recovered_fake_ip` 和工具审计的 `recovered_fake_ip_feeds` 分别记录是否使用该路径和恢复的源数。公共解析请求只包含预置域名与记录类型。[Google Public DNS JSON 接口](https://developers.google.com/speed/public-dns/docs/doh/json)
+订阅 URL 完整匹配预置目录时，如果系统 DNS 返回非公网地址或混合应答，RSS 会通过固定 HTTPS 端点向 Google Public DNS 查询原域名的 A 记录。复核到的地址必须全部为公网单播地址。每跳重新检查，按已验证的 IP 连接，并校验原域名的 TLS 证书。自定义 URL 和跨域重定向继续使用常规公网检查。公共解析请求只包含预置域名与记录类型。[Google Public DNS JSON 接口](https://developers.google.com/speed/public-dns/docs/doh/json)
+
+管理员点击「重新检查」可看到抓取进程对所选预置域名的系统 DNS 采样。逐源结果的 `recovered_fake_ip` 标记成功恢复且应答含 `198.18.0.0/15` 的订阅，工具审计的 `recovered_fake_ip_feeds` 记录这类订阅的数量。
 
 自定义域名、混合地址和其他非公网地址继续使用原有检查。遇到「RSS 订阅地址解析结果包含非公网 IP」时，请在部署容器核对订阅域名及重定向域名的解析，调整后在插件详情点击「重新检查」。
 

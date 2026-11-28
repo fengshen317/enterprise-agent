@@ -39,7 +39,7 @@ MAX_BYTES = 2 * 1024 * 1024
 MAX_ENTRIES = 200
 FEED_TIMEOUT = 8
 FAKE_IP_RANGE = ipaddress.IPv4Network("198.18.0.0/15")
-PRESET_HOSTS = frozenset(httpx.URL(source["url"]).host for source in RSS_SOURCE_PRESETS if source["url"])
+PRESET_URLS = frozenset(source["url"] for source in RSS_SOURCE_PRESETS if source["url"])
 ATOM = "{http://www.w3.org/2005/Atom}"
 XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
 
@@ -265,18 +265,27 @@ async def _preset_public_ipv4(host: str) -> str:
     return str(ips[0])
 
 
-async def _public_ip(host: str) -> tuple[str, bool]:
-    """返回已验证的连接地址和 Fake-IP 恢复标记，供逐源结果核实。"""
+async def _system_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """读取抓取进程实际看到的 DNS 应答，去除同一地址的重复记录。"""
     try:
         addresses = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ConnectorError("network_error", "订阅源域名解析失败") from exc
-    ips = [ipaddress.ip_address(str(item[4][0])) for item in addresses]
+    ips = list(dict.fromkeys(ipaddress.ip_address(str(item[4][0])) for item in addresses))
     if not ips:
         raise ConnectorError("network_error", "订阅源域名未解析到 IP 地址")
-    if host in PRESET_HOSTS and all(ip in FAKE_IP_RANGE for ip in ips):
-        return await _preset_public_ipv4(host), True
+    return ips
+
+
+async def _public_ip(host: str, preset_host: str | None = None) -> tuple[str, bool]:
+    """按原始预置地址限定公开复核，重定向到其他域名时重新执行普通公网检查。"""
+    ips = await _system_ips(host)
     if any(not ip.is_global or ip.is_multicast for ip in ips):
+        if host == preset_host:
+            fake_ip = any(
+                (ip.ipv4_mapped or ip if isinstance(ip, ipaddress.IPv6Address) else ip) in FAKE_IP_RANGE for ip in ips
+            )
+            return await _preset_public_ipv4(host), fake_ip
         raise ConnectorError(RSS_NON_PUBLIC_ADDRESS, RSS_NON_PUBLIC_MESSAGE)
     return str(ips[0]), False
 
@@ -294,6 +303,7 @@ async def fetch_feed(url: str) -> FeedRead:
         ConnectorError: 请求超时、网络失败、目标不公开或内容格式异常。
     """
     current = feed_url(url)
+    preset_host = current.host if str(current) in PRESET_URLS else None
     recovered_fake_ip = False
     try:
         async with (
@@ -307,7 +317,7 @@ async def fetch_feed(url: str) -> FeedRead:
             ) as client,
         ):
             for _ in range(4):
-                ip, recovered = await _public_ip(current.host)
+                ip, recovered = await _public_ip(current.host, preset_host)
                 recovered_fake_ip = recovered_fake_ip or recovered
                 target = current.copy_with(host=ip)
                 # TLS 仍校验原域名证书，HTTP Host 保留订阅域名。
@@ -361,6 +371,25 @@ class RssConnector:
                 placeholder='["https://openai.com/news/rss.xml"]',
             ),
         )
+
+    async def preset_dns_summary(self) -> str:
+        """为管理员手动检查返回已配置官方源的进程内系统 DNS 采样。"""
+        try:
+            hosts = sorted({httpx.URL(url).host for url in configured_feeds(self._config) if url in PRESET_URLS})
+        except ConnectorError:
+            return ""
+
+        async def sample(host: str) -> str:
+            """单域名超时不会遮盖其他信源和原本的健康检查结果。"""
+            try:
+                async with asyncio.timeout(FEED_TIMEOUT):
+                    ips = await _system_ips(host)
+                return f"{host} → {', '.join(str(ip) for ip in ips[:4])}"
+            except (ConnectorError, TimeoutError):
+                return f"{host} → 解析失败"
+
+        samples = await asyncio.gather(*(sample(host) for host in hosts))
+        return "容器 DNS：" + "；".join(samples) if samples else ""
 
     async def connect(self) -> ConnectorStatusInfo:
         """本地校验配置，真实网络检查通过手动测试执行。"""

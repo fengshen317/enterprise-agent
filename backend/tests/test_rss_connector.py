@@ -111,10 +111,10 @@ async def test_rss_non_public_dns_reports_network_action(monkeypatch: pytest.Mon
 
 
 @pytest.mark.parametrize("extra", [None, "10.0.0.1", "8.8.8.8"])
-async def test_only_exclusively_fake_preset_answers_use_public_dns(
+async def test_preset_can_recover_mixed_fake_answers(
     monkeypatch: pytest.MonkeyPatch, extra: str | None
 ) -> None:
-    """预置域名只有在全部 DNS 应答为 Fake-IP 时才复核公网记录。"""
+    """预置源遇到混合应答时复核，其他 URL 和跨域重定向仍需直接通过检查。"""
     addresses = ["198.18.1.2"] + ([extra] if extra else [])
     monkeypatch.setattr(
         asyncio.get_running_loop(),
@@ -125,13 +125,22 @@ async def test_only_exclusively_fake_preset_answers_use_public_dns(
     )
     fallback = AsyncMock(return_value="8.8.4.4")
     monkeypatch.setattr("app.connectors.rss._preset_public_ipv4", fallback)
-    if extra:
-        with pytest.raises(ConnectorError, match="公网"):
-            await _public_ip("github.com")
-        fallback.assert_not_awaited()
-    else:
-        assert await _public_ip("github.com") == ("8.8.4.4", True)
-        fallback.assert_awaited_once_with("github.com")
+    with pytest.raises(ConnectorError, match="公网"):
+        await _public_ip("github.com")
+    with pytest.raises(ConnectorError, match="公网"):
+        await _public_ip("example.com", "github.com")
+    fallback.assert_not_awaited()
+    assert await _public_ip("github.com", "github.com") == ("8.8.4.4", True)
+    fallback.assert_awaited_once_with("github.com")
+
+
+async def test_admin_dns_samples_only_selected_preset_domains(monkeypatch: pytest.MonkeyPatch) -> None:
+    """管理员能核对实际系统应答，自定义地址不会出现在诊断采样里。"""
+    lookup = AsyncMock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.8", 443))])
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    connector = RssConnector({"feeds": ["https://openai.com/news/rss.xml", "https://example.com/rss"]})
+    assert await connector.preset_dns_summary() == "容器 DNS：openai.com → 198.18.0.8"
+    lookup.assert_awaited_once_with("openai.com", 443, type=socket.SOCK_STREAM)
 
 
 @pytest.mark.parametrize("ip", ["8.8.4.4", "127.0.0.1", "198.18.0.1", "bad-record"])
@@ -159,11 +168,15 @@ async def test_preset_public_dns_validates_before_fetch(monkeypatch: pytest.Monk
     monkeypatch.setattr(
         "app.connectors.rss.httpx.AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(serve))
     )
+    with pytest.raises(ConnectorError, match="公网"):
+        await fetch_feed("https://github.com/a/b/releases.atom")
+    assert not requests
+    preset = "https://github.com/langchain-ai/langgraph/releases.atom"
     if ip == "8.8.4.4":
-        assert await fetch_feed("https://github.com/a/b/releases.atom") == FeedRead([], True)
+        assert await fetch_feed(preset) == FeedRead([], True)
     else:
         with pytest.raises(ConnectorError):
-            await fetch_feed("https://github.com/a/b/releases.atom")
+            await fetch_feed(preset)
         assert len(requests) == 1
 
 

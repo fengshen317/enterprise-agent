@@ -14,6 +14,7 @@ from app.connectors.base import ConnectorError
 from app.connectors.catalog import BUILTIN_CONNECTORS, PERSONAL_CONNECTORS, YANGJIBAO, get_builtin
 from app.connectors.personal_cli import PersonalCliConnector, personal_holdings
 from app.connectors.registry import ConnectorRegistry
+from app.connectors.rss import RssConnector
 from app.core.errors import ApplicationError
 from app.models.config import IntegrationConfig
 from app.models.connector import Connector as ConnectorRow
@@ -261,9 +262,15 @@ class ConnectorService:
         if desc is None:
             raise ApplicationError("CONNECTOR_NOT_FOUND", "连接器不存在", 404)
         success = "工具已加载，个人凭证将在实际调用时验证" if key in PERSONAL_CONNECTORS else "连接正常"
+        message = desc.last_error or (success if desc.status == "connected" else "连接失败")
+        connector = self._registry.resolve(key) if key == "rss" else None
+        if isinstance(connector, RssConnector):
+            dns = await connector.preset_dns_summary()
+            if dns:
+                message = f"{message.rstrip('。')}。{dns}"
         return ConnectorTestResult(
             status=desc.status,
-            message=desc.last_error or (success if desc.status == "connected" else "连接失败"),
+            message=message,
             tool_count=desc.tool_count,
             **ConnectorHealthView.model_validate(desc, from_attributes=True).model_dump(),
         )
