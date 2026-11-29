@@ -11,6 +11,7 @@ from app.capabilities.builtins.materials import material_specs
 from app.capabilities.builtins.reporting import report_specs
 from app.capabilities.builtins.run_stats import run_stats_spec
 from app.capabilities.builtins.scheduled import scheduled_specs
+from app.capabilities.builtins.source_reading import source_reading_specs
 from app.capabilities.builtins.web_search import WEB_SEARCH_TOOL, web_search_spec
 from app.capabilities.spec import ToolSpec
 
@@ -111,6 +112,8 @@ def build_default_registry(
     registry = ToolRegistry()
     registry.register(run_stats_spec(settings))
     registry.register(deliverable_spec(settings))
+    for spec in source_reading_specs(settings):
+        registry.register(spec)
     if settings.report_sandbox_image or settings.report_sandbox_broker_url:
         for spec in report_specs(settings):
             registry.register(spec)

@@ -240,6 +240,9 @@ async def test_real_sdk_tool_roundtrip_and_builtin_denial(
         captured.append(body)
         expected_tools = {
             TOOL_NAME,
+            "read_web_page",
+            "github_list_files",
+            "github_read_file",
             "search_uploaded_materials",
             "read_uploaded_material",
             "update_plan",

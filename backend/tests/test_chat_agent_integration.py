@@ -184,7 +184,10 @@ async def test_chat_plan_parallel_agents_retry_and_private_history(
         names = {item["function"]["name"] for item in body.get("tools", [])}
         system = str(body["messages"][0]["content"])
         if "独立的" in system:
-            assert names == {"get_my_run_stats", "search_uploaded_materials", "read_uploaded_material"}
+            assert names == {
+                "get_my_run_stats", "search_uploaded_materials", "read_uploaded_material",
+                "read_web_page", "github_list_files", "github_read_file",
+            }
             tool_messages = [message for message in body["messages"] if message["role"] == "tool"]
             if not tool_messages:
                 assert len(body["messages"]) == 2
@@ -198,6 +201,9 @@ async def test_chat_plan_parallel_agents_retry_and_private_history(
             return response("子任务真实图结果")
         assert names == {
             "get_my_run_stats",
+            "read_web_page",
+            "github_list_files",
+            "github_read_file",
             "search_uploaded_materials",
             "read_uploaded_material",
             "update_plan",
