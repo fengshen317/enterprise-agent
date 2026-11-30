@@ -63,7 +63,7 @@ async def test_chat_file_delivery(
     """经真实问答图和审批 API 生成文件，验证内容、归属、历史结果和拒绝路径。"""
     from langchain_deepseek import ChatDeepSeek
 
-    app, client, _ = chat
+    app, client, provider = chat
     runtime = app.state.chat_runtime
     runtime.settings = runtime.settings.model_copy(update={"deepseek_api_key": SecretStr("test-only")})
     runtime.provider = DeepSeekProvider(runtime.settings)
@@ -112,6 +112,7 @@ async def test_chat_file_delivery(
     assert history["items"][-1]["attachments"] == finished["message"]["attachments"]
     identifier = file["id"]
     assert file["source_conversation_id"] == conversation and file["filename"] == "跟进表.xlsx"
+    assert (await client.get("/api/materials", params={"q": "跟进表"})).json()["items"][0]["id"] == identifier
     assert "/materials/" + identifier in finished["message"]["content"]
     path = f"/api/materials/{identifier}"
     assert "核对,进度" in (await client.get(path)).json()["excerpt"]
@@ -121,6 +122,19 @@ async def test_chat_file_delivery(
     assert book.active["B2"].value == 12 and book.active["B2"].data_type == "n"
     assert book.active["A3"].value == "=A1" and book.active["A3"].data_type == "s"
     book.close()
+    # 同名同内容重新上传仍是员工附件，不能继承原生成文件的来源。
+    runtime.provider = provider
+    uploaded_conversation = await new_conversation(client)
+    uploaded = await client.post(f"/api/conversations/{uploaded_conversation}/runs/attachments",
+                                 data={"content": "核对附件", "idempotency_key": "reupload-generated"},
+                                 files={"files": (file["filename"], download.content, file["media_type"])})
+    assert uploaded.status_code == 202
+    await settled(client, uploaded.json()["run"]["id"])
+    uploaded_message = (await client.get(f"/api/conversations/{uploaded_conversation}/messages")).json()["items"][0]
+    uploaded_id = uploaded_message["attachments"][0]["id"]
+    assert uploaded_id != identifier
+    assert (await client.get(f"/api/materials/{uploaded_id}/file")).status_code == 404
+    assert [item["id"] for item in (await client.get("/api/materials")).json()["items"]] == [identifier]
     trace = (await client.get(f"/api/runs/{run_id}/trace")).json()
     assert trace["approvals"][0]["status"] == "executed"
     call = next(item for item in trace["tool_calls"] if item["tool_name"] == CREATE_DELIVERABLE)

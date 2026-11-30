@@ -36,7 +36,7 @@ from app.services.chat_attachments import (
     attachment_context,
     attachment_identifier,
 )
-from app.services.materials import MaterialStore, attachment_view, personal_materials
+from app.services.materials import MaterialStore, attachment_view, owned_attachments
 from app.services.report_store import read_report, report_refs, report_view
 
 ACTIVE = ("pending", "running")
@@ -277,7 +277,7 @@ class ChatStore:
                 Message.conversation_id == conversation_id,
                 Message.attachments.contains([{"id": str(attachment_id)}]),
             ).exists()
-            row = await session.scalar(personal_materials(scope).where(ChatAttachment.id == attachment_id, reference))
+            row = await session.scalar(owned_attachments(scope).where(ChatAttachment.id == attachment_id, reference))
             if row is None:
                 raise ApplicationError("CHAT_ATTACHMENT_NOT_FOUND", "未找到此对话中的附件", 404)
             return row

@@ -151,10 +151,11 @@ class ChatReport(Base):
 
 
 class ChatAttachment(Base):
-    """个人工作空间材料，来源对话仅用于定位上传记录。"""
+    """保存聊天附件原件；只有生成来源的文件属于个人材料。"""
 
     __tablename__ = "chat_attachments"
     __table_args__ = (
+        CheckConstraint("origin IN ('uploaded', 'generated')", name="origin"),
         Index("ix_chat_attachments_conversation_id", "conversation_id"),
         Index("ix_chat_attachments_owner_created", "workspace_id", "owner_user_id", "created_at", "id"),
         ForeignKeyConstraint(
@@ -173,4 +174,5 @@ class ChatAttachment(Base):
     data: Mapped[bytes] = mapped_column(LargeBinary)
     extracted_text: Mapped[str] = mapped_column(Text, default="", server_default="")
     text_truncated: Mapped[bool] = mapped_column(default=False, server_default="false")
+    origin: Mapped[str] = mapped_column(String(16), default="uploaded", server_default="uploaded")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

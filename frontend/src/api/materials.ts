@@ -1,4 +1,4 @@
-import { API_BASE_URL, ApiError, getWorkspaceId, requestForm, requestJson } from './client'
+import { API_BASE_URL, ApiError, getWorkspaceId, requestJson } from './client'
 import { parseChatAttachment, type ChatAttachment } from './chatAttachments'
 
 export interface Material extends ChatAttachment {
@@ -27,14 +27,6 @@ export async function listMaterials(query: string, offset: number, limit: number
 
 export async function getMaterial(id: string): Promise<Material> {
   return parseMaterial(await requestJson('/api/materials/' + encodeURIComponent(id)))
-}
-
-export async function uploadMaterials(files: File[]): Promise<Material[]> {
-  const form = new FormData()
-  for (const file of files) form.append('files', file, file.name)
-  const body = await requestForm('/api/materials', form)
-  if (!Array.isArray(body)) throw new ApiError('上传结果格式不正确', 502)
-  return body.map(parseMaterial)
 }
 
 export function materialFileUrl(id: string, download = false): string {

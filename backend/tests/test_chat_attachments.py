@@ -64,10 +64,10 @@ def test_chat_attachment_reads_bounded_document_formats() -> None:
 
 
 @pytest.mark.integration
-async def test_chat_upload_archives_material_and_reuses_it_in_a_new_conversation(
+async def test_chat_upload_stays_an_attachment_and_can_be_reused_in_chat(
     chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider],
 ) -> None:
-    """聊天材料跨本人对话可复用，删除来源对话仍保留原件。"""
+    """上传文件可用于对话和下载，但不会变成可检索的个人材料。"""
     app, client, provider = chat
     conversation = await new_conversation(client)
     path = f"/api/conversations/{conversation}"
@@ -109,8 +109,10 @@ async def test_chat_upload_archives_material_and_reuses_it_in_a_new_conversation
         await session.execute(delete(Message).where(Message.conversation_id == source))
         await session.execute(delete(Run).where(Run.conversation_id == source))
         await session.execute(delete(Conversation).where(Conversation.id == source))
-    (archived,) = (await client.get("/api/materials", params={"q": "专用测试"})).json()["items"]
-    assert archived["id"] == item["id"] and archived["source_conversation_id"] is None
+    assert (await client.get("/api/materials", params={"q": "专用测试"})).json()["items"] == []
+    assert (await client.get(f"/api/materials/{item['id']}")).status_code == 404
+    assert (await client.get(f"/api/materials/{item['id']}/file")).status_code == 404
+    assert (await client.get(f"/api/conversations/{other}" + file_path)).content == original
 
 
 @pytest.mark.integration
@@ -162,20 +164,24 @@ async def test_image_is_sent_to_deepseek_flash_with_real_agent_graph(
 async def test_private_material_search_and_read_use_the_callers_workspace(
     chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider],
 ) -> None:
-    """直接归档可被后续 Agent 检索，其他成员即使是管理员也无法读取。"""
+    """上传不能绕过生成来源限制，个人材料 API 与 Agent 工具均排除员工附件。"""
     app, client, _ = chat
     original = "项目代号为芒草，交付窗口周三。".encode()
     files = {"files": ("项目记录.txt", original, "text/plain")}
     uploaded = await client.post("/api/materials", files=files)
-    assert uploaded.status_code == 201, uploaded.text
-    (file,) = uploaded.json()
-    assert file["source_conversation_id"] is None
-    result = await client.post("/api/materials", files=files)
-    assert result.json()[0]["id"] == file["id"]
+    assert uploaded.status_code == 410, uploaded.text
+    assert uploaded.json()["error"]["code"] == "MATERIAL_UPLOAD_DISABLED"
+    conversation_id = await new_conversation(client)
+    sent = await client.post(f"/api/conversations/{conversation_id}/runs/attachments",
+                             data={"content": "读取附件", "idempotency_key": "uploaded"}, files=files)
+    assert sent.status_code == 202
+    await settled(client, sent.json()["run"]["id"])
+    (file,) = (await client.get(f"/api/conversations/{conversation_id}/messages")).json()["items"][0]["attachments"]
     workspace = (await client.get("/api/auth/me")).json()["workspaces"][0]["slug"]
     path = f"/api/materials/{file['id']}"
-    assert (await client.get(path + "/file")).content == original
-    assert (await client.get("/api/materials", params={"q": "芒草"})).json()["items"][0]["excerpt"]
+    assert (await client.get(path + "/file")).status_code == 404
+    assert (await client.get("/api/materials")).json()["items"] == []
+    assert (await client.get("/api/materials", params={"q": "芒草"})).json()["items"] == []
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as other:
         await add_identity(app, other, workspace=workspace, role="admin")
         assert (await other.get("/api/materials", params={"q": "芒草"})).json()["items"] == []
@@ -196,7 +202,6 @@ async def test_private_material_search_and_read_use_the_callers_workspace(
     executor = ToolExecutor(app.state.database.session_factory, runtime.settings, run.run.id,
                             assembly=assembly, registry=runtime.registry)
     search = json.loads(await executor.invoke("search_uploaded_materials", {"query": "芒草"}))
-    (hit,) = search["data"]["items"]
-    assert hit["id"] == file["id"] and hit["url"] == f"/materials/{file['id']}"
-    read = json.loads(await executor.invoke("read_uploaded_material", {"material_id": hit["id"]}))
-    assert read["data"]["text"] == original.decode()
+    assert search["data"]["items"] == []
+    read = json.loads(await executor.invoke("read_uploaded_material", {"material_id": file["id"]}))
+    assert read["ok"] is False and read["error_code"] == "MATERIAL_NOT_FOUND"

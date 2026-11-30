@@ -204,7 +204,7 @@ def deliverable_spec(settings: Settings) -> ToolSpec:
             policy = await session.get(WorkspaceToolPolicy, (scope.workspace_id, CREATE_DELIVERABLE))
             if policy is not None and not policy.enabled:
                 raise ApplicationError("TOOL_NOT_ALLOWED", "当前空间已停用文件生成工具", 403)
-            rows = await MaterialStore.persist(session, scope, [view.id], [attachment], conversation_id)
+            rows = await MaterialStore.persist(session, scope, [view.id], [attachment], conversation_id, generated=True)
             saved = rows[0]
             metadata = {"id": str(saved.id), "name": saved.filename, "size_bytes": saved.size_bytes}
             first_execution = approval.status == "approved"

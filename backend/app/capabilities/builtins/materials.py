@@ -42,7 +42,7 @@ def material_specs(settings: Settings) -> tuple[ToolSpec, ToolSpec]:
     return (
         ToolSpec(
             key=SEARCH_MATERIALS, version=1, display_name="检索我的材料",
-            description="跨对话搜索本人在当前工作空间上传的材料。按文件名和提取文字查找，请用简短关键词。",
+            description="跨对话搜索序列为本人在当前工作空间生成的文件，不包含员工上传的附件。请用简短关键词。",
             args_model=SearchMaterialsArgs, risk="read", approval="never",
             timeout_seconds=settings.tool_timeout_seconds,
             quota_per_run=settings.tool_search_max_calls_per_run, budget_kind="search",

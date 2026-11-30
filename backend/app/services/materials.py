@@ -20,11 +20,16 @@ READ_LENGTH = 3000
 MAX_TERMS = 6
 
 
-def personal_materials(scope: ResourceScope) -> Select[tuple[ChatAttachment]]:
-    """限制为当前用户在当前空间归档的材料。"""
+def owned_attachments(scope: ResourceScope) -> Select[tuple[ChatAttachment]]:
+    """聊天读取与分析仍可访问本人附件，不受个人材料来源筛选影响。"""
     return select(ChatAttachment).where(
         ChatAttachment.workspace_id == scope.workspace_id, ChatAttachment.owner_user_id == scope.user_id,
     )
+
+
+def personal_materials(scope: ResourceScope) -> Select[tuple[ChatAttachment]]:
+    """个人材料只接受序列生成的文件，统一约束列表、检索与直接读取。"""
+    return owned_attachments(scope).where(ChatAttachment.origin == "generated")
 
 
 def material_namespace(scope: ResourceScope) -> UUID:
@@ -65,6 +70,7 @@ class MaterialStore:
     async def persist(
         session: AsyncSession, scope: ResourceScope, ids: list[UUID], files: list[PreparedAttachment],
         source_conversation_id: UUID | None = None,
+        *, generated: bool = False,
     ) -> list[ChatAttachment]:
         """在调用方事务中保存材料，并在返回前复核每个引用。"""
         # 不同对话可以同时发送同一文件，按稳定顺序插入并处理主键冲突。
@@ -74,21 +80,15 @@ class MaterialStore:
                 conversation_id=source_conversation_id, filename=item.view.filename,
                 size_bytes=item.view.size_bytes, media_type=item.view.media_type, data=item.data,
                 extracted_text=item.text, text_truncated=item.view.text_truncated,
+                origin="generated" if generated else "uploaded",
             ).on_conflict_do_nothing(index_elements=[ChatAttachment.id]))
-        rows = {row.id: row for row in await session.scalars(personal_materials(scope)
+        rows = {row.id: row for row in await session.scalars(owned_attachments(scope)
             .options(defer(ChatAttachment.data)).where(ChatAttachment.id.in_(ids)))}
         if not all(key in rows for key in ids):
-            raise ApplicationError("CHAT_ATTACHMENT_NOT_FOUND", "未找到当前工作空间的个人材料", 404)
+            raise ApplicationError("CHAT_ATTACHMENT_NOT_FOUND", "未找到当前工作空间的附件", 404)
         if sum(rows[key].size_bytes for key in ids) > MAX_MESSAGE_FILE_BYTES:
             raise ApplicationError("CHAT_ATTACHMENTS_TOO_LARGE", "本次附件合计最多 16 MB", 413)
         return [rows[key] for key in ids]
-
-    async def upload(self, scope: ResourceScope, files: list[PreparedAttachment]) -> list[MaterialView]:
-        """直接归档材料，归档不需要创建对话或运行。"""
-        async with self.factory.begin() as session:
-            await require_membership(session, scope, write=True)
-            rows = await self.persist(session, scope, [item.view.id for item in files], files)
-            return [material_view(row) for row in rows]
 
     async def listing(self, scope: ResourceScope, query: str, offset: int, limit: int) -> MaterialPage:
         """以文件名和提取的文字做关键词匹配；空查询返回最近材料。"""

@@ -12,7 +12,7 @@ from app.models.conversation import ChatAttachment, ChatReport, Message, Run
 from app.schemas.auth import ResourceScope
 from app.schemas.chat import ChatAttachmentView
 from app.schemas.report import ReportData, ReportRef, ReportView
-from app.services.materials import personal_materials
+from app.services.materials import owned_attachments
 
 TABULAR_FORMATS = {
     "text/csv": "csv",
@@ -124,7 +124,7 @@ async def load_inputs(
             )
             .exists()
         )
-        file = await session.scalar(personal_materials(scope).where(ChatAttachment.id == identifier, reference))
+        file = await session.scalar(owned_attachments(scope).where(ChatAttachment.id == identifier, reference))
         if file is None:
             report = await read_report(session, run.conversation_id, identifier, run)
             data = ReportData.model_validate(report.data).model_dump_json().encode()
