@@ -1,6 +1,9 @@
 """飞书、钉钉和 QQ 官方机器人的配置与员工绑定。"""
 
+from uuid import UUID
+
 from fastapi import APIRouter, Request, Response
+from pydantic import BaseModel
 
 from app.api.auth import ScopeDependency, SystemAdminDependency
 from app.channels.enterprise import (
@@ -10,8 +13,21 @@ from app.channels.enterprise import (
     ChannelBindingView,
     EnterpriseChannelService,
 )
+from app.channels.qq_onboarding import QQOnboarding, QQOnboardingView
 
 router = APIRouter(prefix="/api/channels", tags=["企业渠道"])
+
+
+class QQOnboardingConfirmation(BaseModel):
+    """扫码成功后由系统管理员确定 QQ 机器人使用的环境。"""
+
+    sandbox: bool = False
+
+
+def qq_onboarding(request: Request) -> QQOnboarding:
+    """获取当前 API 实例的 QQ 扫码授权服务。"""
+    value: QQOnboarding = request.app.state.qq_onboarding
+    return value
 
 
 def service(request: Request) -> EnterpriseChannelService:
@@ -45,6 +61,45 @@ async def save_app(
 async def disable_app(channel_type: str, request: Request, identity: SystemAdminDependency) -> Response:
     """只有系统管理员可以停用全站共用的机器人。"""
     await service(request).disable_app(channel_type)
+    return Response(status_code=204)
+
+
+@router.post("/qq/onboarding", response_model=QQOnboardingView, status_code=201)
+async def start_qq_onboarding(
+    request: Request, response: Response, identity: SystemAdminDependency,
+) -> QQOnboardingView:
+    """创建由当前系统管理员会话持有的 QQ 授权二维码。"""
+    response.headers["Cache-Control"] = "no-store"
+    return await qq_onboarding(request).start(identity.session_id)
+
+
+@router.get("/qq/onboarding/{authorization_id}", response_model=QQOnboardingView)
+async def get_qq_onboarding(
+    authorization_id: UUID, request: Request, response: Response, identity: SystemAdminDependency,
+) -> QQOnboardingView:
+    """读取官方扫码授权状态，密钥留在服务端。"""
+    response.headers["Cache-Control"] = "no-store"
+    return qq_onboarding(request).status(identity.session_id, authorization_id)
+
+
+@router.post("/qq/onboarding/{authorization_id}/confirm", response_model=ChannelAppView)
+async def confirm_qq_onboarding(
+    authorization_id: UUID,
+    body: QQOnboardingConfirmation,
+    request: Request,
+    identity: SystemAdminDependency,
+    scope: ScopeDependency,
+) -> ChannelAppView:
+    """由发起扫码的管理员确认保存全站 QQ 机器人。"""
+    return await qq_onboarding(request).finish(identity.session_id, authorization_id, scope, body.sandbox)
+
+
+@router.delete("/qq/onboarding/{authorization_id}", status_code=204)
+async def cancel_qq_onboarding(
+    authorization_id: UUID, request: Request, identity: SystemAdminDependency,
+) -> Response:
+    """取消当前管理员会话发起的扫码授权。"""
+    await qq_onboarding(request).cancel(identity.session_id, authorization_id)
     return Response(status_code=204)
 
 

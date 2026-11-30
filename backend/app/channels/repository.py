@@ -950,36 +950,21 @@ class ChannelStore:
                 current.updated_at = now
                 await session.flush()
                 return self._app(current)
-            if current is None:
-                created = ChannelApp(
-                    workspace_id=workspace_id,
-                    channel_type=channel_type,
-                    created_by_user_id=user_id,
-                    external_app_id=identity,
-                    credentials_ciphertext=ciphertext,
-                    public_config=public_config,
-                    status="active",
+            if current is not None:
+                await session.execute(
+                    update(ChannelAccount)
+                    .where(ChannelAccount.app_id == current.id, ChannelAccount.status != "unbound")
+                    .values(status="unbound", bot_token_ciphertext="", updated_at=now)
                 )
-                session.add(created)
+                await session.execute(
+                    update(ChannelBindCode)
+                    .where(ChannelBindCode.app_id == current.id, ChannelBindCode.status == "pending")
+                    .values(status="expired")
+                )
+                current.status = "disabled"
+                current.updated_at = now
+                # 先 flush 释放唯一索引，再插入新应用。保留同一事务以便失败时恢复旧应用和绑定。
                 await session.flush()
-                return self._app(created)
-            # 换成另一个平台应用时另起一行。旧绑定仍指向旧 app_id。
-            # 停用必须先提交，再插入新的 active 行。同一次 flush 里的 INSERT/UPDATE 顺序
-            # 不能保证，uq_channel_apps_type_active 会让整段事务回滚，旧绑定也解不掉。
-            await session.execute(
-                update(ChannelAccount)
-                .where(ChannelAccount.app_id == current.id, ChannelAccount.status != "unbound")
-                .values(status="unbound", bot_token_ciphertext="", updated_at=now)
-            )
-            await session.execute(
-                update(ChannelBindCode)
-                .where(ChannelBindCode.app_id == current.id, ChannelBindCode.status == "pending")
-                .values(status="expired")
-            )
-            current.status = "disabled"
-            current.updated_at = now
-            await session.flush()
-        async with self.factory.begin() as session:
             created = ChannelApp(
                 workspace_id=workspace_id,
                 channel_type=channel_type,

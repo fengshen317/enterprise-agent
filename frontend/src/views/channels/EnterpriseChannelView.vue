@@ -12,6 +12,7 @@ import {
   type EnterpriseChannel,
 } from '../../api/channels'
 import { useAuthStore } from '../../stores/auth'
+import QQOnboardingPanel from './QQOnboardingPanel.vue'
 
 const props = defineProps<{ channel: EnterpriseChannel }>()
 
@@ -62,6 +63,7 @@ const error = ref('')
 const notice = ref('')
 const loading = ref(false)
 const busy = ref(false)
+const manualQQ = ref(false)
 
 function showError(value: unknown): void {
   error.value = value instanceof Error ? value.message : '操作失败，请重试'
@@ -109,6 +111,12 @@ async function save(): Promise<void> {
   } finally {
     busy.value = false
   }
+}
+
+async function refreshAfterQQSave(): Promise<void> {
+  code.value = null
+  notice.value = 'QQ 机器人已接入。'
+  await load()
 }
 
 async function issue(): Promise<void> {
@@ -165,6 +173,23 @@ onMounted(() => void load())
     <p v-if="loading">
       正在读取渠道状态…
     </p>
+    <section
+      v-else-if="isAdmin && channel === 'qq' && !manualQQ"
+      class="enterprise__panel"
+    >
+      <h2>机器人配置</h2>
+      <QQOnboardingPanel
+        :app="app"
+        @saved="refreshAfterQQSave"
+      />
+      <button
+        type="button"
+        class="enterprise__switch"
+        @click="manualQQ = true"
+      >
+        手动配置
+      </button>
+    </section>
     <form
       v-else-if="isAdmin"
       class="enterprise__panel"
@@ -223,6 +248,15 @@ onMounted(() => void load())
         :disabled="busy"
       >
         保存配置
+      </button>
+      <button
+        v-if="channel === 'qq'"
+        type="button"
+        class="enterprise__switch"
+        :disabled="busy"
+        @click="manualQQ = false"
+      >
+        返回扫码接入
       </button>
     </form>
     <section
@@ -320,6 +354,15 @@ onMounted(() => void load())
     &:enabled:hover { background: $green-hover; }
   }
   &__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  button.enterprise__switch {
+    justify-self: start;
+    border-color: $line;
+    background: $surface;
+    color: $muted;
+  }
+  button.enterprise__switch:enabled:hover {
+    background: $sidebar;
+  }
   &__actions button:last-child:not(:only-child) {
     border-color: $line;
     background: $surface;
