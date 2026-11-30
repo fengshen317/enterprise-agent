@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime
 from uuid import UUID
@@ -68,6 +69,7 @@ class EnterpriseChannelService:
         """
         self.repo = repo
         self.crypto = crypto
+        self._app_config_lock = asyncio.Lock()
 
     async def list_apps(self, scope: ResourceScope) -> list[ChannelAppView]:
         """列出三种企业渠道的配置状态。密钥不返回。
@@ -99,6 +101,25 @@ class EnterpriseChannelService:
         Raises:
             ApplicationError: 没有提供可用密钥。
         """
+        async with self._app_config_lock:
+            return await self._save_app(scope, body)
+
+    async def qq_app(self) -> ChannelAppView:
+        """为扫码授权读取当前 QQ 配置版本。"""
+        self._require_crypto()
+        return _app_view("qq", await self.repo.active_app("qq"))
+
+    async def save_scanned_qq(
+        self, scope: ResourceScope, body: ChannelAppInput, baseline: ChannelAppView,
+    ) -> ChannelAppView:
+        """配置在扫码期间有改动时，阻止旧授权覆盖刚保存的配置。"""
+        async with self._app_config_lock:
+            if await self.qq_app() != baseline:
+                raise ApplicationError("QQ_APP_CHANGED", "QQ 机器人配置已更新，请重新扫码", 409)
+            return await self._save_app(scope, body)
+
+    async def _save_app(self, scope: ResourceScope, body: ChannelAppInput) -> ChannelAppView:
+        """在配置写锁内保存加密凭证。"""
         self._require_crypto()
         secret = body.secret.strip()
         current = await self.repo.active_app(body.channel_type)
@@ -125,7 +146,8 @@ class EnterpriseChannelService:
             channel_type: feishu、dingtalk 或 qq。
         """
         self._require_known(channel_type)
-        await self.repo.disable_app(channel_type)
+        async with self._app_config_lock:
+            await self.repo.disable_app(channel_type)
 
     async def issue_code(self, scope: ResourceScope, channel_type: str) -> BindCodeView:
         """给当前用户发一个绑定码。
@@ -221,4 +243,5 @@ def _app_view(channel_type: str, app: AppRecord | None) -> ChannelAppView:
         secret_configured=bool(app.secret),
         robot_code=app.robot_code,
         sandbox=app.sandbox,
+        updated_at=app.updated_at,
     )

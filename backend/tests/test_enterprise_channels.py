@@ -73,6 +73,82 @@ async def test_enterprise_config_routes_require_system_admin(
     disable.assert_awaited_once_with("dingtalk")
 
 
+async def test_qq_onboarding_requires_admin_and_current_session(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """扫码只接入部署级机器人，授权只能由发起会话确认一次。"""
+    from collections.abc import Callable
+
+    from qqbot_agent_sdk.onboard import OnboardResult
+
+    from app.channels import qq_onboarding
+    from app.channels.enterprise import ChannelAppInput, ChannelAppView
+
+    scope = ResourceScope(uuid4(), uuid4())
+    owner_session_id, other_session_id = uuid4(), uuid4()
+    session_id = owner_session_id
+    is_admin = False
+    qr_url = "https://q.qq.com/qqbot/openclaw/connect.html?task_id=test"
+    secret = "fake-qq-secret"
+    baseline = ChannelAppView(channel_type="qq", external_app_id="", status="disabled", secret_configured=False)
+    authorized = ChannelAppView(
+        channel_type="qq", external_app_id="qq-test", status="active", secret_configured=True, sandbox=True,
+    )
+
+    async def identity() -> AuthContext:
+        """按测试步骤模拟系统管理员及其不同登录会话。"""
+        return AuthContext(scope.user_id, session_id, "qq-admin", "管理员", datetime.now(UTC), first_admin=is_admin)
+
+    async def get_test_scope() -> ResourceScope:
+        """固定管理员保存时所在的工作空间。"""
+        return scope
+
+    async def authorize(on_qr_ready: Callable[[str], None], poll_timeout: float) -> OnboardResult:
+        """模拟腾讯成功发放凭证，密钥只交给后端。"""
+        assert poll_timeout > 0
+        on_qr_ready(qr_url)
+        return OnboardResult(app_id="qq-test", client_secret=secret, user_openid="scan-user")
+
+    app.dependency_overrides[get_identity] = identity
+    app.dependency_overrides[get_scope] = get_test_scope
+    monkeypatch.setattr(qq_onboarding, "start_onboard", authorize)
+    monkeypatch.setattr(app.state.enterprise_channels, "qq_app", AsyncMock(return_value=baseline))
+    save = AsyncMock(return_value=authorized)
+    monkeypatch.setattr(app.state.enterprise_channels, "save_scanned_qq", save)
+
+    entry = "/api/channels/qq/onboarding"
+    assert (await client.post(entry)).status_code == 403
+    is_admin = True
+    started = await client.post(entry)
+    assert started.status_code == 201
+    assert started.headers["cache-control"] == "no-store"
+    path = f"{entry}/{started.json()['id']}"
+
+    is_admin = False
+    assert (await client.get(path)).status_code == 403
+    assert (await client.post(f"{path}/confirm", json={})).status_code == 403
+    assert (await client.delete(path)).status_code == 403
+    is_admin = True
+    session_id = other_session_id
+    assert (await client.get(path)).status_code == 404
+    assert (await client.post(f"{path}/confirm", json={})).status_code == 404
+    assert (await client.delete(path)).status_code == 404
+    save.assert_not_awaited()
+
+    session_id = owner_session_id
+    result = await client.get(path)
+    assert result.json()["status"] == "authorized"
+    assert result.json()["app_id"] == "qq-test"
+    assert result.json()["qr_url"] == ""
+    assert secret not in started.text and secret not in result.text
+    response = await client.post(f"{path}/confirm", json={"sandbox": True})
+    assert response.status_code == 200 and secret not in response.text
+    save.assert_awaited_once_with(
+        scope, ChannelAppInput(channel_type="qq", external_app_id="qq-test", secret=secret, sandbox=True), baseline,
+    )
+    assert (await client.post(f"{path}/confirm", json={})).status_code == 404
+
+
 async def test_feishu_task_exits_when_sdk_thread_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """SDK 失败后释放监督任务，下一轮可以建立新的连接。"""
     import lark_oapi.ws

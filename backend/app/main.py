@@ -40,6 +40,7 @@ from app.channels.enterprise import EnterpriseChannelService
 from app.channels.feishu import FeishuClient
 from app.channels.ilink import ILinkClient
 from app.channels.qq_bot import QQBotClient
+from app.channels.qq_onboarding import QQOnboarding
 from app.channels.repository import ChannelStore
 from app.channels.runtime import ChannelRuntime
 from app.channels.service import ChannelService
@@ -184,7 +185,10 @@ def create_app(
         channel_store = ChannelStore(database.session_factory, channel_crypto)
         bus = ChannelBus(ilink, feishu, dingtalk, qq_bot, channel_store)
         app.state.channel_service = ChannelService(channel_store, ilink, channel_crypto, config)
-        app.state.enterprise_channels = EnterpriseChannelService(channel_store, channel_crypto)
+        enterprise_channels = EnterpriseChannelService(channel_store, channel_crypto)
+        qq_onboarding = QQOnboarding(enterprise_channels)
+        app.state.enterprise_channels = enterprise_channels
+        app.state.qq_onboarding = qq_onboarding
         channel_runtime = ChannelRuntime(
             database,
             config,
@@ -205,6 +209,7 @@ def create_app(
             yield
         finally:
             try:
+                await qq_onboarding.close()
                 await channel_runtime.close()
                 await schedule_runtime.close()
                 await task_runtime.close()

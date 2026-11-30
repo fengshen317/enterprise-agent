@@ -2,6 +2,8 @@ import { ApiError, requestJson } from './client'
 
 const WECHAT_BIND_TIMEOUT_MS = 20000
 const WECHAT_POLL_TIMEOUT_MS = 15000
+const QQ_ONBOARDING_PATH = '/api/channels/qq/onboarding'
+const QQ_QR_START_TIMEOUT_MS = 25000
 
 export interface WeChatBindSession {
   session_id: string
@@ -112,6 +114,13 @@ export interface EnterpriseAppInput {
   sandbox: boolean
 }
 
+export interface QQOnboarding {
+  id: string
+  status: 'waiting' | 'authorized' | 'expired' | 'failed'
+  qr_url: string
+  app_id: string
+}
+
 export interface BindCode {
   code: string
   expires_at: string
@@ -156,6 +165,36 @@ export async function listEnterpriseApps(): Promise<EnterpriseApp[]> {
 
 export async function saveEnterpriseApp(input: EnterpriseAppInput): Promise<EnterpriseApp> {
   return parseApp(await requestJson('/api/channels/apps', { method: 'POST', body: JSON.stringify(input) }))
+}
+
+function parseQQOnboarding(value: unknown): QQOnboarding {
+  if (
+    !record(value)
+    || typeof value.id !== 'string'
+    || typeof value.status !== 'string'
+    || !['waiting', 'authorized', 'expired', 'failed'].includes(value.status)
+    || typeof value.qr_url !== 'string'
+    || typeof value.app_id !== 'string'
+  ) throw new ApiError('QQ 扫码接口返回格式不正确', 502)
+  return value as unknown as QQOnboarding
+}
+
+export async function startQQOnboarding(): Promise<QQOnboarding> {
+  return parseQQOnboarding(await requestJson(QQ_ONBOARDING_PATH, { method: 'POST' }, QQ_QR_START_TIMEOUT_MS))
+}
+
+export async function pollQQOnboarding(id: string): Promise<QQOnboarding> {
+  return parseQQOnboarding(await requestJson(`${QQ_ONBOARDING_PATH}/${encodeURIComponent(id)}`))
+}
+
+export async function confirmQQOnboarding(id: string, sandbox: boolean): Promise<EnterpriseApp> {
+  return parseApp(await requestJson(`${QQ_ONBOARDING_PATH}/${encodeURIComponent(id)}/confirm`, {
+    method: 'POST', body: JSON.stringify({ sandbox }),
+  }))
+}
+
+export async function cancelQQOnboarding(id: string): Promise<void> {
+  await requestJson(`${QQ_ONBOARDING_PATH}/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 export async function loadEnterpriseBinding(channel: EnterpriseChannel): Promise<EnterpriseBinding> {

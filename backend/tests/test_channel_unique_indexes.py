@@ -12,6 +12,7 @@ from sqlalchemy.sql.selectable import Select
 
 from app.channels.crypto import ChannelCrypto
 from app.channels.enterprise import EnterpriseChannelService
+from app.channels.records import AppRecord
 from app.channels.repository import ChannelStore
 from app.core.config import Settings
 from app.core.errors import ApplicationError
@@ -149,14 +150,36 @@ async def test_replacing_app_disables_old_row_before_insert(store) -> None:
                 expires_at=datetime.now(UTC) + timedelta(minutes=10),
             )
         )
-    second = await channel_store.save_app(
-        workspace_id=workspace_id,
-        user_id=user_id,
-        channel_type="feishu",
-        external_app_id="cli_new",
-        ciphertext="",
-        public_config={"sandbox": False},
-    )
+    def reject_insert(_mapper: object, _connection: object, row: ChannelApp) -> None:
+        """模拟新应用写入失败，验证旧应用和成员绑定在同一事务内恢复。"""
+        assert row.external_app_id == "cli_new"
+        raise RuntimeError("insert failed")
+
+    async def replace_app() -> AppRecord:
+        """以相同参数重试更换机器人。"""
+        return await channel_store.save_app(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            channel_type="feishu",
+            external_app_id="cli_new",
+            ciphertext="",
+            public_config={"sandbox": False},
+        )
+
+    event.listen(ChannelApp, "before_insert", reject_insert)
+    try:
+        with pytest.raises(RuntimeError, match="insert failed"):
+            await replace_app()
+    finally:
+        event.remove(ChannelApp, "before_insert", reject_insert)
+    async with factory() as session:
+        existing = await session.get(ChannelApp, first.id)
+        existing_account = await session.scalar(select(ChannelAccount))
+        existing_code = await session.scalar(select(ChannelBindCode))
+    assert existing is not None and existing.status == "active"
+    assert existing_account is not None and existing_account.status == "active"
+    assert existing_code is not None and existing_code.status == "pending"
+    second = await replace_app()
     async with factory() as session:
         apps = list(await session.scalars(select(ChannelApp).order_by(ChannelApp.external_app_id)))
         account = await session.scalar(select(ChannelAccount))
