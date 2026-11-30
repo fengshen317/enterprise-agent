@@ -25,6 +25,7 @@ from app.api.initial_setup import router as initial_setup_router
 from app.api.knowledge import router as knowledge_router
 from app.api.materials import router as material_router
 from app.api.personal_models import router as personal_models_router
+from app.api.ragflow_admin import router as ragflow_admin_router
 from app.api.ragflow_models import router as ragflow_models_router
 from app.api.schedules import router as schedule_router
 from app.api.skills import router as skill_router
@@ -294,6 +295,7 @@ def create_app(
     app.include_router(enterprise_channel_router)
     app.include_router(knowledge_router)
     app.include_router(ragflow_models_router)
+    app.include_router(ragflow_admin_router)
     app.include_router(personal_models_router)
     app.include_router(material_router)
     app.include_router(agent_router)

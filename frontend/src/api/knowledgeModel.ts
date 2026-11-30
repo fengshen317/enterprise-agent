@@ -85,3 +85,18 @@ export async function getRagflowAdminAccess(): Promise<RagflowAdminAccess> {
   if (value.local_url !== `http://127.0.0.1:${port}/admin`) throw new ApiError('RAGFlow 后台地址不正确', 502)
   return { local_url: value.local_url, local_port: port }
 }
+
+export async function openRagflowAdmin(): Promise<string> {
+  const value = await requestJson('/api/admin/ragflow/open', { method: 'POST' })
+  if (typeof value !== 'object' || value === null || !('url' in value) || typeof value.url !== 'string') {
+    throw new ApiError('RAGFlow 后台入口响应格式不正确', 502)
+  }
+  const target = new URL(value.url)
+  // 后台脚本只运行在同主机的独立源，防止配置错误承载到工作台源或外部站点。
+  if (target.hostname !== window.location.hostname || target.origin === window.location.origin
+    || target.protocol !== window.location.protocol || target.pathname !== '/ea-sso'
+    || target.username || target.password || target.search || target.hash) {
+    throw new ApiError('RAGFlow 后台地址不正确', 502)
+  }
+  return target.href
+}

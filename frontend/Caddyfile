@@ -19,3 +19,9 @@
 		file_server
 	}
 }
+
+# 原生 RAGFlow 使用独立源，绝对路径资源也必须经过工作台管理员鉴权。
+http://:8081 {
+	rewrite * /api/admin/ragflow/proxy{uri}
+	reverse_proxy api:8000
+}

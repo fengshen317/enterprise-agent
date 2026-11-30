@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 import os
 import secrets
 import sys
@@ -47,21 +48,38 @@ def encrypt_password(public_key: rsa.RSAPublicKey, password: str) -> str:
     return base64.b64encode(encrypted).decode()
 
 
-def save_api_key(key: str) -> None:
-    """原子交付只允许 API 运行账号读取的密钥。"""
+def save_credential(target: Path, value: str) -> None:
+    """原子交付只允许 API 运行账号读取的凭据。"""
     if sys.platform == "win32":
         raise BootstrapError("请在 Linux Compose 容器中初始化 RAGFlow")
-    with NamedTemporaryFile(mode="w", dir=API_KEY_FILE.parent, delete=False, encoding="utf-8") as file:
+    with NamedTemporaryFile(mode="w", dir=target.parent, delete=False, encoding="utf-8") as file:
         temp = Path(file.name)
         try:
-            file.write(key)
+            file.write(value)
             file.flush()
             os.fsync(file.fileno())
             os.chown(temp, API_UID, API_UID)
             temp.chmod(0o400)
-            temp.replace(API_KEY_FILE)
+            temp.replace(target)
         finally:
             temp.unlink(missing_ok=True)
+
+
+def save_api_key(key: str) -> None:
+    """交付工作台知识库服务密钥。"""
+    save_credential(API_KEY_FILE, key)
+
+
+def save_admin_login() -> None:
+    """独立交付后台登录凭据，避免让 API 读取整个管理状态卷。"""
+    public_key = load_pem_public_key((ADMIN_STATE / "public.pem").read_bytes())
+    if not isinstance(public_key, rsa.RSAPublicKey):
+        raise BootstrapError("RAGFlow RSA 公钥类型不匹配")
+    password = (ADMIN_STATE / "admin-password").read_text(encoding="utf-8").strip()
+    save_credential(
+        API_KEY_FILE.parent / "admin-login.json",
+        json.dumps({"email": ADMIN_EMAIL, "password": encrypt_password(public_key, password)}),
+    )
 
 
 def read_saved_key() -> str:
@@ -149,6 +167,8 @@ async def provision(settings: Settings) -> None:
 
     async with httpx.AsyncClient(base_url=MANAGED_RAGFLOW_URL, timeout=REQUEST_TIMEOUT, trust_env=False) as client:
         await wait_ready(client)
+        # 已有知识库 Key 仍有效时，也需要为新增的管理员入口交付独立凭据。
+        await asyncio.to_thread(save_admin_login)
         saved_key = await asyncio.to_thread(read_saved_key)
         if saved_key and await validate_key(client, saved_key):
             print("RAGFlow 已复用服务账号密钥")

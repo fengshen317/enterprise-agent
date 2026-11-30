@@ -29,18 +29,28 @@
 | `GET /api/admin/knowledge-model/text` | 查看解析辅助文本模型状态 |
 | `POST /api/admin/knowledge-model/text` | 验证并同步现有工作台默认文本模型，需要有效 Origin 与 CSRF |
 | `GET /api/admin/knowledge-model/access` | 获取本机后台地址与端口，不返回后台密码或服务 Key |
+| `POST /api/admin/ragflow/open` | 校验管理员与 CSRF，设置后台导航 Cookie，返回独立源入口 |
+| `/api/admin/ragflow/proxy/{path}` | 独立源专用网关；原生 UI、资源、API 与 SSO 交接均需有效管理员会话 |
 
 ## RAGFlow 原生后台入口
 
-系统管理员侧栏新增「知识库模型」和「RAGFlow 后台」。后者对应 `/admin/ragflow`，说明与凭据展示分开，页面不会自动登录 RAGFlow。
+系统管理员侧栏提供「知识库模型」和「RAGFlow 后台」。2026-11-30 的后续修复将 `/admin/ragflow` 从说明页改为自动导航：管理员点击后进入原生后台，无需二次输入密码。
 
 - 默认后台地址为 `http://127.0.0.1:9388/admin`。`EA_RAGFLOW_UI_PORT` 可改变宿主机端口，后台入口接口随配置返回对应地址。
-- 部署电脑本机浏览器可直接访问；远程电脑应先建立 SSH 隧道，或通过远程桌面操作部署电脑。
-- 通过 Funnel 打开工作台时，浏览器的 `127.0.0.1` 是访问者自己的电脑，因此页面显示本机/远程区别及隧道示例，不把回环链接当成公网后台地址。
+- 日常入口使用同主机的独立 HTTPS 源（Funnel 8443 → 127.0.0.1:18081 → Caddy 8081 → API 网关 → RAGFlow 80），不再依赖 SSH；9388 仅保留为维护备用入口。
+- `POST /api/admin/ragflow/open` 校验系统管理员、Origin 与 CSRF，再设置绑定现有会话的 HttpOnly、SameSite=Strict、Path=/ Cookie，生产环境使用 Secure 和 `__Host-` 前缀。返回值只有独立源的 `/ea-sso` 地址，不含会话或密码。
+- 网关每个请求重新验证会话及系统管理员权限，写请求必须来自后台自身 Origin；工作台退出、会话过期或权限撤销后立即拒绝后续请求。后台脚本不得通过工作台源加载，原生 Cookie 不向上游传递，上游 Set-Cookie 也不透传。
+- `/ea-sso` 在服务器内网完成 RAGFlow 超级管理员登录，在后台独立源写入原生 `AdminAuthorization`、`AdminToken`、`AdminUserInfo`，随后进入 `/admin/services`。交接页有 no-store、nonce CSP 和防嵌入响应头；原生页面资源/API 均不可绕过网关鉴权。
 - RAGFlow 使用独立运维账号。初始超级管理员为 `admin@ragflow.io`；首次生成的密码在部署电脑用 `docker compose exec ragflow cat /var/lib/ea-ragflow-admin/admin-password` 读取，修改过密码时使用修改后的密码。
 - 工作台文档和模型属于服务账号团队。内置部署的服务账号为 `enterprise-agent-knowledge@service.invalid`，日常运维账号需获得该团队权限；登录超级管理员控制台本身不代表切换到了服务账号的知识库团队。
 
-本次没有新增 RAGFlow 公网端口、后台单点登录或通用反向代理，工作台 API 仍不读取超级管理员密码。部署指导见 [部署手册](../../deploy/README.md#ragflow-运维入口)。
+初始化任务将 RSA 包装的管理员登录凭据原子交付到 `ragflow_api_credentials/admin-login.json`，属主 10001、权限 0400，API 只读挂载原有凭据卷，不读取整个管理员状态卷。此文件同样按密钥保管。仅适配内置 v1.0.0，未配置独立源时返回明确的 503。管理员改密后需要重新交付凭据。原生令牌使用 RAGFlow 自身的存储和有效期；工作台会话额外限制网关访问。这是受工作台权限保护的管理入口，不是通用身份联邦。部署指导见 [部署手册](../../deploy/README.md#ragflow-运维入口)。
+
+新增回归使用真实 PostgreSQL 账号/会话验证空间管理员拒绝、系统管理员与 CSRF、独立源隔离及退出后撤销；受控上游验证原生登录键、HTML 转义、Cookie 隔离、编码路径与查询参数保留。受控测试不作为真实 RAGFlow 登录证据；发布验收单独记录。
+
+浏览器验收使用独立 PostgreSQL 测试库和本地工作台网关，后端连接现有真实 RAGFlow：从侧栏点击后直接进入 `/admin/services`，原生页面正常加载服务列表且无需输入后台密码；退出工作台，再访问同一后台地址返回 `AUTH_REQUIRED`。没有创建生产工作台测试账号、改动业务文档或使用模拟 RAGFlow 页面代替原生页面。部署凭据文件已验证属主 10001、权限 0400。
+
+本轮完整检查：后端 Ruff、mypy（162 个应用文件）、690 项测试通过，7 项因依赖条件跳过，覆盖率 81.22%；前端 lint、类型检查、235 项测试与生产构建通过。独立源默认端口及非法端口的补充回归在发布前单独复跑。
 
 ## 真实恢复证据
 
