@@ -75,6 +75,24 @@ it('加载详情与文档列表', async () => {
   wrapper.unmount()
 })
 
+it('列表加载失败不会把已有文档误报为没有文档', async () => {
+  vi.mocked(api.listKnowledgeDocuments).mockRejectedValueOnce(new Error('文档状态刷新超时'))
+  const { wrapper } = await setup()
+  expect(wrapper.text()).toContain('文档列表暂未加载成功')
+  expect(wrapper.text()).not.toContain('还没有文档')
+  wrapper.unmount()
+})
+
+it('刷新失败时仍保留已经加载的文档', async () => {
+  const { wrapper } = await setup()
+  vi.mocked(api.listKnowledgeDocuments).mockRejectedValueOnce(new Error('暂时超时'))
+  await wrapper.get('.documents-tab__refresh').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('暂时超时')
+  expect(wrapper.text()).toContain('制度.txt')
+  wrapper.unmount()
+})
+
 it('切换解析配置与检索测试 Tab', async () => {
   const { wrapper } = await setup()
   const tabs = wrapper.findAll('.knowledge-detail__tabs button')

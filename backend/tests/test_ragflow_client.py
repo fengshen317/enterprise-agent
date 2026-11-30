@@ -10,6 +10,26 @@ from app.core.errors import ApplicationError
 from app.services.ragflow import RagflowClient
 
 
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("FAILED", "FAIL"), ("failed", "FAIL"), ("COMPLETED", "COMPLETED"), ("SUCCEEDED", "COMPLETED"),
+    ("CANCELED", "CANCEL"), ("CANCELLED", "CANCEL"), (0, "UNSTART"), (3, "COMPLETED"),
+])
+async def test_document_status_accepts_new_and_legacy_ingestion_values(raw: object, expected: str) -> None:
+    """真实 1.0 的 FAILED 与旧 run 数字都应得到稳定的终态。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"code": 0, "data": {"docs": [{
+            "id": "doc", "name": "file.txt", "ingestion_status": raw, "run": "RUNNING", "progress": 0.8,
+        }]}})
+
+    client, http = build(httpx.MockTransport(handler))
+    try:
+        result = await client.list_documents("dataset")
+        assert result[0].status == expected
+    finally:
+        await client.aclose()
+        await http.aclose()
+
+
 def build(handler: httpx.MockTransport) -> tuple[RagflowClient, httpx.AsyncClient]:
     """构造使用 MockTransport 的客户端。
 

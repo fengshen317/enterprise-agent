@@ -3,10 +3,13 @@ import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
   getEmbeddingStatus,
+  getTextModelStatus,
   saveEmbedding,
+  syncTextModel,
   type EmbeddingPreset,
   type EmbeddingSetup,
   type EmbeddingStatus,
+  type TextModelStatus,
 } from '../../api/knowledgeModel'
 
 const labels = {
@@ -20,6 +23,11 @@ const saving = ref(false)
 const loadError = ref('')
 const saveError = ref('')
 const notice = ref('')
+const textStatus = ref<TextModelStatus | null>(null)
+const textLoading = ref(false)
+const textSaving = ref(false)
+const textError = ref('')
+const textNotice = ref('')
 const preset = ref<EmbeddingPreset>('siliconflow_bge_m3')
 const apiKey = ref('')
 const baseUrl = ref('')
@@ -67,7 +75,25 @@ async function submit(): Promise<void> {
   }
 }
 
-onMounted(refresh)
+async function refreshText(): Promise<void> {
+  textLoading.value = true
+  textError.value = ''
+  try { textStatus.value = await getTextModelStatus() }
+  catch (error) { textError.value = error instanceof Error ? error.message : '读取解析辅助模型失败' }
+  finally { textLoading.value = false }
+}
+
+async function configureText(): Promise<void> {
+  textSaving.value = true
+  textError.value = ''; textNotice.value = ''
+  try {
+    textStatus.value = await syncTextModel()
+    textNotice.value = 'RAGFlow 已验证并启用解析辅助模型，可重新解析失败文档。'
+  } catch (error) { textError.value = error instanceof Error ? error.message : '配置解析辅助模型失败' }
+  finally { textSaving.value = false }
+}
+
+onMounted(() => { void refresh(); void refreshText() })
 </script>
 
 <template>
@@ -80,7 +106,7 @@ onMounted(refresh)
         <h1 id="knowledge-model-title">
           知识库模型
         </h1>
-        <p>配置新知识库用于索引文档和语义检索的 Embedding 模型。</p>
+        <p>管理向量检索模型和解析时用于关键词、问题提取的文本模型。</p>
       </div>
       <RouterLink
         to="/knowledge"
@@ -88,6 +114,53 @@ onMounted(refresh)
       >进入知识库 <span aria-hidden="true">↗</span></RouterLink>
     </header>
 
+    <section
+      class="knowledge-model__text"
+      aria-labelledby="text-model-title"
+    >
+      <h2 id="text-model-title">
+        解析辅助文本模型
+      </h2>
+      <p>自动提取关键词、生成问题需要文本模型。验证后使用工作台当前默认模型及已保存的凭据。</p>
+      <p
+        v-if="textLoading"
+        role="status"
+      >
+        正在读取解析辅助模型…
+      </p>
+      <p v-else-if="textStatus?.model">
+        已启用：{{ textStatus.model.name }}（{{ textStatus.model.provider }}）
+      </p>
+      <p v-else>
+        尚未启用解析辅助文本模型。
+      </p>
+      <p
+        v-if="textError"
+        class="knowledge-model__error"
+        role="alert"
+      >
+        {{ textError }}
+      </p>
+      <p
+        v-if="textNotice"
+        class="knowledge-model__success"
+        role="status"
+      >
+        {{ textNotice }}
+      </p>
+      <button
+        class="knowledge-model__submit"
+        type="button"
+        :disabled="textSaving || textLoading || textStatus?.state === 'not_connected'"
+        @click="configureText"
+      >
+        {{ textSaving ? '正在验证文本模型…' : '验证并使用工作台默认模型' }}
+      </button>
+      <RouterLink
+        to="/admin/ragflow"
+        class="knowledge-model__link"
+      >RAGFlow 管理后台与访问说明 ↗</RouterLink>
+    </section>
     <div class="knowledge-model__layout">
       <aside
         class="knowledge-model__current"
@@ -274,6 +347,16 @@ onMounted(refresh)
     grid-template-columns: minmax(14rem, .85fr) minmax(0, 1.45fr);
     gap: 1rem;
     align-items: start;
+  }
+  &__text {
+    padding: 1.4rem;
+    margin-bottom: 1rem;
+    border: 1px solid $line;
+    border-radius: $panel-radius;
+    background: $surface;
+    display: grid;
+    gap: .8rem;
+    justify-items: start;
   }
   &__current, &__form {
     padding: clamp(1rem, 2.5vw, 1.65rem);

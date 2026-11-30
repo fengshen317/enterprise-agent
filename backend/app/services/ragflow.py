@@ -185,6 +185,22 @@ class RagflowClientProtocol(Protocol):
         ...
 
 
+def normalize_document_status(value: object) -> str:
+    """将 RAGFlow 新旧版本的文档状态统一到应用支持的稳定值。
+
+    Args:
+        value: 上游 ingestion_status 或旧 run 字段。
+
+    Returns:
+        统一后的状态，未知状态保留大写值以便诊断。
+    """
+    status = str(value if value is not None else "UNKNOWN").strip().upper()
+    return {
+        "0": "UNSTART", "1": "RUNNING", "2": "CANCEL", "3": "COMPLETED", "4": "FAIL",
+        "FAILED": "FAIL", "CANCELLED": "CANCEL", "CANCELED": "CANCEL", "SUCCEEDED": "COMPLETED",
+    }.get(status, status)
+
+
 class RagflowClient:
     """RAGFlow 1.0 的服务端客户端，不向调用方透传原始响应。"""
 
@@ -265,10 +281,16 @@ class RagflowClient:
             raise ApplicationError("RAGFLOW_REJECTED", "知识库服务拒绝了本次操作，请检查配置或文档", 502)
         return payload
 
-    async def model_request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+    async def model_request(
+        self, method: str, path: str, body: dict[str, Any] | None = None,
+        *, unwrap: bool = True, timeout_seconds: float | None = None,
+    ) -> Any:
         """复用已认证连接，避免模型接口的上游消息进入日志。"""
-        payload = await self._request(method, path, log_details=False, json=body)
-        return payload.get("data")
+        options: dict[str, Any] = {"json": body}
+        if timeout_seconds is not None:
+            options["timeout"] = timeout_seconds
+        payload = await self._request(method, path, log_details=False, **options)
+        return payload.get("data") if unwrap else payload
 
     async def create_dataset(
         self, name: str, parser_id: str, parse_type: int, embedding_model: str = "", language: str = ""
@@ -446,14 +468,10 @@ class RagflowClient:
             for item in docs:
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str):
                     continue
-                raw_status = item.get("ingestion_status") or item.get("run")
-                status = {
-                    "0": "UNSTART",
-                    "1": "RUNNING",
-                    "2": "CANCEL",
-                    "3": "COMPLETED",
-                    "4": "FAIL",
-                }.get(str(raw_status), str(raw_status or "UNKNOWN"))
+                raw_status = item.get("ingestion_status")
+                if raw_status is None or raw_status == "":
+                    raw_status = item.get("run")
+                status = normalize_document_status(raw_status)
                 error = item.get("progress_msg")
                 parser_config = item.get("parser_config")
                 result.append(

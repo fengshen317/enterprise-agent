@@ -14,6 +14,44 @@ from app.services.ragflow import RagflowClient
 from app.services.ragflow_models import RagflowModelService
 
 
+@pytest.mark.parametrize("valid", [True, False])
+async def test_text_model_is_probed_before_default_switch(valid: bool, caplog: pytest.LogCaptureFixture) -> None:
+    """RAGFlow 实际调用候选后才切换文本默认模型，失败时清理且不泄露凭据。"""
+    requests: list[tuple[str, str]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/providers":
+            return httpx.Response(200, json={"code": 0, "data": [{"name": "OpenAI-API-Compatible"}]})
+        if request.method == "POST" and request.url.path.endswith("/instances"):
+            body = json.loads(request.content)
+            assert body["api_key"] == "fixture-private-key"
+            assert body["base_url"] == "https://model.invalid/v1"
+            assert body["model_info"][0]["model_type"] == ["chat"]
+        if request.url.path == "/api/v1/chat/to-model":
+            assert json.loads(request.content)["thinking"] is False
+            return httpx.Response(200, json={"code": 0, "answer": "OK" if valid else ""})
+        return httpx.Response(200, json={"code": 0, "data": None})
+
+    settings = Settings(
+        _env_file=None, ragflow_api_key=SecretStr("rag-key"), llm_provider="openai_compatible",
+        llm_model="text-model", llm_base_url="https://model.invalid/v1", llm_api_key=SecretStr("fixture-private-key"),
+    )
+    async with httpx.AsyncClient(base_url="http://ragflow", transport=httpx.MockTransport(upstream)) as http:
+        service = RagflowModelService(RagflowClient(settings, http), "")
+        if valid:
+            result = await service.configure_text(settings)
+            assert result.model and result.model.name == "text-model"
+            assert requests[-1] == ("PATCH", "/api/v1/models/default")
+            assert "fixture-private-key" not in result.model_dump_json()
+        else:
+            with pytest.raises(ApplicationError, match="有效正文"):
+                await service.configure_text(settings)
+            assert requests[-1] == ("DELETE", "/api/v1/providers/OpenAI-API-Compatible/instances")
+            assert not any(method == "PATCH" for method, _ in requests)
+    assert "fixture-private-key" not in caplog.text
+
+
 def setup_model() -> EmbeddingSetup:
     """用可控的兼容服务参数覆盖自定义维度路径。"""
     return EmbeddingSetup(

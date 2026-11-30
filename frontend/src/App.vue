@@ -156,6 +156,16 @@ async function changeWorkspace(event: Event): Promise<void> {
             class="workspace__nav workspace__nav--admin-child"
             to="/admin/api-settings"
           >API 配置</RouterLink>
+          <RouterLink
+            v-if="auth.session?.system_admin === true"
+            class="workspace__nav workspace__nav--admin-child"
+            to="/admin/knowledge-model"
+          >知识库模型</RouterLink>
+          <RouterLink
+            v-if="auth.session?.system_admin === true"
+            class="workspace__nav workspace__nav--admin-child"
+            to="/admin/ragflow"
+          >RAGFlow 后台</RouterLink>
         </nav>
         <div class="workspace__account">
           <span>{{ auth.session?.user.display_name }}</span><RouterLink

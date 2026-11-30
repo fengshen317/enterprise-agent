@@ -10,6 +10,22 @@ describe('知识库模型设置', () => {
     vi.mocked(api.getEmbeddingStatus).mockResolvedValue({
       state: 'needs_model', model: null, environment_override: '',
     })
+    vi.mocked(api.getTextModelStatus).mockResolvedValue({ state: 'needs_model', model: null })
+  })
+
+  it('管理员可以验证并接入已有工作台文本模型', async () => {
+    vi.mocked(api.syncTextModel).mockResolvedValue({
+      state: 'ready', model: { name: 'mimo-v2.6-pro', provider: 'OpenAI-API-Compatible', instance: 'text' },
+    })
+    const view = mount(KnowledgeModelSettingsView, { global: { stubs: ['RouterLink'] } })
+    await flushPromises()
+    expect(view.text()).toContain('尚未启用解析辅助文本模型')
+    await view.findAll('button').find(button => button.text() === '验证并使用工作台默认模型')!.trigger('click')
+    await flushPromises()
+    expect(api.syncTextModel).toHaveBeenCalled()
+    expect(view.text()).toContain('mimo-v2.6-pro')
+    expect(view.text()).toContain('可重新解析失败文档')
+    view.unmount()
   })
 
   it('验证后显示默认模型并清空供应商密钥输入', async () => {

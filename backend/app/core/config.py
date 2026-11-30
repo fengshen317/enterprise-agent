@@ -89,6 +89,7 @@ class Settings(BaseSettings):
     ragflow_base_url: str = Field(default="http://localhost", min_length=1, max_length=300)
     ragflow_api_key: SecretStr = SecretStr("")
     ragflow_api_key_file: Path | None = None
+    ragflow_ui_port: int = Field(default=9388, ge=1, le=65535)
     ragflow_timeout_seconds: float = Field(default=15, gt=0, le=120)
     ragflow_parser_id: str = Field(default="general", min_length=1, max_length=64)
     ragflow_parse_type: int = Field(default=1, ge=1, le=16)

@@ -142,7 +142,16 @@ export async function deleteKnowledgeBase(id: string): Promise<void> {
 }
 
 export async function listKnowledgeDocuments(kbId: string): Promise<KnowledgeDocument[]> {
-  const body = await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/documents')
+  // 状态同步可能顺序查询共享和受限两个数据集，每次上游等待最多 15 秒。
+  let body: unknown
+  try {
+    body = await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/documents', {}, 40_000)
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 408) {
+      throw new ApiError('文档状态刷新超时，请稍后重试；已有文档不会因此被删除', 408, error.requestId)
+    }
+    throw error
+  }
   if (!Array.isArray(body)) return invalid()
   return body.map(parseDocument)
 }

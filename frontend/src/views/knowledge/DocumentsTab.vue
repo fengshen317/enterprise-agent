@@ -386,7 +386,7 @@ onBeforeUnmount(() => { alive = false; revision++; clearTimeout(timer) })
           v-if="!documents.length"
           class="documents-tab__empty"
         >
-          {{ loading ? '正在读取文档…' : '还没有文档。支持 PDF、Word、Excel、PPT、TXT、Markdown、HTML 等。' }}
+          {{ loading ? '正在读取文档…' : error ? '文档列表暂未加载成功，请点击刷新状态重试。' : '还没有文档。支持 PDF、Word、Excel、PPT、TXT、Markdown、HTML 等。' }}
         </p>
       </div>
     </div>

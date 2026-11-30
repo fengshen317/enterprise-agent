@@ -5,6 +5,7 @@ import {
   getKnowledgeBase,
   listDocumentChunks,
   listKnowledgeBases,
+  listKnowledgeDocuments,
   parseKnowledgeDocument,
   reparseAllDocuments,
   retrievalTest,
@@ -42,9 +43,34 @@ const document = {
   error_code: null, progress: 0.5, error_message: null, chunk_count: 0, token_count: 0, created_at: '', updated_at: '',
 }
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('知识库接口', () => {
+  it('文档状态查询可以等待超过旧的五秒期限', async () => {
+    vi.useFakeTimers()
+    let finish: (value: Response) => void = () => {}
+    let signal: AbortSignal | null | undefined
+    vi.stubGlobal('fetch', vi.fn((_url: unknown, init?: RequestInit) => new Promise<Response>((resolve, reject) => {
+      finish = resolve
+      signal = init?.signal
+      signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+    })))
+    const pending = listKnowledgeDocuments('kb-1')
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(signal?.aborted).toBe(false)
+    finish(new Response(JSON.stringify([document])))
+    expect((await pending)[0]?.id).toBe('doc-1')
+  })
+
+  it('文档超时明确提示重试并保留文件，不误报后端停机', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('fetch', vi.fn((_url: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+    })))
+    const assertion = expect(listKnowledgeDocuments('kb-1')).rejects.toThrow('已有文档不会因此被删除')
+    await vi.advanceTimersByTimeAsync(40_000)
+    await assertion
+  })
   it('列表、详情与创建校验返回结构', async () => {
     const fetcher = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify([base]), { status: 200 }))

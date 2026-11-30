@@ -54,3 +54,17 @@ class EmbeddingStatus(BaseModel):
     state: Literal["not_connected", "needs_model", "ready"]
     model: ActiveEmbedding | None = None
     environment_override: str = ""
+
+
+class TextModelStatus(BaseModel):
+    """解析辅助文本模型状态，只公开供应商与模型标识。"""
+
+    state: Literal["not_connected", "needs_model", "ready"]
+    model: ActiveEmbedding | None = None
+
+
+class RagflowAdminAccess(BaseModel):
+    """后台访问说明，不包含 RAGFlow 登录口令或服务 API Key。"""
+
+    local_url: str
+    local_port: int

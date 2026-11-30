@@ -5,8 +5,10 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
+from app.agents.llm import validate_llm
+from app.core.config import Settings
 from app.core.errors import ApplicationError
-from app.schemas.ragflow_models import ActiveEmbedding, EmbeddingSetup, EmbeddingStatus
+from app.schemas.ragflow_models import ActiveEmbedding, EmbeddingSetup, EmbeddingStatus, TextModelStatus
 from app.services.ragflow import RagflowClient
 
 PREFIX = "/api/v1"
@@ -28,20 +30,77 @@ class RagflowModelService:
 
     async def status(self) -> EmbeddingStatus:
         """读取当前租户的默认向量模型，过滤上游敏感字段。"""
+        model = await self._default_model("embedding")
+        return EmbeddingStatus(
+            state="ready" if model else "needs_model", model=model, environment_override=self.environment_override,
+        )
+
+    async def text_status(self) -> TextModelStatus:
+        """读取关键词、问题提取使用的 RAGFlow 默认文本模型。"""
+        model = await self._default_model("chat")
+        return TextModelStatus(state="ready" if model else "needs_model", model=model)
+
+    async def _default_model(self, model_type: str) -> ActiveEmbedding | None:
+        """只提取模型显示字段，绝不透传供应商凭据。"""
         result = await self.client.model_request("GET", f"{PREFIX}/models/default")
         rows = result.get("models") if isinstance(result, dict) else None
         if not isinstance(rows, list):
             raise ApplicationError("RAGFLOW_MODEL_RESPONSE_INVALID", "无法读取 RAGFlow 默认模型", 502)
         for item in rows:
-            if not isinstance(item, dict) or item.get("model_type") != "embedding" or item.get("enable") is False:
+            if not isinstance(item, dict) or item.get("model_type") != model_type or item.get("enable") is False:
                 continue
             provider, name, instance = item.get("model_provider"), item.get("model_name"), item.get("model_instance")
             if isinstance(provider, str) and isinstance(name, str) and name:
-                model = ActiveEmbedding(
+                return ActiveEmbedding(
                     provider=provider, name=name, instance=instance if isinstance(instance, str) else ""
                 )
-                return EmbeddingStatus(state="ready", model=model, environment_override=self.environment_override)
-        return EmbeddingStatus(state="needs_model", environment_override=self.environment_override)
+        return None
+
+    async def configure_text(self, settings: Settings) -> TextModelStatus:
+        """复用工作台默认文本模型，在 RAGFlow 验证成功后启用。
+
+        Args:
+            settings: 服务端已经加载并校验的部署级模型配置，用户不能通过请求覆盖凭据。
+
+        Returns:
+            不含密钥的 RAGFlow 默认文本模型状态。
+
+        Raises:
+            ApplicationError: 模型未配置、连接测试失败或 RAGFlow 无法更新默认设置。
+        """
+        validate_llm(settings)
+        compatible = settings.llm_provider == "openai_compatible"
+        name = settings.llm_model if compatible else settings.deepseek_model
+        key = settings.llm_api_key if compatible else settings.deepseek_api_key
+        base_url = settings.llm_base_url if compatible else "https://api.deepseek.com"
+        provider = "OpenAI-API-Compatible"
+        instance = f"ea-text-{uuid4().hex[:12]}"
+        path = f"{PREFIX}/providers/{provider}/instances"
+        async with self._lock:
+            await self._ensure_provider(provider)
+            await self.client.model_request("POST", path, {
+                "instance_name": instance, "api_key": key.get_secret_value().strip(),
+                "base_url": base_url.rstrip("/"),
+                "model_info": [{"model_name": name, "model_type": ["chat"], "max_tokens": 8192}],
+            })
+            try:
+                probe = await self.client.model_request("POST", f"{PREFIX}/chat/to-model", {
+                    "provider_name": provider, "instance_name": instance, "model_name": name,
+                    "messages": [{"role": "user", "content": "只回复 OK"}], "stream": False, "thinking": False,
+                }, unwrap=False, timeout_seconds=60.0)
+                if (
+                    not isinstance(probe, dict) or not isinstance(probe.get("answer"), str)
+                    or not probe["answer"].strip()
+                ):
+                    raise ApplicationError("RAGFLOW_TEXT_PROBE_FAILED", "RAGFlow 文本模型未返回有效正文", 422)
+            except ApplicationError:
+                await self._discard_candidate(path, instance)
+                raise
+            # 默认更新超时时保留候选，避免误删可能已经启用的模型。
+            await self.client.model_request("PATCH", f"{PREFIX}/models/default", {
+                "model_provider": provider, "model_instance": instance, "model_name": name, "model_type": "chat",
+            })
+        return TextModelStatus(state="ready", model=ActiveEmbedding(provider=provider, name=name, instance=instance))
 
     async def configure(self, setup: EmbeddingSetup) -> EmbeddingStatus:
         """创建候选模型，验证真实调用，再更新 RAGFlow 默认设置。"""

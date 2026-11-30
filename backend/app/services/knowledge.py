@@ -1,5 +1,6 @@
 """知识库权限、文档状态与 RAGFlow 调用编排。"""
 
+import asyncio
 import hashlib
 import logging
 from dataclasses import dataclass
@@ -33,12 +34,20 @@ from app.schemas.knowledge import (
     RetrievalTestResult,
 )
 from app.services.auth import require_membership
-from app.services.ragflow import DatasetInfo, DocumentFile, DocumentInfo, RagflowClientProtocol, RetrievedChunk
+from app.services.ragflow import (
+    DatasetInfo,
+    DocumentFile,
+    DocumentInfo,
+    RagflowClientProtocol,
+    RetrievedChunk,
+    normalize_document_status,
+)
 
 logger = logging.getLogger(__name__)
 
 RETRIEVAL_TEST_CHUNK_CHARACTERS = 2000
 REPARSE_BATCH_SIZE = 50
+STATUS_REFRESH_TIMEOUT_SECONDS = 25.0
 RETRIEVAL_DATASET_BATCH_SIZE = 20
 
 
@@ -703,13 +712,18 @@ class KnowledgeService:
                 self._document_readable(scope),
             ).limit(1))
             dataset_ids = (kb.ragflow_dataset_id, kb.restricted_dataset_id if has_restricted_docs else None)
-        for dataset_id in filter(None, dataset_ids):
-            try:
-                remote = await self.client.list_documents(dataset_id)
-                await self._sync_documents(scope, kb_id, remote)
-            except ApplicationError:
-                # 列表仍返回本地状态，外部服务恢复后再次刷新即可。
-                logger.warning("knowledge_status_refresh_failed", extra={"kb_id": str(kb_id)})
+        try:
+            # 为共享库、受限库和分页同步设置整体上限，避免串行上游调用耗尽浏览器等待时间。
+            async with asyncio.timeout(STATUS_REFRESH_TIMEOUT_SECONDS):
+                for dataset_id in filter(None, dataset_ids):
+                    try:
+                        remote = await self.client.list_documents(dataset_id)
+                        await self._sync_documents(scope, kb_id, remote)
+                    except ApplicationError:
+                        logger.warning("knowledge_status_refresh_failed", extra={"kb_id": str(kb_id)})
+        except TimeoutError:
+            # 上游缓慢时仍展示本地文档；下一次刷新重新核对状态，不把列表误判为空。
+            logger.warning("knowledge_status_refresh_timeout", extra={"kb_id": str(kb_id)})
         async with self.factory() as session:
             await self._role(session, scope)
             kb = await self._kb(session, scope, kb_id)
@@ -1147,19 +1161,20 @@ class KnowledgeService:
                 doc = rows.get(item.document_id)
                 if doc is None:
                     continue
-                if item.status == RAGFLOW_PARSE_COMPLETED:
+                status = normalize_document_status(item.status)
+                if status == RAGFLOW_PARSE_COMPLETED:
                     doc.status = "ready"
                     doc.error_code = None
                     doc.error_message = None
-                elif item.status == "FAIL":
+                elif status == "FAIL":
                     doc.status = "failed"
                     doc.error_code = "RAGFLOW_PARSE_FAILED"
-                    doc.error_message = (item.error or "")[:500] or None
-                elif item.status == "CANCEL":
+                    doc.error_message = (item.error or "")[:500] or "解析失败，请检查知识库模型和解析配置后重试"
+                elif status == "CANCEL":
                     doc.status = "failed"
                     doc.error_code = "RAGFLOW_PARSE_CANCELLED"
                     doc.error_message = "解析已取消"
-                elif item.status in ("RUNNING", "UNSTART") and doc.status in ("parsing", "configuring"):
+                elif status in ("RUNNING", "UNSTART") and doc.status in ("parsing", "configuring"):
                     doc.status = "parsing"
                 doc.progress = item.progress
                 doc.chunk_count = item.chunk_count

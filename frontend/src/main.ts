@@ -12,6 +12,7 @@ import ChatView from './views/ChatView.vue'
 import AdminView from './views/AdminView.vue'
 import ApiSettingsView from './views/ApiSettingsView.vue'
 import KnowledgeModelSettingsView from './views/knowledge/KnowledgeModelSettingsView.vue'
+import RagflowAdminView from './views/knowledge/RagflowAdminView.vue'
 import SystemLogsView from './views/SystemLogsView.vue'
 import AgentListView from './views/agents/AgentListView.vue'
 import AgentEditorView from './views/agents/AgentEditorView.vue'
@@ -59,6 +60,7 @@ const router = createRouter({
     { path: '/admin/plugins', component: CapabilityCenterView, meta: { admin: true, title: '插件管理' } },
     { path: '/admin/api-settings', component: ApiSettingsView, meta: { systemAdmin: true, title: 'API 配置' } },
     { path: '/admin/knowledge-model', component: KnowledgeModelSettingsView, meta: { systemAdmin: true, title: '知识库模型' } },
+    { path: '/admin/ragflow', component: RagflowAdminView, meta: { systemAdmin: true, title: 'RAGFlow 后台' } },
     { path: '/admin/system-logs', component: SystemLogsView, meta: { admin: true, title: '系统日志' } },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],

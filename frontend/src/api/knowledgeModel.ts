@@ -17,6 +17,9 @@ export interface EmbeddingStatus {
   environment_override: string
 }
 
+export type TextModelStatus = Pick<EmbeddingStatus, 'state' | 'model'>
+export interface RagflowAdminAccess { local_url: string; local_port: number }
+
 export interface EmbeddingSetup {
   preset: EmbeddingPreset
   api_key: string
@@ -53,4 +56,32 @@ export async function saveEmbedding(setup: EmbeddingSetup): Promise<EmbeddingSta
     { method: 'POST', body: JSON.stringify(setup) },
     modelSetupTimeout,
   ))
+}
+
+function parseTextStatus(value: unknown): TextModelStatus {
+  if (typeof value !== 'object' || value === null) throw new ApiError('解析辅助模型响应格式不正确', 502)
+  const checked = parseStatus({ ...value, environment_override: '' })
+  return { state: checked.state, model: checked.model }
+}
+
+export async function getTextModelStatus(): Promise<TextModelStatus> {
+  return parseTextStatus(await requestJson(settingsPath + '/text'))
+}
+
+export async function syncTextModel(): Promise<TextModelStatus> {
+  // 候选注册、真实文本调用和默认切换分别等待上游，需覆盖整个配置过程。
+  return parseTextStatus(await requestJson(settingsPath + '/text', { method: 'POST' }, 120_000))
+}
+
+export async function getRagflowAdminAccess(): Promise<RagflowAdminAccess> {
+  const value = await requestJson(settingsPath + '/access')
+  if (typeof value !== 'object' || value === null || !('local_url' in value) || !('local_port' in value)
+    || typeof value.local_url !== 'string' || !Number.isInteger(value.local_port)
+    || Number(value.local_port) < 1 || Number(value.local_port) > 65535) {
+    throw new ApiError('RAGFlow 后台入口响应格式不正确', 502)
+  }
+  const port = Number(value.local_port)
+  // 入口是部署电脑的回环地址，不能由响应注入任意外部网址。
+  if (value.local_url !== `http://127.0.0.1:${port}/admin`) throw new ApiError('RAGFlow 后台地址不正确', 502)
+  return { local_url: value.local_url, local_port: port }
 }

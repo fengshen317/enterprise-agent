@@ -116,6 +116,8 @@ FastAPI 默认使用 Compose 内网地址 `http://ragflow:80`。内置部署的 
 
 ### RAGFlow 运维入口
 
+工作台系统管理员现在可从侧栏「RAGFlow 后台」查看本机地址、远程隧道与独立账号登录说明；「知识库模型」可配置向量模型，并验证使用工作台默认文本模型作为 RAGFlow 的关键词/问题提取模型。工作台聊天模型与 RAGFlow 文本模型分开保存。具体实现和恢复记录见 [RAGFlow 解析恢复与管理入口](../docs/development/RAGFlow解析恢复与管理入口.md)。
+
 RAGFlow 界面绑定服务器的 `127.0.0.1:9388`。在自己的电脑建立 SSH 隧道，再访问 `http://127.0.0.1:9388/admin`。若改过 `EA_RAGFLOW_UI_PORT`，同步修改隧道目标端口。
 
 ```bash
