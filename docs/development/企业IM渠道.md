@@ -86,6 +86,8 @@ Stream 回调在入站处理返回后才发送成功 ACK。处理抛异常时连
 
 扫码由腾讯的 [QQ Bot Python SDK](https://github.com/tencent-connect/qqbot-agent-sdk) 发起。扫码授权短期保留在 API 进程内，只能由发起授权的系统管理员登录会话查询、取消和确认。API 重启或授权过期后重新取码。起始接口为 `POST /api/channels/qq/onboarding`，返回会话 ID 和官方二维码链接。页面轮询 `GET /api/channels/qq/onboarding/{id}`，确认使用 `POST /api/channels/qq/onboarding/{id}/confirm`，取消使用 `DELETE /api/channels/qq/onboarding/{id}`。扫码取得的密钥不返回浏览器。确认时沿用企业应用的配置和加密逻辑。
 
+查询扫码状态时，浏览器等待 5 秒。查询超时或网关返回 504 时，页面保留二维码和授权链接，等待 2 秒后用同一会话重试。查询恢复后，页面显示最新授权状态。主动取消或离开配置面板会停止重试。授权过期后需重新取码。
+
 ## 员工绑定
 
 1. 系统管理员在对应渠道页保存应用凭证，QQ 支持扫码取得凭证。保存和停用影响整个部署，空间管理员可以管理自己的绑定。
