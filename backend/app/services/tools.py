@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.capabilities.registry import ToolRegistry, build_default_registry
@@ -20,10 +20,12 @@ from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.models.agent import WorkspaceToolPolicy
 from app.models.conversation import Conversation, Run
+from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.models.tool_call import ToolCall
 from app.schemas.auth import ResourceScope
-from app.schemas.knowledge import KnowledgeSearchArgs, KnowledgeSearchResult
-from app.schemas.tools import RunStatsArgs, RunStatsResult, ToolCallView
+from app.schemas.chat_agent import PROGRESS_TOOL
+from app.schemas.knowledge import KNOWLEDGE_TOOL, KnowledgeSearchArgs
+from app.schemas.tools import CITATION_PREVIEW_CHARACTERS, KnowledgeCitation, RunStatsArgs, RunStatsResult, ToolCallView
 from app.services.agent_assembler import AgentAssembler
 from app.services.auth import require_membership
 from app.services.knowledge import KnowledgeService
@@ -95,6 +97,7 @@ class ToolExecutor:
         self.factory, self.settings, self.run_id = factory, settings, run_id
         self.knowledge_service = knowledge_service
         self.registry = registry or build_default_registry(settings, knowledge_service)
+        self.citation_indices: dict[tuple[UUID, str], int] = {}
         self.progress_guard = ToolProgressGuard(settings.tool_no_progress_limit)
         self.approval_service = approval_service
         self.schedule_store = schedule_store
@@ -250,7 +253,7 @@ class ToolExecutor:
             scope = await self._scope(session)
         return await query_run_stats(self.factory, scope, arguments)
 
-    async def _knowledge(self, arguments: KnowledgeSearchArgs) -> KnowledgeSearchResult:
+    async def _knowledge(self, arguments: KnowledgeSearchArgs) -> dict[str, object]:
         """按当前运行身份检索知识库，权限不接受模型参数。
 
         Args:
@@ -266,7 +269,14 @@ class ToolExecutor:
             raise ApplicationError("KNOWLEDGE_DISABLED", "知识库功能未启用", 503)
         async with self.factory() as session:
             scope = await self._scope(session)
-        return await self.knowledge_service.retrieve(scope, arguments)
+        result = await self.knowledge_service.retrieve(scope, arguments)
+        chunks = []
+        # 主图和子图共享此运行执行器；分配编号期间没有 await，并行召回同一片段时也沿用原编号。
+        for chunk in result.chunks:
+            key = (chunk.document_id, chunk.content)
+            index = self.citation_indices.setdefault(key, len(self.citation_indices) + 1)
+            chunks.append({**chunk.model_dump(mode="json"), "index": index})
+        return {"chunks": chunks}
 
     async def _finish(
         self,
@@ -278,6 +288,7 @@ class ToolExecutor:
         *,
         from_statuses: tuple[str, ...] = ("running", "awaiting_approval"),
         diagnostics: Mapping[str, object] | None = None,
+        source_chunks: list[dict[str, object]] | None = None,
     ) -> None:
         """只更新当前运行的审计，成功提交前再次检查权限。
 
@@ -289,6 +300,7 @@ class ToolExecutor:
             days: 旧运行统计字段。
             from_statuses: 允许迁移的起始状态。
             diagnostics: 从适配器取得的有界诊断字段。
+            source_chunks: 与成功工具结果一同提交的引用摘录。
         """
         async with self.factory.begin() as session:
             if status == "completed":
@@ -302,7 +314,10 @@ class ToolExecutor:
                         ToolCall.run_id == self.run_id,
                         ToolCall.status.in_(from_statuses),
                     )
-                    .values(status=status, days=days, result=result, error_code=error_code, finished_at=now)
+                    .values(
+                        status=status, days=days, result=result, error_code=error_code,
+                        finished_at=now, source_chunks=source_chunks,
+                    )
                     .returning(ToolCall.tool_name, ToolCall.created_at)
                 )
             ).one_or_none()
@@ -446,7 +461,17 @@ class ToolExecutor:
             audit = spec.audit(arguments, result)
             raw_days = getattr(arguments, "days", None)
             days = raw_days if isinstance(raw_days, int) else None
-            await self._finish(identifier, "completed", json.dumps(audit, ensure_ascii=False, default=str), None, days)
+            source_chunks = None
+            if name == KNOWLEDGE_TOOL and isinstance(result, dict):
+                source_chunks = []
+                for chunk in result["chunks"]:
+                    citation = KnowledgeCitation.model_validate(chunk)
+                    citation.content = citation.content[:CITATION_PREVIEW_CHARACTERS]
+                    source_chunks.append(citation.model_dump(mode="json"))
+            await self._finish(
+                identifier, "completed", json.dumps(audit, ensure_ascii=False, default=str), None, days,
+                source_chunks=source_chunks,
+            )
             if approval_approved and self.approval_service is not None:
                 await self.approval_service.mark_executed(identifier)
             return self._envelope(True, identifier, spec.risk, result)
@@ -477,7 +502,7 @@ class ToolExecutor:
                 diagnostics = {"phase": "transport"}
             elif isinstance(exc, ApplicationError):
                 code = exc.code
-                if code.startswith("REPORT_") or code in {"TOOL_NO_PROGRESS", "TOOL_CALL_LIMIT"}:
+                if code.startswith(("REPORT_", "PROGRESS_")) or code in {"TOOL_NO_PROGRESS", "TOOL_CALL_LIMIT"}:
                     error_message = exc.message
             else:
                 code = "TOOL_EXECUTION_FAILED"
@@ -531,4 +556,37 @@ async def list_tool_calls(
             )
             .order_by(ToolCall.created_at, ToolCall.id)
         )
-        return [ToolCallView.model_validate(row) for row in rows]
+        views = [ToolCallView.model_validate(row) for row in rows]
+        document_ids = {chunk.document_id for view in views for chunk in view.source_chunks or []}
+        if document_ids:
+            readable = set(await session.scalars(
+                select(KnowledgeDocument.id)
+                .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.kb_id)
+                .where(
+                    KnowledgeDocument.id.in_(document_ids),
+                    KnowledgeBase.workspace_id == scope.workspace_id,
+                    or_(KnowledgeBase.visibility == "workspace", KnowledgeBase.owner_user_id == scope.user_id),
+                    KnowledgeService.document_readable(scope),
+                )
+            ))
+            redacted_sources: set[str] = set()
+            for view in views:
+                if view.source_chunks:
+                    visible = [chunk for chunk in view.source_chunks if chunk.document_id in readable]
+                    if len(visible) < len(view.source_chunks):
+                        redacted_sources.add(str(view.id))
+                        if view.tool_name == KNOWLEDGE_TOOL and view.result:
+                            # 新旧界面分别从摘录和审计摘要读取文件名，两处必须使用同一份可见清单。
+                            audit = json.loads(view.result)
+                            audit["chunks"] = [
+                                chunk.model_dump(mode="json", include={"document_id", "document_name", "similarity"})
+                                for chunk in visible
+                            ]
+                            view.result = json.dumps(audit, ensure_ascii=False)
+                    view.source_chunks = visible
+            # 摘要可能来自已撤权的片段，读取历史时间线时一并收回。
+            for view in views:
+                if redacted_sources and view.tool_name == PROGRESS_TOOL and view.result:
+                    if json.loads(view.result).get("source_call_id") in redacted_sources:
+                        view.result = None
+        return views

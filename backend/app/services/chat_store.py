@@ -4,7 +4,7 @@ import json
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, select, update
+from sqlalchemy import Select, and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.context_types import ContextMessage, ContextState
@@ -19,7 +19,11 @@ from app.schemas.auth import ResourceScope
 from app.schemas.chat import (
     MAX_CHAT_ATTACHMENTS,
     ChatAttachmentView,
+    ClarificationAnswer,
+    ClarificationRequest,
+    ClarificationView,
     ConversationView,
+    MessageExecution,
     MessagePage,
     MessageView,
     RunCreate,
@@ -40,6 +44,41 @@ from app.services.materials import MaterialStore, attachment_view, owned_attachm
 from app.services.report_store import read_report, report_refs, report_view
 
 ACTIVE = ("pending", "running")
+MAX_CONTINUATION_RECEIPTS = 32
+
+
+async def _message_views(session: AsyncSession, query: Select[tuple[Message]]) -> list[MessageView]:
+    """批量关联运行与报告，避免历史列表为每一条消息单独读取执行记录。
+
+    Args:
+        session: 当前只读或提交事务。
+        query: 已限定对话或运行的消息查询，保留调用方的排序与分页。
+
+    Returns:
+        包含公开执行摘要的消息，普通用户消息没有运行摘要。
+    """
+    activity = select(ToolCall.id).where(
+        ToolCall.run_id == Run.id,
+        or_(ToolCall.tool_name != "model_request", ToolCall.status.in_(("failed", "cancelled"))),
+    ).correlate(Run).exists()
+    rows = (await session.execute(
+        query.add_columns(
+            Run.input_sequence, Run.started_at, Run.finished_at,
+            Run.clarification_context["answer"]["question_id"].as_string(), activity,
+        ).outerjoin(Run, and_(Run.id == Message.run_id, Run.conversation_id == Message.conversation_id))
+    )).all()
+    refs = await report_refs(session, [row[0].id for row in rows if row[0].role == "assistant"])
+    views = []
+    for message, sequence, start, end, parent, has_activity in rows:
+        view = MessageView.model_validate(message)
+        if message.role == "assistant" and sequence is not None:
+            view.execution = MessageExecution(
+                continued_from=UUID(parent) if parent else None, input_sequence=sequence,
+                started_at=start, finished_at=end, has_activity=has_activity,
+            )
+        view.reports = refs.get(message.id, [])
+        views.append(view)
+    return views
 
 
 class ChatStore:
@@ -131,24 +170,18 @@ class ChatStore:
         async with self.factory() as session:
             if await session.get(Conversation, conversation_id) is None:
                 raise ApplicationError("CONVERSATION_NOT_FOUND", "对话不存在", 404)
-            rows = list(
-                await session.scalars(
-                    select(Message)
-                    .where(Message.conversation_id == conversation_id, Message.sequence > after)
-                    .order_by(Message.sequence)
-                    .limit(limit + 1)
-                )
+            views = await _message_views(
+                session, select(Message)
+                .where(Message.conversation_id == conversation_id, Message.sequence > after)
+                .order_by(Message.sequence)
+                .limit(limit + 1),
             )
             active = await session.scalar(
                 select(Run.id).where(Run.conversation_id == conversation_id, Run.status.in_(ACTIVE))
             )
-            refs = await report_refs(session, [row.id for row in rows[:limit] if row.role == "assistant"])
             return MessagePage(
-                items=[
-                    MessageView.model_validate(row).model_copy(update={"reports": refs.get(row.id, [])})
-                    for row in rows[:limit]
-                ],
-                has_more=len(rows) > limit,
+                items=views[:limit],
+                has_more=len(views) > limit,
                 active_run_id=active,
             )
 
@@ -203,6 +236,16 @@ class ChatStore:
                 )
                 original_ids = [item["id"] for item in original.attachments] if original is not None else []
                 requested_ids = [str(value) for value in ids]
+                answer = body.clarification_answer
+                expected_answer = answer.model_dump(mode="json") if answer else None
+                saved_context = existing.clarification_context or {}
+                if expected_answer != saved_context.get("answer"):
+                    raise ApplicationError("IDEMPOTENCY_CONFLICT", "该提交标识已经用于另一份回复", 409)
+                if saved_context:
+                    # 已继承的原件不属于浏览器重试时显式提交的附件。
+                    submitted_ids = saved_context["submitted_attachment_ids"]
+                    assert isinstance(submitted_ids, list)
+                    original_ids = submitted_ids
                 if files and requested_ids != original_ids:
                     # 旧附件用来源对话生成标识，升级后仍可重试当时的上传请求。
                     requested_ids = [str(value) for value in body.attachment_ids] + [
@@ -220,6 +263,11 @@ class ChatStore:
                 is not None
             ):
                 raise ApplicationError("RUN_IN_PROGRESS", "当前对话正在生成，请等待或停止后重试", 409)
+            continuation, inherited = await self._consume_clarification(session, conversation, body, ids)
+            # 保留原件供模型对照补件；重复引用同一份资料只占一个附件名额。
+            ids = list(dict.fromkeys([*inherited, *ids]))
+            if len(ids) > MAX_CHAT_ATTACHMENTS:
+                raise ApplicationError("CHAT_ATTACHMENTS_INVALID", "原件和本次补充的附件合计最多 4 个", 422)
             rows = await MaterialStore.persist(session, scope, ids, files, conversation_id) if ids else []
             attachments = [attachment_view(row) for row in rows]
             vision = any(view.media_type in IMAGE_MIME.values() for view in attachments)
@@ -233,6 +281,7 @@ class ChatStore:
                 model=image_model if vision else model,
                 agent_profile_id=agent_profile_id,
                 agent_snapshot=agent_snapshot or {},
+                clarification_context=continuation,
             )
             session.add(run)
             # 显式 flush 避免没有 ORM relationship 时插入顺序依赖偶然的工作单元排序。
@@ -267,6 +316,43 @@ class ChatStore:
             await session.flush()
             return await self._snapshot(session, run)
 
+    @staticmethod
+    async def _consume_clarification(
+        session: AsyncSession, conversation: Conversation, body: RunCreate, submitted_ids: list[UUID],
+    ) -> tuple[dict[str, object] | None, list[UUID]]:
+        """在对话锁内消费最新卡片，使同一个答案至多创建一个后续运行。"""
+        answer = body.clarification_answer
+        latest = await session.scalar(select(Message).where(
+            Message.conversation_id == conversation.id,
+            Message.sequence == conversation.next_message_sequence - 1,
+            Message.role == "assistant",
+        ))
+        card = ClarificationView.model_validate(latest.clarification) if latest and latest.clarification else None
+        if answer is None:
+            if card and card.status == "pending" and latest is not None:
+                latest.clarification = card.model_copy(update={"status": "dismissed"}).model_dump(mode="json")
+            return None, []
+        if not latest or not card or card.id != answer.question_id or card.status != "pending":
+            raise ApplicationError("CLARIFICATION_NOT_PENDING", "问题已处理或不属于当前对话，请刷新后查看", 409)
+        chosen = set(answer.selected_options)
+        if (
+            chosen.difference(card.options)
+            or (len(chosen) > 1 and (card.mode == "single" or chosen.intersection(card.exclusive_options)))
+        ):
+            raise ApplicationError("CLARIFICATION_INVALID_ANSWER", "所选答案与问题选项不匹配", 422)
+        previous = (await session.scalars(select(Run).where(Run.id == latest.run_id))).one()
+        original = (await session.scalars(select(Message).where(
+            Message.conversation_id == conversation.id, Message.sequence == previous.input_sequence,
+        ))).one()
+        goal_sequence = (previous.clarification_context or {}).get("goal_sequence", previous.input_sequence)
+        latest.clarification = card.model_copy(update={
+            "status": "answered", "selected_options": answer.selected_options, "answer_text": answer.text,
+        }).model_dump(mode="json")
+        return {
+            "answer": answer.model_dump(mode="json"), "goal_sequence": goal_sequence,
+            "submitted_attachment_ids": [str(value) for value in submitted_ids],
+        }, [UUID(str(item["id"])) for item in original.attachments]
+
     async def attachment(self, scope: ResourceScope, conversation_id: UUID, attachment_id: UUID) -> ChatAttachment:
         """返回本人当前空间中的原件，归档对话仍可查看文件。"""
         async with self.factory() as session:
@@ -300,17 +386,17 @@ class ChatStore:
         Returns:
             状态和内容的快照。
         """
-        message = (await session.scalars(select(Message).where(Message.run_id == run.id))).one()
+        (message_view,) = await _message_views(session, select(Message).where(Message.run_id == run.id))
         approval = await session.scalar(
             select(Approval)
             .where(Approval.run_id == run.id, Approval.status == "pending")
             .order_by(Approval.requested_at.desc(), Approval.id.desc())
             .limit(1)
         )
-        refs = await report_refs(session, [message.id])
         return RunSnapshot(
             run=RunView.model_validate(run),
-            message=MessageView.model_validate(message).model_copy(update={"reports": refs.get(message.id, [])}),
+            message=message_view,
+            clarification=message_view.clarification,
             approval=self._approval_view(approval) if approval is not None else None,
         )
 
@@ -387,7 +473,7 @@ class ChatStore:
             return found is not None
 
     async def run_scope(self, run_id: UUID) -> ResourceScope | None:
-        """从运行反查可信用户和空间，供自动检索使用。
+        """从运行反查可信用户和空间，供运行诊断使用。
 
         Args:
             run_id: 运行标识。
@@ -406,35 +492,6 @@ class ChatStore:
             if row is None or row[0] is None or row[1] is None:
                 return None
             return ResourceScope(row[0], row[1])
-
-    async def record_auto_retrieval(
-        self, run_id: UUID, query: str, chunks: list[dict[str, object]], error_code: str | None = None
-    ) -> None:
-        """记录自动知识库检索审计，不占工具配额。
-
-        Args:
-            run_id: 当前运行。
-            query: 检索问题（已截断）。
-            chunks: 命中的 chunk 摘要。
-            error_code: 失败时的错误码。
-        """
-        from datetime import UTC, datetime
-        from uuid import uuid4
-
-        async with self.factory.begin() as session:
-            now = datetime.now(UTC)
-            status = "completed" if error_code is None else "failed"
-            session.add(
-                ToolCall(
-                    id=uuid4(),
-                    run_id=run_id,
-                    tool_name="auto_knowledge_retrieval",
-                    status=status,
-                    result=json.dumps({"query": query, "chunks": chunks}, ensure_ascii=False),
-                    error_code=error_code,
-                    finished_at=now,
-                )
-            )
 
     async def begin_run(self, run_id: UUID) -> ContextState | None:
         """领取运行并从业务消息重建上下文，跳过失败回复及其输入。
@@ -481,6 +538,10 @@ class ChatStore:
                 or (row.role == "user" and (row.sequence in successful_inputs or row.sequence == run.input_sequence))
             ]
             history, images = await self._attachment_history(session, run, conversation, eligible)
+            if run.clarification_context and history:
+                latest = history[-1]
+                continuation = await self._continuation_context(session, run)
+                history[-1] = ContextMessage(latest.sequence, latest.role, continuation + "\n\n" + latest.content)
             return ContextState(
                 run_id,
                 conversation.summary,
@@ -490,6 +551,33 @@ class ChatStore:
                 eligible[-1].content if eligible else None,
                 images,
             )
+
+    @staticmethod
+    async def _continuation_context(session: AsyncSession, run: Run) -> str:
+        """恢复原目标和已提交动作的引用，知识库内容在需要时按现有权限重读。"""
+        context = run.clarification_context or {}
+        answer = ClarificationAnswer.model_validate(context["answer"])
+        goal_sequence = context["goal_sequence"]
+        assert isinstance(goal_sequence, int)
+        goal = await session.scalar(select(Message.content).where(
+            Message.conversation_id == run.conversation_id, Message.sequence == goal_sequence,
+        ))
+        question = (await session.scalars(select(Message).where(
+            Message.conversation_id == run.conversation_id, Message.run_id == answer.question_id,
+        ))).one()
+        card = ClarificationView.model_validate(question.clarification)
+        # 仅向模型提供已成功的操作标识；旧文档片段和工具返回的敏感值不能重新注入。
+        records = (await session.execute(select(ToolCall.tool_name, ToolCall.id).join(Run, Run.id == ToolCall.run_id)
+            .where(Run.conversation_id == run.conversation_id, Run.input_sequence >= goal_sequence,
+                   Run.input_sequence < run.input_sequence, ToolCall.status == "completed",
+                   ToolCall.tool_name.not_in(("model_request", "ask_user", "report_progress")))
+            .order_by(ToolCall.created_at.desc(), ToolCall.id.desc()).limit(MAX_CONTINUATION_RECEIPTS))).all()
+        details = {
+            "原始目标": goal, "待确认问题": card.question, "已选答案": answer.selected_options,
+            "用户补充": answer.text,
+            "已完成操作（勿重复执行写入）": [{"工具": name, "记录": str(key)} for name, key in records],
+        }
+        return "用户回复了上一轮的询问；依照最新消息继续或调整原任务。\n" + json.dumps(details, ensure_ascii=False)
 
     @staticmethod
     async def _attachment_history(
@@ -702,7 +790,8 @@ class ChatStore:
         return content
 
     async def finish(
-        self, run_id: UUID, content: str | None, status: str, code: str | None = None, error: str | None = None
+        self, run_id: UUID, content: str | None, status: str, code: str | None = None, error: str | None = None,
+        *, clarification: ClarificationRequest | None = None,
     ) -> tuple[str, str | None] | None:
         """以锁保护终态，取消请求先提交时优先收敛为取消。
 
@@ -712,6 +801,7 @@ class ChatStore:
             status: 目标终态。
             code: 安全错误码。
             error: 安全错误说明。
+            clarification: 仅随成功终态持久化的待答问题。
 
         Returns:
             实际提交的终态及错误码，运行已结束时为空。
@@ -727,6 +817,9 @@ class ChatStore:
             run.error_code, run.error_message = code, error
             message = await session.scalar(select(Message).where(Message.run_id == run_id).with_for_update())
             if message is not None:
+                if status == "completed" and clarification is not None:
+                    card = ClarificationView(id=run.id, **clarification.model_dump())
+                    message.clarification = card.model_dump(mode="json")
                 if content is not None:
                     message.content = content
                 if status == "cancelled":

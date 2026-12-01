@@ -1,12 +1,23 @@
 """对话规划和委派的有界输入，身份始终由服务端绑定。"""
 
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 PLAN_TOOL = "update_plan"
 DELEGATE_TOOL = "delegate_tasks"
 CHILD_TOOL = "delegate_agent"
+ASK_USER_TOOL = "ask_user"
+PROGRESS_TOOL = "report_progress"
+
+
+class ProgressArgs(BaseModel):
+    """只接收一条用户可见的发现及其业务结果依据。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    source_call_id: UUID = Field(description="当前运行内已成功业务工具返回的 audit_id")
+    message: str = Field(min_length=1, max_length=180, pattern=r"^[^\r\n]+$", description="用户可读的一句进展")
 
 
 class PlanItem(BaseModel):

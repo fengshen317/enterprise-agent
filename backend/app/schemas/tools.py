@@ -24,6 +24,19 @@ class RunStatsResult(BaseModel):
     counts: dict[str, int]
 
 
+CITATION_PREVIEW_CHARACTERS = 500
+
+
+class KnowledgeCitation(BaseModel):
+    """本轮回答的来源编号与用户可展开的摘录。"""
+
+    index: int = Field(ge=1)
+    document_id: UUID
+    document_name: str
+    content: str
+    similarity: float | None = None
+
+
 class ToolCallView(BaseModel):
     """归属鉴权后的工具执行记录。"""
 
@@ -38,6 +51,7 @@ class ToolCallView(BaseModel):
     days: int | None
     status: Literal["awaiting_approval", "running", "completed", "failed", "cancelled", "denied", "expired"]
     result: str | None
+    source_chunks: list[KnowledgeCitation] | None = None
     error_code: str | None
     created_at: datetime
     finished_at: datetime | None

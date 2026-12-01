@@ -3,6 +3,14 @@ import { ApiError, requestJson } from './client'
 export type ToolRisk = 'read' | 'write' | 'delete' | 'external'
 export type ToolCallStatus = 'awaiting_approval' | 'running' | 'completed' | 'failed' | 'cancelled' | 'denied' | 'expired'
 
+export interface SourceChunk {
+  index: number
+  content: string
+  document_name: string
+  similarity: number | null
+  document_id?: string
+}
+
 export interface Tool {
   key: string
   version: number
@@ -29,6 +37,7 @@ export interface ToolCall {
   days: number | null
   status: ToolCallStatus
   result: string | null
+  source_chunks?: SourceChunk[] | null
   error_code: string | null
   created_at: string
   finished_at: string | null
@@ -36,6 +45,12 @@ export interface ToolCall {
 
 function record(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null }
 function invalid(): never { throw new ApiError('服务返回的数据格式不正确', 502) }
+export function isSourceChunk(value: unknown): value is SourceChunk {
+  return record(value) && typeof value.index === 'number' && Number.isSafeInteger(value.index) && value.index > 0
+    && typeof value.content === 'string' && !!value.content.trim() && typeof value.document_name === 'string'
+    && (value.similarity === null || typeof value.similarity === 'number')
+    && (value.document_id === undefined || typeof value.document_id === 'string')
+}
 export function parseTool(value: unknown): Tool {
   if (!record(value) || typeof value.key !== 'string' || typeof value.version !== 'number'
     || typeof value.display_name !== 'string' || typeof value.description !== 'string'
@@ -66,6 +81,7 @@ export async function getToolCalls(runId: string): Promise<ToolCall[]> {
       && (item.days === null || typeof item.days === 'number')
       && ['awaiting_approval', 'running', 'completed', 'failed', 'cancelled', 'denied', 'expired'].includes(String(item.status))
       && (item.result === null || typeof item.result === 'string')
+      && (item.source_chunks == null || (Array.isArray(item.source_chunks) && item.source_chunks.every(isSourceChunk)))
       && (item.error_code === null || typeof item.error_code === 'string')
       && typeof item.created_at === 'string' && (item.finished_at === null || typeof item.finished_at === 'string')
   })) throw new ApiError('工具记录格式不正确，请重新加载', 502)

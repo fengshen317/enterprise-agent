@@ -37,8 +37,7 @@ def knowledge_specs(settings: Settings) -> list[ToolSpec]:
             if not selected:
                 raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "没有可用的知识库", 403)
             arguments = arguments.model_copy(update={"kb_ids": list(selected)})
-        result = await context.executor._knowledge(arguments)
-        return result.model_dump(mode="json")
+        return await context.executor._knowledge(arguments)
 
     def search_audit(arguments: BaseModel, result: object) -> dict[str, object]:
         """审计只保存查询摘要和来源标识，不保存正文。

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Protocol
 from app.agents.llm import create_llm, validate_llm
 from app.core.config import Settings
 from app.core.errors import ApplicationError
+from app.schemas.chat import ClarificationRequest
+from app.schemas.chat_agent import ASK_USER_TOOL, PROGRESS_TOOL
 
 if TYPE_CHECKING:
     from app.capabilities.spec import AgentAssembly
@@ -90,6 +92,7 @@ class DeepSeekProvider:
         self.tool_executor = tool_executor
         self.assembly = assembly
         self.child_role = child_role
+        self.clarification: ClarificationRequest | None = None
 
     def validate(self) -> None:
         """缺少凭证时明确拒绝生成，仍允许查看已有历史。"""
@@ -174,12 +177,13 @@ class DeepSeekProvider:
             """
             if executor is None or request.tool_call["name"] not in permitted:
                 raise ApplicationError("TOOL_NOT_ALLOWED", "当前工具未获授权", 403)
-            return ToolMessage(
-                content=await executor.invoke(
-                    request.tool_call["name"], request.tool_call["args"], reserve_final=self.child_role is not None
-                ),
-                tool_call_id=request.tool_call["id"],
-            )
+            name = request.tool_call["name"]
+            result = await executor.invoke(name, request.tool_call["args"], reserve_final=self.child_role is not None)
+            if name == ASK_USER_TOOL:
+                envelope = json.loads(result)
+                if envelope["ok"]:
+                    self.clarification = ClarificationRequest.model_validate(envelope["data"])
+            return ToolMessage(content=result, tool_call_id=request.tool_call["id"])
 
         @wrap_model_call
         async def authorized_model(
@@ -194,6 +198,10 @@ class DeepSeekProvider:
             Returns:
                 仅允许注册工具的模型响应。
             """
+
+            # 已成功提出问题时直接结束本图；参数无效的工具结果仍允许模型修正。
+            if self.clarification is not None:
+                return ModelResponse(result=[AIMessage(content=self.clarification.question)])
 
             async def invoke_model() -> ModelResponse:
                 """将单次模型动作作为重试边界，避免重放已完成工具。"""
@@ -232,6 +240,8 @@ class DeepSeekProvider:
                             else [*content, {"type": "text", "text": notice}]
                         )
                         model_request = request.override(system_message=SystemMessage(content=updated_content))
+                    if not budget.business_calls:
+                        active_tools = [tool for tool in active_tools if tool.name != PROGRESS_TOOL]
                 model_request = model_request.override(tools=list(active_tools))
                 if on_preview is None:
                     return await handler(model_request)
@@ -256,6 +266,11 @@ class DeepSeekProvider:
                             raise ApplicationError("TOOLS_DISABLED", "当前问答不支持执行工具", 422)
                         if call["name"] not in permitted:
                             raise ApplicationError("TOOL_NOT_ALLOWED", "当前工具未获授权", 403)
+                    # 图会并发执行同批工具；一旦需要用户决定，同批其余动作必须先暂停。
+                    question = next((call for call in message.tool_calls if call["name"] == ASK_USER_TOOL), None)
+                    if question is not None:
+                        message.tool_calls = [question]
+                        message.content = ""
             return response
 
         model = create_llm(self.settings, streaming=True, vision=bool(images))
@@ -328,7 +343,7 @@ class DeepSeekProvider:
                             yield message.text
                 if on_preview is not None:
                     on_preview("")
-            if closing_due_to_budget and has_answer and self.child_role is None:
+            if closing_due_to_budget and has_answer and self.child_role is None and self.clarification is None:
                 from app.services.tool_budget import BUDGET_CLOSING_NOTE
 
                 yield "\n\n> " + BUDGET_CLOSING_NOTE

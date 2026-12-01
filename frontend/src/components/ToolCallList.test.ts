@@ -2,6 +2,7 @@ import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import ToolCallList from './ToolCallList.vue'
 import { getToolCalls, type ToolCall } from '../api/tools'
+import type { Clarification } from '../api/chat'
 
 vi.mock('../api/tools', () => ({ getToolCalls: vi.fn() }))
 beforeEach(() => { vi.resetAllMocks() })
@@ -16,7 +17,7 @@ it('展开后才查询并展示真实执行结果', async () => {
   await wrapper.get('details').trigger('toggle')
   await flushPromises()
   expect(getToolCalls).toHaveBeenCalledWith('r1')
-  expect(wrapper.text()).toContain('查询成功')
+  expect(wrapper.text()).toContain('已查询运行统计')
   expect(wrapper.text()).toContain('共 2 次运行')
   expect(wrapper.text()).toContain('包含本次')
   wrapper.unmount()
@@ -32,7 +33,8 @@ it('失败和没有调用不会展示成查询成功', async () => {
   vi.mocked(getToolCalls).mockResolvedValue([])
   await wrapper.setProps({ messageStatus: 'interrupted' })
   await flushPromises()
-  expect(wrapper.text()).toContain('尚无工具调用')
+  expect(wrapper.find('.tool-calls').exists()).toBe(false)
+  expect(wrapper.get('[role="status"]').text()).toBe('本轮生成已中断')
   wrapper.unmount()
 })
 
@@ -65,7 +67,7 @@ it('查询异常显示可重试提示', async () => {
   vi.mocked(getToolCalls).mockResolvedValue([row])
   await wrapper.get('button').trigger('click')
   await flushPromises()
-  expect(wrapper.text()).toContain('查询成功')
+  expect(wrapper.text()).toContain('已查询运行统计')
   wrapper.unmount()
 })
 
@@ -80,6 +82,38 @@ it('展示知识库检索来源摘要', async () => {
   expect(wrapper.text()).toContain('知识库检索')
   expect(wrapper.text()).toContain('命中 2 条来源')
   expect(wrapper.text()).toContain('员工手册.pdf')
+  expect(wrapper.text()).not.toContain('检索词')
+  wrapper.unmount()
+})
+
+it('同一制度的多次检索显示各自可见的查询词和命中数，长词单行节选', async () => {
+  const source = { index: 1, document_name: '差旅制度', content: '制度依据', similarity: null }
+  const search = { ...row, tool_name: 'search_knowledge_base', source_chunks: [source] }
+  vi.mocked(getToolCalls).mockResolvedValue([
+    { ...search, id: 'travel', result: JSON.stringify({ query: '  火车票\n 报销  ' }) },
+    { ...search, id: 'hotel', result: JSON.stringify({ query: '住宿标准' + '长'.repeat(100) }) },
+    { ...search, id: 'blank', result: JSON.stringify({ query: '  ' }) },
+  ])
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
+  await flushPromises()
+  const details = wrapper.findAll('.tool-calls__result').map(item => item.text())
+  expect(details[0]).toBe('检索词「火车票 报销」 · 命中 1 条来源')
+  expect(details[1]).toMatch(/^检索词「住宿标准长{1,48}…」 · 命中 1 条来源$/u)
+  expect(details[2]).toBe('知识库检索 · 命中 1 条来源')
+  wrapper.unmount()
+})
+
+it('合并本轮主动检索和历史预检索编号，跳过没有来源正文的历史审计', async () => {
+  const first = { index: 1, document_name: '文档一', content: '第一段', similarity: null }
+  const second = { index: 2, document_name: '文档二', content: '第二段', similarity: 0.9 }
+  vi.mocked(getToolCalls).mockResolvedValue([
+    { ...row, id: 'old', tool_name: 'auto_knowledge_retrieval', result: JSON.stringify({ chunks: [first] }) },
+    { ...row, id: 'tool', tool_name: 'search_knowledge_base', source_chunks: [second, first] },
+    { ...row, id: 'legacy-tool', tool_name: 'search_knowledge_base', result: '{"chunks":[{"document_name":"无编号"}]}' },
+  ])
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
+  await flushPromises()
+  expect(wrapper.emitted('auto-chunks')?.at(-1)).toEqual([[first, second]])
   wrapper.unmount()
 })
 
@@ -155,5 +189,120 @@ it('重复查询显示停止该路径而不是服务故障', async () => {
   await flushPromises()
   expect(wrapper.text()).toContain('重复查询没有新信息，已停止该查询路径')
   expect(wrapper.text()).not.toContain('查询服务暂时不可用')
+  wrapper.unmount()
+})
+
+it('没有业务活动的普通历史回答不展示过程，也不读取审计', async () => {
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', hasActivity: false, preload: true } })
+  await flushPromises()
+  expect(wrapper.find('details').exists()).toBe(false)
+  expect(getToolCalls).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('模型请求取消后可查看中断记录，只有普通请求时隐藏空时间线', async () => {
+  const model = { ...row, tool_name: 'model_request', result: null }
+  vi.mocked(getToolCalls).mockResolvedValue([{ ...model, status: 'cancelled', error_code: 'MODEL_CANCELLED' }])
+  const cancelled = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'interrupted', hasActivity: true, preload: true } })
+  await flushPromises()
+  expect(cancelled.get('[aria-label="执行时间线"]').text()).toContain('已停止')
+  cancelled.unmount()
+  vi.mocked(getToolCalls).mockResolvedValue([model])
+  const ordinary = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', hasActivity: true, preload: true } })
+  await flushPromises()
+  expect(ordinary.find('.tool-calls').exists()).toBe(false)
+  ordinary.unmount()
+})
+
+const question: Clarification = {
+  id: 'parent', question: '通知适用于哪些人？', mode: 'multiple', options: ['正式员工', '实习生'],
+  status: 'answered', selected_options: ['正式员工', '实习生'], answer_text: '含异地团队',
+}
+
+it('接续过程按实际轮次呈现收件、查证、确认和进展，正文只使用当前轮的来源', async () => {
+  const file = { id: 'file', filename: '通知.docx', media_type: 'application/octet-stream', size_bytes: 1, text_available: true, text_truncated: false }
+  const oldSource = { index: 1, document_name: '申请指引', content: '材料要求', similarity: null }
+  const newSource = { index: 1, document_name: '差旅制度', content: '标准按人员情况确定', similarity: null }
+  const search = { ...row, tool_name: 'search_knowledge_base', result: null }
+  vi.mocked(getToolCalls).mockImplementation(async id => id === 'parent' ? [
+    { ...search, id: 'past-kb', run_id: id, source_chunks: [oldSource] },
+    { ...row, id: 'ask', run_id: id, tool_name: 'ask_user' },
+  ] : [
+    { ...search, id: 'new-kb', source_chunks: [newSource] },
+    { ...row, id: 'summary', tool_name: 'report_progress', result: JSON.stringify({ message: '已找到差旅适用范围。', source_call_id: 'new-kb' }) },
+    { ...row, id: 'model', tool_name: 'model_request' },
+  ])
+  const wrapper = mount(ToolCallList, { props: {
+    runId: 'r1', messageStatus: 'completed', summary: '用时 12 秒', hasActivity: true, preload: true,
+    priorRuns: [{ runId: 'parent', clarification: question, attachments: [file] }], inputAttachments: [file],
+  } })
+  await flushPromises()
+  expect(getToolCalls).toHaveBeenCalledTimes(1)
+  expect(wrapper.get('details > summary').text()).toContain('用时 12 秒')
+  const details = wrapper.get('details')
+  details.element.open = true
+  await details.trigger('toggle')
+  await flushPromises()
+  expect(wrapper.findAll('.tool-calls__line strong').map(title => title.text())).toEqual([
+    '已收到《通知.docx》', '已查阅《申请指引》', '已确认 · 通知适用于哪些人？', '已查阅《差旅制度》', '已找到差旅适用范围。',
+  ])
+  expect(wrapper.findAll('.tool-calls__choice').map(chip => chip.text())).toEqual(['✓ 正式员工', '✓ 实习生'])
+  expect(wrapper.get('.tool-calls__confirmation').text()).toContain('含异地团队')
+  expect(wrapper.emitted('auto-chunks')?.at(-1)).toEqual([[newSource]])
+  wrapper.unmount()
+})
+
+it('只展示本次仍可访问的来源，已撤回的进展正文不占用时间线', async () => {
+  vi.mocked(getToolCalls).mockResolvedValue([
+    { ...row, id: 'kb', tool_name: 'search_knowledge_base', source_chunks: [], result: JSON.stringify({ query: '敏感检索词', chunks: [{ document_name: '受限文档' }] }) },
+    { ...row, id: 'redacted', tool_name: 'report_progress', result: null },
+  ])
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
+  await flushPromises()
+  expect(wrapper.findAll('.tool-calls__item')).toHaveLength(1)
+  expect(wrapper.text()).toContain('没有可展示的引用来源')
+  expect(wrapper.text()).not.toContain('受限文档')
+  expect(wrapper.text()).not.toContain('敏感检索词')
+  expect(wrapper.emitted('auto-chunks')?.at(-1)).toEqual([[]])
+  wrapper.unmount()
+})
+
+it('未作答时只记录等待状态，问题及选项交给外面的询问卡', async () => {
+  vi.mocked(getToolCalls).mockResolvedValue([{ ...row, id: 'asking', tool_name: 'ask_user' }])
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true,
+    clarification: { ...question, status: 'pending', selected_options: [], answer_text: null } } })
+  await flushPromises()
+  expect(wrapper.findAll('.tool-calls__item')).toHaveLength(1)
+  expect(wrapper.text()).toContain('等待用户补充')
+  expect(wrapper.text()).not.toContain(question.question)
+  expect(wrapper.find('input').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('有一轮未能读取时保留已读取的历史，重试后恢复对应子任务和对象', async () => {
+  const id = '0999323a-6844-43db-b699-41f18c7d6441'
+  let inaccessible = true
+  vi.mocked(getToolCalls).mockImplementation(async runId => {
+    if (runId === 'parent1') {
+      if (inaccessible) throw new Error('暂时无法读取')
+      return [{ ...row, run_id: runId, tool_name: 'delegate_agent', result: JSON.stringify({ title: '复核', output: '已完成数据复核' }) }]
+    }
+    if (runId === 'parent2') return [{ ...row, id: 'created', run_id: runId, tool_name: 'create_private_agent', result: JSON.stringify({ id }) }]
+    return []
+  })
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', hasActivity: false,
+    priorRuns: [{ runId: 'parent1' }, { runId: 'parent2' }] }, global: { stubs: { RouterLink: RouterLinkStub } } })
+  const details = wrapper.get('details')
+  details.element.open = true
+  await details.trigger('toggle')
+  await flushPromises()
+  expect(getToolCalls).not.toHaveBeenCalledWith('r1')
+  expect(wrapper.getComponent(RouterLinkStub).props('to')).toBe('/agents/' + id)
+  expect(wrapper.get('[role="alert"]').text()).toContain('前序执行记录')
+  inaccessible = false
+  await wrapper.get('[role="alert"] button').trigger('click')
+  await flushPromises()
+  expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  expect(wrapper.get('[aria-label="子 Agent 协作"]').text()).toContain('已完成数据复核')
   wrapper.unmount()
 })

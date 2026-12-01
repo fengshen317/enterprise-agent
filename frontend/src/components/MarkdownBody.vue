@@ -29,23 +29,38 @@ async function handleClick(event: MouseEvent): Promise<void> {
     emit('cite', Number(target.dataset.cite), target, rendered.value.cited)
     return
   }
-  if (!props.canCopyCode || !target.classList.contains('markdown-body__copy')) return
-
-  const code = target.closest('.markdown-body__code')?.querySelector('pre > code')
-  if (!code?.textContent) return
-  if (lastCopyButton) lastCopyButton.textContent = '复制代码'
+  const isDraft = target.classList.contains('markdown-body__copy-draft')
+  if (!props.canCopyCode || (!isDraft && !target.classList.contains('markdown-body__copy'))) return
+  const quote = target.closest('.markdown-body__draft')?.querySelector<HTMLElement>(':scope > blockquote')
+  const text = isDraft ? (quote && draftText(quote))
+    : target.closest('.markdown-body__code')?.querySelector('pre > code')?.textContent
+  if (!text) return
+  if (lastCopyButton) lastCopyButton.textContent = lastCopyButton.classList.contains('markdown-body__copy-draft') ? '复制文案' : '复制代码'
   lastCopyButton = target
   copyAnnouncement.value = ''
   let copied = false
   try {
-    await navigator.clipboard.writeText(code.textContent)
+    await navigator.clipboard.writeText(text)
     copied = true
   } catch {
-    // 剪贴板权限受限时保留可选中的代码，便于手动复制。
+    // 剪贴板权限受限时保留可选中的原文，便于手动复制。
   }
   if (lastCopyButton !== target || !target.isConnected) return
   target.textContent = copied ? '已复制' : '复制失败'
-  copyAnnouncement.value = copied ? '代码已复制' : '复制失败，请手动选中代码'
+  const kind = isDraft ? '文案' : '代码'
+  copyAnnouncement.value = copied ? kind + '已复制' : '复制失败，请手动选中' + kind
+}
+
+function draftText(quote: HTMLElement): string {
+  const body = quote.cloneNode(true) as HTMLElement
+  // 从已清洗的正文提取文字，保留通知里的换行和编号，排除高亮代码的操作按钮。
+  body.querySelectorAll('.markdown-body__code-header').forEach(header => header.remove())
+  body.querySelectorAll('br').forEach(lineBreak => lineBreak.replaceWith('\n'))
+  for (const list of body.querySelectorAll('ol, ul')) {
+    const start = Number(list.getAttribute('start') || 1)
+    Array.from(list.children).forEach((item, index) => item.prepend(list.tagName === 'OL' ? (start + index) + '. ' : '• '))
+  }
+  return Array.from(body.children, block => block.textContent?.trim()).join('\n\n') || body.textContent?.trim() || ''
 }
 </script>
 
@@ -93,6 +108,20 @@ async function handleClick(event: MouseEvent): Promise<void> {
   :deep(a) { color: $green; text-decoration: underline; }
   :deep(hr) { border: 0; border-top: 1px solid $line; margin: 18px 0; }
   :deep(strong) { font-weight: 600; }
+  :deep(.markdown-body__lead) { margin-bottom: 8px; font-size: clamp(20px, 2vw, 24px); line-height: 1.5; }
+  :deep(.markdown-body__draft) {
+    margin: 16px 0 10px; padding: 12px 16px; border-inline-start: 3px solid $green;
+    border-radius: $control-radius; background: $sidebar;
+    blockquote { margin: 0; padding: 0; border: 0; color: $ink; }
+  }
+  :deep(.markdown-body__draft-header) {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px;
+    h3 { margin: 0; color: $green; font-weight: 600; }
+  }
+  :deep(.markdown-body__copy-draft) {
+    flex: none; padding: 4px 6px; border: 0; border-radius: $control-radius; background: transparent; color: $green; font: inherit; font-size: 12px;
+    &:hover, &:focus-visible { background: $selection; }
+  }
   :deep(.citation) { margin-inline: 2px; border: 0; border-radius: 4px; padding: 0 4px; color: $green; background: $sidebar; font-size: 0.8em; }
   :deep(.citation:hover) { background: $selection; }
 

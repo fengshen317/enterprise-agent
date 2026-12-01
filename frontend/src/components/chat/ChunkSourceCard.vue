@@ -1,13 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-
-export interface SourceChunk {
-  index: number
-  content: string
-  document_name: string
-  similarity: number | null
-  document_id?: string
-}
+import type { SourceChunk } from '../../api/tools'
+export type { SourceChunk } from '../../api/tools'
 
 const props = defineProps<{ chunks: SourceChunk[]; collapsible?: boolean }>()
 const expanded = ref(!props.collapsible)

@@ -161,15 +161,6 @@ class AgentAssembly:
                 continue
         return result
 
-    def auto_retrieve_enabled(self) -> bool:
-        """读取自动检索开关；旧快照缺省为开启。
-
-        Returns:
-            是否启用自动知识库检索。
-        """
-        value = self.knowledge_scope.get("auto_retrieve")
-        return value is not False
-
     def for_child(self) -> AgentAssembly:
         """构造只读收窄的子 Agent 装配，禁止写操作与再委派。
 

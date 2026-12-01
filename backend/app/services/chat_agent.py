@@ -11,14 +11,25 @@ from typing import TYPE_CHECKING, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.capabilities.spec import AgentAssembly, ToolContext, ToolSpec
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.models.tool_call import ToolCall
-from app.schemas.chat_agent import CHILD_TOOL, DELEGATE_TOOL, PLAN_TOOL, DelegateArgs, DelegatedTask, PlanArgs
+from app.schemas.chat import ClarificationRequest
+from app.schemas.chat_agent import (
+    ASK_USER_TOOL,
+    CHILD_TOOL,
+    DELEGATE_TOOL,
+    PLAN_TOOL,
+    PROGRESS_TOOL,
+    DelegateArgs,
+    DelegatedTask,
+    PlanArgs,
+    ProgressArgs,
+)
 from app.services.knowledge import KnowledgeService
 from app.services.system_logs import emit_system_log
 from app.services.task_retry import classify_error, retry_delay
@@ -32,6 +43,7 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 MAX_PLAN_UPDATES = 12
 MAX_DELEGATIONS = 6
+MAX_PROGRESS_UPDATES = 3
 
 
 class ChatAgentExecutor(ToolExecutor):
@@ -48,6 +60,7 @@ class ChatAgentExecutor(ToolExecutor):
         registry: ToolRegistry | None = None,
         approval_service: ApprovalService | None = None,
         schedule_store: ScheduleStore | None = None,
+        interactive: bool = True,
     ) -> None:
         """绑定运行身份、共享并发门限与本次能力装配。
 
@@ -60,6 +73,7 @@ class ChatAgentExecutor(ToolExecutor):
             registry: 工具目录。
             approval_service: 写操作审批服务。
             schedule_store: 定时任务存储。
+            interactive: 是否能把问题交给发起人；后台定时运行没有即时答复入口。
         """
         super().__init__(
             factory,
@@ -72,6 +86,38 @@ class ChatAgentExecutor(ToolExecutor):
             schedule_store=schedule_store,
         )
         system_specs: list[ToolSpec] = []
+        self._reported_sources: set[UUID] = set()
+        if interactive:
+            system_specs.append(ToolSpec(
+                key=PROGRESS_TOOL,
+                version=1,
+                display_name="工作进展",
+                description="仅在业务结果影响后续工作时发布一句进展，source_call_id 使用结果的 audit_id。",
+                args_model=ProgressArgs,
+                risk="read",
+                approval="never",
+                timeout_seconds=2,
+                quota_per_run=MAX_PROGRESS_UPDATES,
+                handler=self._handle_progress,
+                audit=lambda arguments, result: arguments.model_dump(mode="json"),
+                child_allowed=False,
+                system=True,
+            ))
+            system_specs.append(ToolSpec(
+                key=ASK_USER_TOOL,
+                version=1,
+                display_name="询问用户",
+                description="仅在缺少能实质改变交付且无法自行取得的信息时，询问一个问题并结束本轮。",
+                args_model=ClarificationRequest,
+                risk="read",
+                approval="never",
+                timeout_seconds=2,
+                quota_per_run=2,
+                handler=self._handle_question,
+                audit=lambda arguments, result: arguments.model_dump(include={"mode"}),
+                child_allowed=False,
+                system=True,
+            ))
         if self.assembly.allow_planning:
             system_specs.append(self._plan_spec())
         if self.assembly.allow_delegation:
@@ -83,6 +129,44 @@ class ChatAgentExecutor(ToolExecutor):
         if system_specs:
             self.assembly = replace(self.assembly, tools=self.assembly.tools + tuple(system_specs))
         self.child_slots = asyncio.Semaphore(2)
+
+    async def _handle_progress(self, context: ToolContext, arguments: BaseModel) -> object:
+        """关联已成功的业务调用，以免把计划、重试或其他运行的结果当作本轮发现。
+
+        Args:
+            context: 绑定此次工具执行的可信上下文。
+            arguments: 公开进展及对应来源。
+
+        Returns:
+            已接受的进展及其依据标识。
+        """
+        if not isinstance(arguments, ProgressArgs):
+            raise TypeError("进展参数类型不正确")
+        async with self.factory() as session:
+            source = await session.scalar(select(ToolCall.id).where(
+                ToolCall.run_id == context.run_id, ToolCall.id == arguments.source_call_id,
+                ToolCall.status == "completed", ToolCall.is_system.is_(False),
+            ))
+        if source is None:
+            raise ApplicationError("PROGRESS_SOURCE_INVALID", "请使用本轮已成功的业务工具结果作为依据", 422)
+        # 同一运行只有一个执行器；检查和登记之间没有 await，并行报告也只采纳一条。
+        if source in self._reported_sources:
+            raise ApplicationError("PROGRESS_ALREADY_REPORTED", "该结果的进展已记录，请继续处理原任务", 409)
+        self._reported_sources.add(source)
+        return arguments.model_dump(mode="json")
+
+    @staticmethod
+    async def _handle_question(context: ToolContext, arguments: BaseModel) -> object:
+        """返回已校验的问题，供运行器在提交终态时原子保存。
+
+        Args:
+            context: 已通过运行和工作空间校验的上下文。
+            arguments: 等待用户补充的问题和可选项。
+
+        Returns:
+            用户可见的问题内容。
+        """
+        return arguments.model_dump()
 
     def _plan_spec(self) -> ToolSpec:
         """构造主 Agent 的公开计划工具。

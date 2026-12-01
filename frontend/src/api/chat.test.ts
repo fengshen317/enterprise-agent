@@ -5,6 +5,12 @@ const snapshot: Snapshot = { run: { id: 'run-1', conversation_id: 'conv-1', stat
 
 afterEach(() => vi.unstubAllGlobals())
 describe('问答接口', () => {
+  it('校验历史和快照共用的执行元数据，兼容缺少该字段的旧回复', () => {
+    const execution = { continued_from: 'prev', input_sequence: 3, started_at: null, finished_at: null, has_activity: true }
+    expect(parseSnapshot({ ...snapshot, message: { ...snapshot.message, execution } }).message.execution).toEqual(execution)
+    expect(() => parseSnapshot({ ...snapshot, message: { ...snapshot.message, execution: { ...execution, has_activity: 'yes' } } })).toThrow()
+    expect(parseSnapshot(snapshot).message.execution).toBeUndefined()
+  })
   it('提交时携带幂等键，校验运行和消息归属', async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(snapshot), { status: 202 }))
     vi.stubGlobal('fetch', fetcher)
@@ -12,6 +18,16 @@ describe('问答接口', () => {
     expect(JSON.parse(fetcher.mock.calls[0]?.[1]?.body as string)).toEqual({ content: '问题', idempotency_key: 'same-key' })
     expect(() => parseSnapshot({ ...snapshot, message: { ...snapshot.message, conversation_id: 'other' } })).toThrow('数据格式')
     expect(() => parseSnapshot({ run: { ...snapshot.run, status: 'unknown' }, message: snapshot.message })).toThrow('数据格式')
+  })
+  it('解析询问快照并按原问题标识提交回复', async () => {
+    const question = { id: 'q1', mode: 'single', question: '哪个部门？', options: ['财务'], status: 'pending', selected_options: [], answer_text: null }
+    expect(parseSnapshot({ ...snapshot, clarification: question }).message.clarification).toEqual(question)
+    expect(() => parseSnapshot({ ...snapshot, message: { ...snapshot.message, clarification: { ...question, options: [0] } } })).toThrow('数据格式')
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(snapshot), { status: 202 }))
+    vi.stubGlobal('fetch', fetcher)
+    const answer = { question_id: 'q1', selected_options: ['财务'], text: '本部' }
+    await createRun('conv-1', '财务，本部', 'same-key', [], answer)
+    expect(JSON.parse(fetcher.mock.calls[0]?.[1]?.body as string)).toEqual({ content: '财务，本部', idempotency_key: 'same-key', clarification_answer: answer })
   })
   it('快照覆盖与终态关闭连接，断线错误可展示', () => {
     class Source {

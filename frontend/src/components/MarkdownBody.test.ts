@@ -4,6 +4,35 @@ import MarkdownBody from './MarkdownBody.vue'
 
 afterEach(() => { vi.unstubAllGlobals() })
 
+it('核验结论、普通引文和来源保留在正文，单独复制文案保留段落与换行', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const wrapper = mount(MarkdownBody, {
+    attachTo: document.body,
+    props: {
+      content: '**需调整适用范围。**[1]\n\n> 制度原文。\n\n### 可直接替换的文案\n\n> 各位同事：\n> 请在周五前提交申请。\n>\n> 感谢配合！\n\n以人事确认为准。',
+      citationIndices: [1], enhanceBlocks: true,
+    },
+  })
+  expect(wrapper.findAll('.markdown-body__draft')).toHaveLength(1)
+  expect(wrapper.get('.markdown-body__lead strong').text()).toBe('需调整适用范围。')
+  expect(wrapper.findAll('.markdown-body > blockquote')).toHaveLength(1)
+  expect(wrapper.find('.markdown-body__copy-draft').exists()).toBe(false)
+  expect(wrapper.get('button[data-cite]').element.closest('.markdown-body__draft')).toBeNull()
+  await wrapper.setProps({ canCopyCode: true })
+  await wrapper.get('.markdown-body__copy-draft').trigger('click')
+  await flushPromises()
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('各位同事：\n请在周五前提交申请。\n\n感谢配合！')
+  expect(wrapper.get('.markdown-body__copy-draft').text()).toBe('已复制')
+  await wrapper.setProps({ content: '### 可直接使用的文案\n\n没有引用块。\n\n> 远处的引文。' })
+  expect(wrapper.find('.markdown-body__draft').exists()).toBe(false)
+  await wrapper.setProps({ content: '**人事通知**\n\n本周照常排班。' })
+  expect(wrapper.find('.markdown-body__lead').exists()).toBe(false)
+  await wrapper.setProps({ content: '**适用范围**是本次变更项。[1]' })
+  expect(wrapper.find('.markdown-body__lead').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it('把 Markdown 表格渲染为可读的 HTML 表格', () => {
   const wrapper = mount(MarkdownBody, {
     props: { content: '| 天 | 知识点 |\n|---|------|\n| 1 | 什么是 Deep Agent |' },

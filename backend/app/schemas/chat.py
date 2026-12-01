@@ -1,16 +1,70 @@
 """问答接口契约，禁止返回模型凭证与内部异常。"""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from app.schemas.approval import ApprovalView
 from app.schemas.report import ReportRef
 
 RunStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
 MAX_CHAT_ATTACHMENTS = 4
+MAX_CLARIFICATION_OPTIONS = 8
+ClarificationOption = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+
+
+class ClarificationRequest(BaseModel):
+    """定义模型发起的单个澄清问题和允许选择的答案。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    question: str = Field(min_length=1, max_length=500)
+    reason: str = Field(default="", max_length=500)
+    mode: Literal["single", "multiple", "text"] = "text"
+    options: list[ClarificationOption] = Field(default_factory=list, max_length=MAX_CLARIFICATION_OPTIONS)
+    exclusive_options: list[ClarificationOption] = Field(default_factory=list, max_length=MAX_CLARIFICATION_OPTIONS)
+
+    @model_validator(mode="after")
+    def validate_choices(self) -> Self:
+        """避免给用户展示无法提交或语义重复的选项。"""
+        choices = set(self.options)
+        if len(choices) != len(self.options) or (self.mode != "text" and len(choices) < 2):
+            raise ValueError("选择题至少需要两个互不重复的选项")
+        if self.mode == "text" and choices:
+            raise ValueError("文本题不能包含选项")
+        exclusive = set(self.exclusive_options)
+        if (len(exclusive) != len(self.exclusive_options) or exclusive - choices
+                or (exclusive and self.mode != "multiple")):
+            raise ValueError("互斥项必须来自多选题的选项且不重复")
+        return self
+
+
+class ClarificationAnswer(BaseModel):
+    """用户可同时勾选和补充，也可以只提交自定义文字。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    question_id: UUID
+    selected_options: list[ClarificationOption] = Field(default_factory=list, max_length=MAX_CLARIFICATION_OPTIONS)
+    text: str = Field(default="", max_length=4000)
+
+    @model_validator(mode="after")
+    def validate_answer(self) -> Self:
+        """空白回复或同一选择的重复提交不能触发模型续答。"""
+        if not self.selected_options and not self.text:
+            raise ValueError("请选择选项或填写补充说明")
+        if len(set(self.selected_options)) != len(self.selected_options):
+            raise ValueError("不能重复选择同一选项")
+        return self
+
+
+class ClarificationView(ClarificationRequest):
+    """可从 Run 快照及助手历史消息还原的询问卡片。"""
+
+    id: UUID
+    status: Literal["pending", "answered", "dismissed"] = "pending"
+    selected_options: list[str] = Field(default_factory=list)
+    answer_text: str = ""
 
 
 class ConversationCreate(BaseModel):
@@ -41,6 +95,7 @@ class RunCreate(BaseModel):
     content: str = Field(min_length=1, max_length=20000)
     idempotency_key: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=MAX_CHAT_ATTACHMENTS)
+    clarification_answer: ClarificationAnswer | None = None
 
     @field_validator("content")
     @classmethod
@@ -96,6 +151,16 @@ class ChatAttachmentView(BaseModel):
     text_truncated: bool
 
 
+class MessageExecution(BaseModel):
+    """供网页还原本轮时长、输入消息和澄清链的公开字段。"""
+
+    continued_from: UUID | None
+    input_sequence: int
+    started_at: datetime | None
+    finished_at: datetime | None
+    has_activity: bool
+
+
 class MessageView(BaseModel):
     """持久化消息。"""
 
@@ -108,6 +173,8 @@ class MessageView(BaseModel):
     content: str
     attachments: list[ChatAttachmentView] = Field(default_factory=list)
     reports: list[ReportRef] = Field(default_factory=list)
+    execution: MessageExecution | None = None
+    clarification: ClarificationView | None = None
     status: Literal["streaming", "completed", "interrupted"]
     created_at: datetime
     updated_at: datetime
@@ -136,6 +203,7 @@ class RunSnapshot(BaseModel):
     run: RunView
     message: MessageView
     approval: ApprovalView | None = None
+    clarification: ClarificationView | None = None
 
 
 class MessagePage(BaseModel):

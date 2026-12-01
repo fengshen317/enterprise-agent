@@ -8,6 +8,7 @@ import { getConnector, savePersonalAccount, type ConnectorDetail } from '../api/
 import { listPersonalModels } from '../api/personalModels'
 import { listWeChatAccounts } from '../api/channels'
 import * as api from '../api/chat'
+import { ApiError } from '../api/client'
 import * as agentApi from '../api/agents'
 import type { Message, Snapshot } from '../api/chat'
 import type { Approval } from '../api/approvals'
@@ -44,6 +45,20 @@ const mailDetail: ConnectorDetail = {
 const old: Snapshot = { run: { id: 'r1', conversation_id: 'c1', status: 'completed', model: 'test', error_code: null, error_message: null }, message: { ...first, id: 'm2', run_id: 'r1', sequence: 2, role: 'assistant', content: '旧回答' } }
 const current: Snapshot = { run: { ...old.run, id: 'r2', status: 'running' }, message: { ...old.message, id: 'm4', run_id: 'r2', sequence: 4, content: '部分内容', status: 'streaming' } }
 const imageAttachment = { id: 'f1', filename: '图表.png', media_type: 'image/png', size_bytes: 4, text_available: false, text_truncated: false }
+const pendingQuestion: api.Clarification = {
+  id: 'q1', question: '通知适用于哪些员工？', reason: '不同人员适用的制度不同。', mode: 'multiple',
+  options: ['总部', '分公司', '暂未确定'], exclusive_options: ['暂未确定'], status: 'pending', selected_options: [], answer_text: null,
+}
+async function openQuestion() {
+  const message = { ...old.message, content: pendingQuestion.question, clarification: pendingQuestion }
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [first, message], has_more: false, active_run_id: null })
+  vi.mocked(api.getRun).mockResolvedValue({ ...old, message })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat/c1')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  return wrapper
+}
 const reportRef = { id: 'report-1', title: '月度销量报表' }
 const report: ChatReport = {
   ...reportRef,
@@ -95,6 +110,77 @@ it('从 QQ 邮箱进入问答只预填草稿，且不覆盖正在编辑的内容
   expect(composer.element.value).toBe('保留这条草稿')
   expect(api.createRun).not.toHaveBeenCalled()
   expect(api.createConversation).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('从历史恢复询问卡，处理互斥选项，用选项和补充发起一轮且保留聊天草稿', async () => {
+  const wrapper = await openQuestion()
+  const card = wrapper.get('.clarification')
+  expect(card.text()).toContain(pendingQuestion.question)
+  expect(card.get('button').attributes('disabled')).toBeDefined()
+  expect(wrapper.text()).not.toContain('本次未生成正文')
+  expect(wrapper.find('.chat__message--assistant .answer-message__body').exists()).toBe(false)
+  const [head, branch, unsure] = card.findAll<HTMLInputElement>('input')
+  await head!.setValue(true)
+  await unsure!.setValue(true)
+  expect(head!.element.checked).toBe(false)
+  await branch!.setValue(true)
+  expect(unsure!.element.checked).toBe(false)
+  await head!.setValue(true)
+  await card.get('textarea').setValue('只发给销售')
+  await wrapper.get('.chat-composer textarea').setValue('我还要问另外一件事')
+  let finish!: (snapshot: Snapshot) => void
+  vi.mocked(api.createRun).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await card.get('form').trigger('submit')
+  await card.get('form').trigger('submit')
+  expect(api.createRun).toHaveBeenCalledTimes(1)
+  expect(api.createRun).toHaveBeenCalledWith('c1', '总部\n分公司\n只发给销售', expect.any(String), [], {
+    question_id: 'q1', selected_options: ['总部', '分公司'], text: '只发给销售',
+  })
+  const answered: Message = { ...old.message, clarification: {
+    ...pendingQuestion, status: 'answered', selected_options: ['总部', '分公司'], answer_text: '只发给销售',
+  } }
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [first, answered, current.message], has_more: false, active_run_id: 'r2' })
+  vi.mocked(api.getRun).mockResolvedValue(current)
+  finish(current)
+  await flushPromises()
+  expect(wrapper.get('.clarification').text()).toContain('已确认')
+  expect(wrapper.get('.clarification').find('form').exists()).toBe(false)
+  expect(wrapper.get<HTMLTextAreaElement>('.chat-composer textarea').element.value).toBe('我还要问另外一件事')
+  wrapper.unmount()
+})
+
+it('聊天框可以直接回答待补问题，也可以明确另起话题', async () => {
+  const wrapper = await openQuestion()
+  vi.mocked(api.createRun).mockRejectedValue(new Error('网络中断'))
+  const composer = wrapper.get('.chat-composer')
+  await composer.get('textarea').setValue('只给分公司的')
+  await composer.trigger('submit')
+  await flushPromises()
+  expect(api.createRun).toHaveBeenLastCalledWith('c1', '只给分公司的', expect.any(String), [], {
+    question_id: 'q1', selected_options: [], text: '只给分公司的',
+  })
+  const key = vi.mocked(api.createRun).mock.lastCall?.[2]
+  await wrapper.get('.chat__reply-mode button').trigger('click')
+  await composer.trigger('submit')
+  await flushPromises()
+  expect(api.createRun).toHaveBeenLastCalledWith('c1', '只给分公司的', expect.any(String))
+  expect(vi.mocked(api.createRun).mock.lastCall?.[2]).not.toBe(key)
+  wrapper.unmount()
+})
+
+it('另一标签页已经答复时重新读取卡片状态，不能再重复提交', async () => {
+  const wrapper = await openQuestion()
+  const message: Message = { ...old.message, clarification: { ...pendingQuestion, status: 'answered', answer_text: '总部' } }
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [first, message], has_more: false, active_run_id: null })
+  vi.mocked(api.getRun).mockResolvedValue({ ...old, message })
+  vi.mocked(api.createRun).mockRejectedValue(new ApiError('此询问已处理', 409))
+  await wrapper.get('.clarification textarea').setValue('分公司')
+  await wrapper.get('.clarification form').trigger('submit')
+  await flushPromises()
+  expect(wrapper.get('.clarification__summary').text()).toBe('总部')
+  expect(wrapper.find('.clarification form').exists()).toBe(false)
+  expect(wrapper.text()).toContain('此询问已处理')
   wrapper.unmount()
 })
 
@@ -336,7 +422,10 @@ it('右上角实时展示当前轮的计划和子 Agent，收起后继续轮询�
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
   vi.mocked(api.getMessages).mockResolvedValue({ items: [first, old.message, current.message], has_more: false, active_run_id: 'r2' })
   const toolCalls = vi.mocked(getToolCalls)
-  toolCalls.mockImplementation(async id => id === 'r1' ? executionCalls(id, 'completed', '旧轮计划') : [])
+  toolCalls.mockImplementation(async id => id === 'r1' ? executionCalls(id, 'completed', '旧轮计划') : [{
+    id: 'progress', run_id: id, tool_name: 'report_progress', status: 'completed',
+    result: JSON.stringify({ message: '已收集附件' }), days: null, error_code: null, created_at: '', finished_at: null,
+  }])
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
   await router.push('/chat/c1')
   const wrapper = mount(ChatView, { global: { plugins: [router] }, attachTo: document.body })
@@ -443,7 +532,7 @@ it('引用侧栏以本条回答的运行记录为准，同编号不串号且未�
   await flushPromises()
   const [older, latest] = wrapper.findAll('.chat__message--assistant')
   expect(older!.get('details').element.open).toBe(false)
-  expect(older!.text()).toContain('查看 1 条引用')
+  expect(older!.get('[aria-label="查看 1 条引用"]').text()).toContain('[1]')
   expect(older!.find('button[data-cite="3"]').exists()).toBe(false)
   await older!.get('button[data-cite="1"]').trigger('click')
   const label = '[aria-label="引用来源"]'
@@ -459,6 +548,47 @@ it('引用侧栏以本条回答的运行记录为准，同编号不串号且未�
   await router.push('/chat/c2')
   await flushPromises()
   expect(wrapper.find(label).exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('历史接续收起时直接展示结论与成稿，展开后可以查阅已确认问题和原话', async () => {
+  const original = { ...first, attachments: [imageAttachment] }
+  const question: Message = {
+    ...old.message, content: pendingQuestion.question,
+    clarification: { ...pendingQuestion, id: 'r1', status: 'answered', selected_options: ['总部'], answer_text: '只发正式员工' },
+    execution: { input_sequence: 1, continued_from: null, has_activity: true, started_at: '2026-03-01T09:00:00Z', finished_at: '2026-03-01T09:00:04Z' },
+  }
+  const confirmation = { ...first, id: 'm3', sequence: 3, content: '总部\n只发正式员工', attachments: [imageAttachment] }
+  const answer: Message = {
+    ...current.message, status: 'completed', content: '**适用范围需要写清。**\n\n### 可直接使用的文案\n\n> 本通知适用于总部正式员工。',
+    execution: { input_sequence: 3, continued_from: 'r1', has_activity: false, started_at: '2026-03-01T10:30:00Z', finished_at: '2026-03-01T10:30:02Z' },
+  }
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [original, question, confirmation, answer], has_more: false, active_run_id: null })
+  vi.mocked(api.getRun).mockResolvedValue({ run: { ...current.run, status: 'completed' }, message: answer })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat/c1')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  expect(wrapper.findAll('.chat__message--user')).toHaveLength(1)
+  expect(wrapper.findAll('.chat__message--assistant')).toHaveLength(1)
+  expect(wrapper.find('.clarification').exists()).toBe(false)
+  expect(wrapper.get('.answer-message__body').text()).toContain('适用范围需要写清。')
+  const details = wrapper.get<HTMLDetailsElement>('details.tool-calls')
+  expect(details.element.open).toBe(false)
+  expect(details.get('summary').text()).toContain('用时 6 秒')
+  details.element.open = true
+  await details.trigger('toggle')
+  await flushPromises()
+  expect(wrapper.find('.clarification').exists()).toBe(false)
+  expect(details.text()).toContain(pendingQuestion.question)
+  expect(details.text()).toContain('只发正式员工')
+  expect(wrapper.get('.answer-message__body').text()).toContain('适用范围需要写清。')
+  expect(wrapper.get('.markdown-body__copy-draft').element.closest('details')).toBeNull()
+  details.element.open = false
+  await details.trigger('toggle')
+  await flushPromises()
+  expect(wrapper.find('.clarification').exists()).toBe(false)
+  expect(wrapper.find('.markdown-body__copy-draft').exists()).toBe(true)
   wrapper.unmount()
 })
 

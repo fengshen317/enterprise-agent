@@ -205,7 +205,7 @@ class KnowledgeService:
             raise ApplicationError("KNOWLEDGE_FORBIDDEN", "没有管理该知识库的权限", 403)
 
     @staticmethod
-    def _document_readable(scope: ResourceScope) -> ColumnElement[bool]:
+    def document_readable(scope: ResourceScope) -> ColumnElement[bool]:
         """统一过滤列表、统计和检索来源。"""
         grant = select(KnowledgeDocumentGrant.document_id).where(
             KnowledgeDocumentGrant.document_id == KnowledgeDocument.id,
@@ -220,7 +220,7 @@ class KnowledgeService:
         """下载、详情和分块使用同一份显式授权。"""
         self._require_read(kb, scope)
         if doc.restricted and not await session.scalar(
-            select(KnowledgeDocument.id).where(KnowledgeDocument.id == doc.id, self._document_readable(scope))
+            select(KnowledgeDocument.id).where(KnowledgeDocument.id == doc.id, self.document_readable(scope))
         ):
             raise ApplicationError("DOCUMENT_NOT_FOUND", "文档不存在", 404)
 
@@ -302,7 +302,7 @@ class KnowledgeService:
                 .where(
                     KnowledgeDocument.workspace_id == scope.workspace_id,
                     KnowledgeDocument.kb_id.in_(kb_ids),
-                    self._document_readable(scope),
+                    self.document_readable(scope),
                 )
                 .group_by(KnowledgeDocument.kb_id)
             )
@@ -709,7 +709,7 @@ class KnowledgeService:
             self._require_read(kb, scope)
             has_restricted_docs = await session.scalar(select(KnowledgeDocument.id).where(
                 KnowledgeDocument.kb_id == kb_id, KnowledgeDocument.restricted.is_(True),
-                self._document_readable(scope),
+                self.document_readable(scope),
             ).limit(1))
             dataset_ids = (kb.ragflow_dataset_id, kb.restricted_dataset_id if has_restricted_docs else None)
         try:
@@ -734,7 +734,7 @@ class KnowledgeService:
                     .where(
                         KnowledgeDocument.kb_id == kb_id,
                         KnowledgeDocument.workspace_id == scope.workspace_id,
-                        self._document_readable(scope),
+                        self.document_readable(scope),
                     )
                     .order_by(KnowledgeDocument.created_at.desc(), KnowledgeDocument.id.desc())
                 )
@@ -1029,7 +1029,7 @@ class KnowledgeService:
                 KnowledgeBase.workspace_id == scope.workspace_id,
                 KnowledgeBase.status == "ready",
                 or_(KnowledgeBase.visibility == "workspace", KnowledgeBase.owner_user_id == scope.user_id),
-                self._document_readable(scope),
+                self.document_readable(scope),
             ))).all()
             documents = {doc.ragflow_document_id: (doc, kb) for doc, kb in sources}
 
