@@ -1,43 +1,13 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { expect, it, vi } from 'vitest'
 import { listConfigs, testConfigs, updateConfigs, type ConfigItem } from '../api/config'
-import ApiSettingsView from './ApiSettingsView.vue'
+import SystemModelSettings from './SystemModelSettings.vue'
 
 vi.mock('../api/config', () => ({ listConfigs: vi.fn(), testConfigs: vi.fn(), updateConfigs: vi.fn() }))
-vi.mock('vue-router', async importOriginal => ({
-  ...await importOriginal<typeof import('vue-router')>(), useRoute: () => ({ hash: '' }),
-}))
 
 function item(key: string, value: string, isSecret = false): ConfigItem {
   return { key, value_masked: value, is_secret: isSecret, description: '', updated_at: null, updated_by: null }
 }
-
-it('单独保存统一初始密码，只显示配置状态', async () => {
-  const key = 'member_initial_password'
-  vi.mocked(listConfigs).mockResolvedValue([item(key, '', true)])
-  vi.mocked(updateConfigs).mockResolvedValue([item(key, '已配置', true)])
-  const view = mount(ApiSettingsView, { global: { stubs: ['RouterLink', 'ModelProfilesPanel'] } })
-  await flushPromises()
-  await view.get('.api-settings__nav button:last-child').trigger('click')
-  const form = view.get('#member-initial-password')
-  const password = form.get<HTMLInputElement>('#member-initial-password-input')
-  const confirmation = form.get<HTMLInputElement>('#member-initial-password-confirm')
-  expect(password.attributes('type')).toBe('password')
-  await password.setValue(' shared-fixture-password ')
-  await confirmation.setValue('wrong-password')
-  await form.trigger('submit')
-  expect(updateConfigs).not.toHaveBeenCalled()
-  expect(form.get('[role="alert"]').text()).toContain('两次输入')
-  await confirmation.setValue(' shared-fixture-password ')
-  await form.trigger('submit')
-  await flushPromises()
-  expect(updateConfigs).toHaveBeenCalledExactlyOnceWith([{ key, value: ' shared-fixture-password ' }])
-  expect(password.element.value).toBe('')
-  expect(confirmation.element.value).toBe('')
-  expect(form.text()).toContain('已配置')
-  expect(form.text()).not.toContain('shared-fixture-password')
-  view.unmount()
-})
 
 it('提交兼容 LLM 配置并清除输入框中的密钥', async () => {
   vi.mocked(listConfigs).mockResolvedValue([
@@ -51,7 +21,7 @@ it('提交兼容 LLM 配置并清除输入框中的密钥', async () => {
     item('llm_model', 'fixture-model'),
     item('llm_api_key', '已配置', true),
   ])
-  const view = mount(ApiSettingsView, { global: { stubs: ['RouterLink', 'ModelProfilesPanel'] } })
+  const view = mount(SystemModelSettings, { global: { stubs: ['RouterLink', 'ModelProfilesPanel'] } })
   await flushPromises()
   await view.get('summary').trigger('click')
   await view.get('select').setValue('openai_compatible')
@@ -82,7 +52,7 @@ it('以当前表单测试文本与图片模型，不提交保存', async () => {
     { check: 'text', ok: true, message: '调用成功' },
     { check: 'vision', ok: false, message: '请检查模型能力' },
   ])
-  const view = mount(ApiSettingsView, { global: { stubs: ['RouterLink', 'ModelProfilesPanel'] } })
+  const view = mount(SystemModelSettings, { global: { stubs: ['RouterLink', 'ModelProfilesPanel'] } })
   await flushPromises()
   await view.get('summary').trigger('click')
   const form = view.findAll('form')[0]
@@ -105,7 +75,7 @@ it('以当前表单测试文本与图片模型，不提交保存', async () => {
 it('联网搜索引导成员绑定个人账号，后台只保存调用限制', async () => {
   vi.mocked(listConfigs).mockResolvedValue([item('tavily_api_key', '已配置', true)])
   vi.mocked(updateConfigs).mockClear()
-  const view = mount(ApiSettingsView, { global: { stubs: { RouterLink: { template: '<a><slot /></a>' }, ModelProfilesPanel: true } } })
+  const view = mount(SystemModelSettings, { global: { stubs: { RouterLink: { template: '<a><slot /></a>' }, ModelProfilesPanel: true } } })
   await flushPromises()
   await view.get('.api-settings__nav button:nth-child(2)').trigger('click')
   const form = view.findAll('form')[1]

@@ -46,12 +46,10 @@ export const useAuthStore = defineStore('auth', () => {
     const value = await api.login(username, password)
     if (version !== epoch) return
     apply(value)
-    localStorage.setItem('ea-auth-event', crypto.randomUUID())
   }
   async function signOut(): Promise<void> {
     await api.logout()
     clear()
-    localStorage.setItem('ea-auth-event', crypto.randomUUID())
   }
   async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
     try {
@@ -61,7 +59,6 @@ export const useAuthStore = defineStore('auth', () => {
       throw error
     }
     clear()
-    localStorage.setItem('ea-auth-event', crypto.randomUUID())
   }
   function selectWorkspace(id: string): void {
     if (!session.value?.workspaces.some(item => item.id === id)) throw new Error('不可访问该工作空间')

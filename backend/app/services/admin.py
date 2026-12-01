@@ -96,7 +96,9 @@ class AdminService:
             }
         )
 
-    async def members(self, scope: ResourceScope, offset: int, limit: int, query: str) -> MemberPage:
+    async def members(
+        self, scope: ResourceScope, offset: int, limit: int, query: str, *, active_only: bool = False
+    ) -> MemberPage:
         """仅在当前空间内搜索与分页，不提供全局用户目录。
 
         Args:
@@ -104,6 +106,7 @@ class AdminService:
             offset: 分页偏移。
             limit: 页大小。
             query: 账号或显示名搜索词。
+            active_only: 仅包括可访问工作空间的启用账号。
 
         Returns:
             成员列表与总数。
@@ -115,6 +118,8 @@ class AdminService:
                 .join(WorkspaceMembership, WorkspaceMembership.user_id == User.id)
                 .where(WorkspaceMembership.workspace_id == scope.workspace_id)
             )
+            if active_only:
+                statement = statement.where(User.status == "active", WorkspaceMembership.status == "active")
             if query.strip():
                 statement = statement.where(
                     or_(

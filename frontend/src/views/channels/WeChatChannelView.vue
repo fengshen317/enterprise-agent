@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import UnbindChannelDialog from './UnbindChannelDialog.vue'
+import ChannelMark from './ChannelMark.vue'
 import { toDataURL } from 'qrcode'
 import { onMounted, onUnmounted, ref } from 'vue'
 import {
@@ -18,6 +20,9 @@ const verifyCode = ref('')
 const error = ref('')
 const loading = ref(false)
 const busy = ref(false)
+const unbindId = ref('')
+const unbindError = ref('')
+const accountsLoaded = ref(false)
 let timer = 0
 let pollRun = 0
 let qrRenderRun = 0
@@ -57,6 +62,7 @@ async function load(): Promise<void> {
   error.value = ''
   try {
     accounts.value = await listWeChatAccounts()
+    accountsLoaded.value = true
   } catch (value) {
     showError(value)
   } finally {
@@ -141,15 +147,16 @@ function submitVerifyCode(): void {
   startPolling()
 }
 
-async function unbind(accountId: string): Promise<void> {
-  if (busy.value) return
+async function unbind(): Promise<void> {
+  if (busy.value || !unbindId.value) return
   busy.value = true
-  error.value = ''
+  unbindError.value = ''
   try {
-    await unbindWeChat(accountId)
+    await unbindWeChat(unbindId.value)
+    unbindId.value = ''
     await load()
   } catch (value) {
-    showError(value)
+    unbindError.value = value instanceof Error ? value.message : '解除绑定失败'
   } finally {
     busy.value = false
   }
@@ -162,8 +169,8 @@ onUnmounted(stopPolling)
 <template>
   <section class="wechat">
     <header class="wechat__header">
-      <h1>微信</h1>
-      <p>用微信和你的 Agent 一对一对话。扫码后，这个微信号只绑定当前登录账号。</p>
+      <h1><ChannelMark channel="wechat" />个人微信</h1>
+      <p>扫码将微信绑定到当前账号，在单聊中向智能体提问、接收定时任务结果。</p>
     </header>
     <p
       v-if="error"
@@ -176,7 +183,7 @@ onUnmounted(stopPolling)
       正在读取绑定状态…
     </p>
     <ul
-      v-else
+      v-else-if="accountsLoaded"
       class="wechat__list"
     >
       <li v-if="!accounts.length">
@@ -195,7 +202,7 @@ onUnmounted(stopPolling)
         <button
           type="button"
           :disabled="busy"
-          @click="unbind(item.id)"
+          @click="unbindError = ''; unbindId = item.id"
         >
           解除绑定
         </button>
@@ -257,10 +264,27 @@ onUnmounted(stopPolling)
         />
       </label>
     </div>
-    <aside class="wechat__help">
+    <UnbindChannelDialog
+      v-if="unbindId"
+      channel="微信"
+      :busy="busy"
+      :error="unbindError"
+      @close="unbindId = ''"
+      @confirm="unbind"
+    />
+    <button
+      v-if="!loading && !accountsLoaded"
+      type="button"
+      class="wechat__bind"
+      @click="load"
+    >
+      重新读取状态
+    </button>
+    <details class="wechat__help">
+      <summary>单聊与推送说明</summary>
       <p>绑定后在微信里直接发消息。指令：/new 新对话，/ws 空间标识 切换空间，/agent 切换 Agent。</p>
       <p>写操作会发来确认码，回复「同意 确认码」或「拒绝 确认码 原因」。超过 24 小时没有发消息时，定时结果只留在网页。</p>
-    </aside>
+    </details>
   </section>
 </template>
 
@@ -270,12 +294,12 @@ onUnmounted(stopPolling)
 .wechat {
   display: grid;
   gap: 14px;
-  max-width: 1180px;
+  max-width: 1000px;
   margin: 0 auto;
   padding: 34px clamp(16px, 4vw, 52px) 48px;
 
   &__header { margin-bottom: 8px; }
-  &__header h1 { @include page-title; margin-bottom: 7px; }
+  &__header h1 { display: flex; align-items: center; gap: 10px; @include page-title; margin-bottom: 7px; }
   &__header p, &__help { color: $muted; font-size: 13px; }
   &__error { padding: 9px 11px; border-radius: $control-radius; color: $log-error; background: $log-error-bg; }
   &__list, &__qr {
@@ -308,6 +332,8 @@ onUnmounted(stopPolling)
     input { min-width: 0; padding: 8px 10px; border: 1px solid $line; border-radius: $control-radius; background: $paper; }
   }
   &__qr-error { color: $log-error; }
+  &__help summary { cursor: pointer; font-weight: 600; }
+  &__help p { margin-top: 7px; }
   &__help { display: grid; gap: 6px; padding: 12px 14px; border-radius: $panel-radius; background: $sidebar; }
 }
 </style>

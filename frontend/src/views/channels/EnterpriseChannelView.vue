@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import {
   createBindCode,
   listEnterpriseApps,
@@ -12,6 +12,8 @@ import {
   type EnterpriseChannel,
 } from '../../api/channels'
 import { useAuthStore } from '../../stores/auth'
+import UnbindChannelDialog from './UnbindChannelDialog.vue'
+import ChannelMark from './ChannelMark.vue'
 import QQOnboardingPanel from './QQOnboardingPanel.vue'
 
 const props = defineProps<{ channel: EnterpriseChannel }>()
@@ -39,7 +41,7 @@ const copy: Record<EnterpriseChannel, { title: string, lead: string, limits: str
   },
   qq: {
     title: 'QQ',
-    lead: '只使用 QQ 官方机器人开放接口。这和能力中心里的 QQ 邮箱不是同一个东西。',
+    lead: '添加 QQ 官方机器人为好友，在单聊中向智能体提问、接收任务结果。',
     limits: [
       '只处理单聊。用户需要先加机器人为好友。',
       '被动回复窗口是 60 分钟，每条消息最多回复 4 次。处理过程用「正在输入」，避免进度把次数用完。',
@@ -64,6 +66,8 @@ const notice = ref('')
 const loading = ref(false)
 const busy = ref(false)
 const manualQQ = ref(false)
+const confirmUnbind = ref(false)
+const unbindError = ref('')
 
 function showError(value: unknown): void {
   error.value = value instanceof Error ? value.message : '操作失败，请重试'
@@ -74,7 +78,7 @@ async function load(): Promise<void> {
   error.value = ''
   try {
     const [apps, current] = await Promise.all([
-      listEnterpriseApps(),
+      isAdmin.value ? listEnterpriseApps() : Promise.resolve([]),
       loadEnterpriseBinding(props.channel),
     ])
     app.value = apps.find(item => item.channel_type === props.channel) ?? null
@@ -104,6 +108,7 @@ async function save(): Promise<void> {
       sandbox: props.channel === 'qq' ? sandbox.value : false,
     })
     secret.value = ''
+    code.value = null
     notice.value = '已保存。正在使用的连接会改用这份凭证。'
     await load()
   } catch (value) {
@@ -132,29 +137,46 @@ async function issue(): Promise<void> {
   }
 }
 
-async function unbind(): Promise<void> {
+async function refreshBinding(): Promise<void> {
   if (busy.value) return
   busy.value = true
   error.value = ''
   try {
+    binding.value = await loadEnterpriseBinding(props.channel)
+    if (binding.value.bound) code.value = null
+  } catch (value) { showError(value) }
+  finally { busy.value = false }
+}
+
+async function unbind(): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  unbindError.value = ''
+  try {
     await unbindEnterprise(props.channel)
+    confirmUnbind.value = false
     code.value = null
     notice.value = '已解除绑定。'
     await load()
   } catch (value) {
-    showError(value)
+    unbindError.value = value instanceof Error ? value.message : '解除绑定失败'
   } finally {
     busy.value = false
   }
 }
 
-onMounted(() => void load())
+onMounted(async () => {
+  await load()
+  await nextTick()
+  const section = window.location.hash.slice(1)
+  if (section === 'binding' || section === 'configuration') document.getElementById(section)?.focus()
+})
 </script>
 
 <template>
   <section class="enterprise">
     <header class="enterprise__header">
-      <h1>{{ page.title }}</h1>
+      <h1><ChannelMark :channel="channel" />{{ page.title }}机器人</h1>
       <p>{{ page.lead }}</p>
     </header>
     <p
@@ -174,7 +196,9 @@ onMounted(() => void load())
       正在读取渠道状态…
     </p>
     <section
-      v-else-if="isAdmin && channel === 'qq' && !manualQQ"
+      v-else-if="binding && isAdmin && channel === 'qq' && !manualQQ"
+      id="configuration"
+      tabindex="-1"
       class="enterprise__panel"
     >
       <h2>机器人配置</h2>
@@ -191,7 +215,9 @@ onMounted(() => void load())
       </button>
     </section>
     <form
-      v-else-if="isAdmin"
+      v-else-if="binding && isAdmin"
+      id="configuration"
+      tabindex="-1"
       class="enterprise__panel"
       @submit.prevent="save"
     >
@@ -260,7 +286,9 @@ onMounted(() => void load())
       </button>
     </form>
     <section
-      v-if="!loading"
+      v-if="!loading && binding"
+      id="binding"
+      tabindex="-1"
       class="enterprise__panel"
     >
       <h2>我的绑定</h2>
@@ -285,7 +313,7 @@ onMounted(() => void load())
           v-if="binding?.bound"
           type="button"
           :disabled="busy"
-          @click="unbind"
+          @click="unbindError = ''; confirmUnbind = true"
         >
           解除绑定
         </button>
@@ -296,16 +324,41 @@ onMounted(() => void load())
       >
         <strong>{{ code.code }}</strong>
         <span>{{ code.instructions }}</span>
+        <small>有效期至 {{ new Date(code.expires_at).toLocaleTimeString('zh-CN') }}</small>
+        <button
+          type="button"
+          :disabled="busy"
+          @click="refreshBinding"
+        >
+          我已发送，刷新绑定状态
+        </button>
       </p>
     </section>
-    <aside class="enterprise__help">
+    <button
+      v-if="error && !loading"
+      type="button"
+      class="enterprise__switch"
+      @click="load"
+    >
+      重新读取状态
+    </button>
+    <UnbindChannelDialog
+      v-if="confirmUnbind"
+      :channel="page.title"
+      :busy="busy"
+      :error="unbindError"
+      @close="confirmUnbind = false"
+      @confirm="unbind"
+    />
+    <details class="enterprise__help">
+      <summary>单聊与推送说明</summary>
       <p
         v-for="line in page.limits"
         :key="line"
       >
         {{ line }}
       </p>
-    </aside>
+    </details>
   </section>
 </template>
 
@@ -315,11 +368,11 @@ onMounted(() => void load())
 .enterprise {
   display: grid;
   gap: 14px;
-  max-width: 1180px;
+  max-width: 1000px;
   margin: 0 auto;
   padding: 34px clamp(16px, 4vw, 52px) 48px;
 
-  &__header h1 { @include page-title; margin-bottom: 7px; }
+  &__header h1 { display: flex; align-items: center; gap: 10px; @include page-title; margin-bottom: 7px; }
   &__header p, &__help { color: $muted; font-size: 13px; }
   &__error { padding: 9px 11px; border-radius: $control-radius; color: $log-error; background: $log-error-bg; }
   &__notice { padding: 9px 11px; border-radius: $control-radius; background: $sidebar; }
@@ -353,6 +406,8 @@ onMounted(() => void load())
     font-weight: 650;
     &:enabled:hover { background: $green-hover; }
   }
+  &__help summary { cursor: pointer; font-weight: 600; }
+  &__help p { margin-top: 7px; }
   &__actions { display: flex; flex-wrap: wrap; gap: 8px; }
   button.enterprise__switch {
     justify-self: start;

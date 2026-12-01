@@ -1,4 +1,4 @@
-import { API_BASE_URL, ApiError, getWorkspaceId, notifyUnauthorized, requestJson } from './client'
+import { ApiError, notifyUnauthorized, requestJson, scopedApiUrl } from './client'
 
 export type TaskStatus = 'pending' | 'planning' | 'awaiting_confirmation' | 'running' | 'retry_wait' | 'paused' | 'completed' | 'failed' | 'cancelled'
 export type StepStatus = 'pending' | 'running' | 'retry_wait' | 'paused' | 'succeeded' | 'failed' | 'cancelled' | 'skipped'
@@ -68,7 +68,8 @@ export async function updateTaskPlan(id: string, definition: unknown, runId: str
   return parseTask(await requestJson('/api/tasks/' + encodeURIComponent(id) + '/plan', { method: 'POST', body: JSON.stringify(body) }))
 }
 export function watchTask(id: string, afterSequence: number, receive: (value: TaskSnapshot) => void, connection: (message: string) => void): () => void {
-  const source = new EventSource(API_BASE_URL + '/api/tasks/' + encodeURIComponent(id) + '/events?workspace_id=' + encodeURIComponent(getWorkspaceId()) + '&after_sequence=' + afterSequence, { withCredentials: true })
+  const query = new URLSearchParams({ after_sequence: String(afterSequence) })
+  const source = new EventSource(scopedApiUrl(`/api/tasks/${encodeURIComponent(id)}/events`, query), { withCredentials: true })
   let disposed = false
   source.addEventListener('snapshot', (event: MessageEvent<string>) => {
     if (disposed) return

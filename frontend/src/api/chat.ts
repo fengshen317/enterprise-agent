@@ -1,14 +1,15 @@
-import { API_BASE_URL, ApiError, requestJson, requestForm, getWorkspaceId, notifyUnauthorized } from './client'
+import type { ComposerSelection } from './chatComposer'
+import { ApiError, requestJson, requestForm, scopedApiUrl, notifyUnauthorized } from './client'
 import { parseApproval, type Approval } from './approvals'
 import { parseChatAttachment, type ChatAttachment } from './chatAttachments'
 import { parseChatReportRef, type ChatReportRef } from './chatReports'
 
 export interface Conversation { id: string; title: string; status: string; agent_profile_id?: string | null; updated_at: string }
-export interface Message { id: string; conversation_id: string; run_id: string | null; sequence: number; role: 'user' | 'assistant'; content: string; status: string; created_at?: string; attachments?: ChatAttachment[]; reports?: ChatReportRef[] }
+export interface Message { id: string; conversation_id: string; run_id: string | null; sequence: number; role: 'user' | 'assistant'; content: string; status: string; created_at?: string; agent_name?: string | null; model?: string | null; selected_resources?: string[]; attachments?: ChatAttachment[]; reports?: ChatReportRef[] }
 export type RunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
 export interface Run { id: string; conversation_id: string; status: RunStatus; model: string; error_code: string | null; error_message: string | null; started_at?: string | null; finished_at?: string | null }
 export interface Snapshot { run: Run; message: Message; approval?: Approval | null }
-export interface MessagePage { items: Message[]; has_more: boolean; active_run_id: string | null }
+export interface MessagePage { title?: string | null; agent_profile_id?: string | null; items: Message[]; has_more: boolean; active_run_id: string | null }
 const RUN_STATUSES = ['pending', 'running', 'completed', 'failed', 'cancelled']
 
 function record(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null }
@@ -62,17 +63,20 @@ export async function bindConversationAgent(id: string, agentProfileId: string |
 export async function getMessages(id: string, afterSequence = 0): Promise<MessagePage> {
   const body = await requestJson('/api/conversations/' + encodeURIComponent(id) + '/messages?after_sequence=' + afterSequence + '&limit=200')
   if (!record(body) || !Array.isArray(body.items) || typeof body.has_more !== 'boolean' || !(body.active_run_id === null || typeof body.active_run_id === 'string')) return invalid()
-  return { items: body.items.map(parseMessage), has_more: body.has_more, active_run_id: body.active_run_id }
+  const agent = body.agent_profile_id
+  if (!(agent === null || agent === undefined || typeof agent === 'string')) return invalid()
+  return { title: typeof body.title === 'string' ? body.title : undefined, agent_profile_id: agent, items: body.items.map(parseMessage), has_more: body.has_more, active_run_id: body.active_run_id }
 }
-export async function createRun(id: string, content: string, key: string, attachmentIds: string[] = []): Promise<Snapshot> {
+export async function createRun(id: string, content: string, key: string, attachmentIds: string[] = [], selection?: ComposerSelection): Promise<Snapshot> {
   const body = attachmentIds.length ? { content, idempotency_key: key, attachment_ids: attachmentIds } : { content, idempotency_key: key }
-  return parseSnapshot(await requestJson('/api/conversations/' + encodeURIComponent(id) + '/runs', { method: 'POST', body: JSON.stringify(body) }))
+  return parseSnapshot(await requestJson('/api/conversations/' + encodeURIComponent(id) + '/runs', { method: 'POST', body: JSON.stringify({ ...body, selection }) }))
 }
-export async function createRunWithFiles(id: string, content: string, key: string, files: File[], attachmentIds: string[]): Promise<Snapshot> {
+export async function createRunWithFiles(id: string, content: string, key: string, files: File[], attachmentIds: string[], selection?: ComposerSelection): Promise<Snapshot> {
   const form = new FormData()
   form.set('content', content)
   form.set('idempotency_key', key)
   if (attachmentIds.length) form.set('attachment_ids', JSON.stringify(attachmentIds))
+  if (selection) form.set('selection', JSON.stringify(selection))
   for (const file of files) form.append('files', file, file.name)
   return parseSnapshot(await requestForm('/api/conversations/' + encodeURIComponent(id) + '/runs/attachments', form))
 }
@@ -81,7 +85,7 @@ export async function cancelRun(id: string): Promise<Snapshot> {
   return parseSnapshot(await requestJson('/api/runs/' + encodeURIComponent(id) + '/cancel', { method: 'POST' }))
 }
 export function watchRun(id: string, receive: (snapshot: Snapshot) => void, connection: (message: string) => void): () => void {
-  const source = new EventSource(API_BASE_URL + '/api/runs/' + encodeURIComponent(id) + '/events?workspace_id=' + encodeURIComponent(getWorkspaceId()), { withCredentials: true })
+  const source = new EventSource(scopedApiUrl(`/api/runs/${encodeURIComponent(id)}/events`), { withCredentials: true })
   let disposed = false
   const handle = (event: MessageEvent<string>): void => {
     if (disposed) return

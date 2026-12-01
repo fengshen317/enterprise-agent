@@ -13,6 +13,7 @@ MAX_MATERIAL_QUERY = 120
 class MaterialView(ChatAttachmentView):
     """不返回附件正文和原始字节，列表允许展示有限命中片段。"""
 
+    origin: str
     created_at: datetime
     source_conversation_id: UUID | None
     excerpt: str = ""

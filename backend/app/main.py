@@ -15,6 +15,7 @@ from app.agents.provider import DeepSeekProvider, StreamProvider
 from app.agents.task_provider import DeepSeekTaskProvider, TaskProvider
 from app.api.admin import router as admin_router
 from app.api.agents import router as agent_router
+from app.api.auth import SESSION_SLOT_HEADER
 from app.api.auth import router as auth_router
 from app.api.channels import router as channel_router
 from app.api.chat import router as chat_router
@@ -230,7 +231,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=config.cors_origins,
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type", "X-Request-ID", "X-CSRF-Token", "X-Workspace-ID"],
+        allow_headers=["Content-Type", "X-Request-ID", "X-CSRF-Token", "X-Workspace-ID", SESSION_SLOT_HEADER],
         allow_credentials=True,
         expose_headers=["X-Request-ID"],
     )

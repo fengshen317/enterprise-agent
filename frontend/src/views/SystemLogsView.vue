@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
 import {
   getSystemLog, listSystemLogs, logComponents, logLevels,
@@ -21,6 +21,7 @@ const summaries = ['all', ...resultOptions] as const
 const ranges = [{ days: 1, label: '最近 24 小时' }, { days: 7, label: '最近 7 天' }, { days: 30, label: '最近 30 天' }] as const
 const auth = useAuthStore()
 const router = useRouter()
+const route = useRoute()
 const scope = computed(() => {
   const workspace = auth.activeWorkspace
   return workspace?.role === 'admin' && workspace.status === 'active'
@@ -160,9 +161,9 @@ async function loadDetail(id: string): Promise<void> {
   }
 }
 
-function openDetail(id: string, event: MouseEvent): void {
+function openDetail(id: string, event?: MouseEvent): void {
   if (!dialog.value || !scope.value) return
-  opener = (event.currentTarget as HTMLElement).querySelector('button') ?? undefined
+  opener = (event?.currentTarget as HTMLElement | undefined)?.querySelector('button') ?? undefined
   selectedId.value = id
   detail.value = null
   copyFeedback.value = ''
@@ -170,7 +171,15 @@ function openDetail(id: string, event: MouseEvent): void {
   void loadDetail(id)
 }
 
+function clearLinkedEvent(): void {
+  if (!route.query.event) return
+  const query = { ...route.query }
+  delete query.event
+  void router.replace({ path: route.path, query })
+}
+
 function closeDetail(restoreFocus = true): void {
+  if (restoreFocus) clearLinkedEvent()
   detailRevision++
   if (dialog.value?.open) dialog.value.close()
   selectedId.value = ''
@@ -185,6 +194,7 @@ function closeDetail(restoreFocus = true): void {
 function showRelated(): void {
   const id = relatedId.value
   if (!id) return
+  clearLinkedEvent()
   resetFilters()
   days.value = 30
   query.value = id
@@ -207,6 +217,11 @@ watch(scope, () => {
   applyFilters()
 }, { immediate: true })
 
+watch([scope, () => route.query.event, dialog], ([authorized, id, element], previous) => {
+  if (authorized && typeof id === 'string' && element && id !== selectedId.value) openDetail(id)
+  else if (!id && previous[1] && selectedId.value) closeDetail(false)
+}, { flush: 'post' })
+
 onBeforeUnmount(() => {
   clearTimeout(searchTimer)
   listRevision++
@@ -221,12 +236,6 @@ onBeforeUnmount(() => {
         <h1>系统日志</h1>
         <p>查询工作空间的运行事件，定位请求、模型和连接器故障。</p>
       </div>
-      <RouterLink
-        class="system-logs__button"
-        to="/admin/members"
-      >
-        成员与权限
-      </RouterLink>
     </header>
     <p
       v-if="!scope"

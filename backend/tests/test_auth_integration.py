@@ -60,6 +60,68 @@ async def test_session_cookie_rotation_logout_and_csrf(chat: tuple[FastAPI, Asyn
     assert (await client.post("/api/auth/logout")).status_code == 204
 
 
+async def test_two_tab_sessions_share_browser_cookies_without_sharing_identity(
+    chat: tuple[FastAPI, AsyncClient, ControlledProvider],
+) -> None:
+    """同一个 Cookie 容器中的两次登录分别鉴权、读文件、订阅和退出。"""
+    app, browser, _ = chat
+    first_user = (await browser.get("/api/auth/me")).json()
+    workspace = first_user["workspaces"][0]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as seed:
+        await add_identity(app, seed, workspace["slug"], role="member")
+        second_user = (await seed.get("/api/auth/me")).json()
+
+    slots = [uuid4().hex, uuid4().hex]
+    tabs: list[dict[str, str]] = []
+    for slot, user in zip(slots, [first_user, second_user], strict=True):
+        headers = {"X-Session-Slot": slot, "X-Workspace-ID": workspace["id"]}
+        assert (await browser.get("/api/auth/me", headers=headers)).status_code == 401
+        login = await browser.post(
+            "/api/auth/login", headers=headers, json={"username": user["user"]["username"], "password": TEST_PASSWORD}
+        )
+        assert login.status_code == 200
+        assert login.headers["Set-Cookie"].startswith(f"{COOKIE_NAME}_{slot}=")
+        headers["X-CSRF-Token"] = login.json()["csrf_token"]
+        tabs.append(headers)
+
+    first, second = tabs
+    for headers, user in zip(tabs, [first_user, second_user], strict=True):
+        restored = await browser.get("/api/auth/me", headers=headers)
+        assert restored.json()["user"] == user["user"]
+        assert (await browser.get("/api/workspaces", headers=headers)).json() == user["workspaces"]
+    assert (await browser.get("/api/auth/me", headers={"X-Session-Slot": ""})).status_code == 401
+
+    uploaded = await browser.post(
+        "/api/materials", headers=first, files={"files": ("tab.txt", b"private tab file", "text/plain")}
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    file_url = f"/api/materials/{uploaded.json()[0]['id']}/file"
+    params = {"session_slot": slots[0], "workspace_id": workspace["id"]}
+    assert (await browser.get(file_url, params=params)).content == b"private tab file"
+    assert (await browser.get(file_url, params={**params, "session_slot": slots[1]})).status_code == 404
+    assert (await browser.get(file_url, params=params, headers=second)).status_code == 401
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", cookies=browser.cookies,
+        headers={"Origin": browser.headers["Origin"], **first},
+    ) as first_tab:
+        conversation = await new_conversation(first_tab)
+        run_id = (await submit(first_tab, conversation))["run"]["id"]
+        await settled(first_tab, run_id)
+    events = f"/api/runs/{run_id}/events"
+    stream = await browser.get(events, params=params)
+    assert stream.status_code == 200 and "event: completed" in stream.text
+    assert (await browser.get(events, params={**params, "session_slot": slots[1]})).status_code == 404
+
+    bad_csrf = {**first, "X-CSRF-Token": second["X-CSRF-Token"]}
+    assert (await browser.post("/api/auth/logout", headers=bad_csrf)).status_code == 403
+    assert (await browser.post("/api/auth/logout", headers=first)).status_code == 204
+    assert (await browser.get("/api/auth/me", headers=first)).status_code == 401
+    assert (await browser.get(file_url, params=params)).status_code == 401
+    assert (await browser.get("/api/auth/me", headers=second)).json()["user"] == second_user["user"]
+    assert (await browser.get("/api/auth/me")).json()["user"] == first_user["user"]
+
+
 async def test_all_old_chat_routes_require_login(chat: tuple[FastAPI, AsyncClient, ControlledProvider]) -> None:
     """旧路由没有匿名兼容后门，知道 UUID 仍不能访问。
 

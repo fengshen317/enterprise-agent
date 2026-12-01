@@ -17,7 +17,7 @@ from app.core.errors import ApplicationError
 from app.models.connector import Connector, PersonalConnectorBinding
 from app.models.identity import Workspace, WorkspaceMembership
 from app.schemas.auth import ResourceScope
-from app.schemas.chat import RunCreate
+from app.schemas.chat import ComposerSelection, RunCreate
 from app.services.tools import ToolExecutor
 from tests.auth_helpers import add_identity
 from tests.test_chat_integration import ControlledProvider, new_conversation
@@ -77,6 +77,9 @@ async def test_member_binding_lifecycle(
             assert ciphertext and all(
                 value not in ciphertext and value not in binding.text for value in values.values()
             )
+            choices = "/api/chat/composer-options"
+            assert key in {item["key"] for item in (await member.get(choices)).json()["connectors"]}
+            assert key not in {item["key"] for item in (await admin.get(choices)).json()["connectors"]}
             assembly = await assembler.assemble(scope, None)
             specs = [item for item in assembly.tools if item.connector_key == key]
             specs = [item for item in specs if item.source == "connector"]
@@ -89,7 +92,9 @@ async def test_member_binding_lifecycle(
             args = spec.args_model.model_validate(raw_args)
             runtime = app.state.chat_runtime
             run = await runtime.create_run(
-                UUID(await new_conversation(member)), RunCreate(content="读取本人数据", idempotency_key=key), scope
+                UUID(await new_conversation(member)), RunCreate(
+                    content="读取本人数据", idempotency_key=key, selection=ComposerSelection(connectors=[key]),
+                ), scope,
             )
             await runtime.store.begin_run(run.run.id)
             executor = ToolExecutor(

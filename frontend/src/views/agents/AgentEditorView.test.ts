@@ -48,7 +48,7 @@ function setup() {
 it('新建 Agent 提交名称与默认能力配置', async () => {
   const { pinia, router } = setup()
   await router.push('/agents/new')
-  const wrapper = mount(AgentEditorView, { global: { plugins: [pinia, router] } })
+  const wrapper = mount(AgentEditorView, { global: { plugins: [pinia, router], stubs: { CapabilityCenterView: true } } })
   await flushPromises()
   const inputs = wrapper.findAll('.agent-editor__fields input')
   await inputs[0]?.setValue('统计助手')

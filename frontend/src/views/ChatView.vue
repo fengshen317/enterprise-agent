@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
 import { listAgents, type Agent } from '../api/agents'
 import type { Approval } from '../api/approvals'
+import ChatDialog from '../components/chat/ChatDialog.vue'
+import NavigationIcon from '../components/NavigationIcon.vue'
+import { useComposerOptions } from '../components/chat/useComposerOptions'
 import AgentSelector from '../components/chat/AgentSelector.vue'
 import AnswerMessage from '../components/chat/AnswerMessage.vue'
 import ApprovalCard from '../components/chat/ApprovalCard.vue'
@@ -52,16 +55,26 @@ const draftScope = computed(() => auth.session?.user.id && auth.selectedWorkspac
   ? [auth.session.user.id, auth.selectedWorkspaceId] : null)
 const draftKey = computed(() => getDraftKey(currentId.value))
 const fileDraftKey = computed(() => draftKey.value || currentId.value)
+const controls = reactive(useComposerOptions(currentId, fileDraftKey, selectedAgentId, input))
+const dialog = ref<'models' | 'usage' | 'history' | null>(null)
+const headerTarget = ref<HTMLElement | null>(null)
+onMounted(() => { headerTarget.value = document.getElementById('chat-agent-target') })
+const home = computed(() => !currentId.value)
+const meterStyle = computed(() => ({
+  '--fill': Math.min(100, controls.percent ?? 0) + '%',
+  '--meter-color': (controls.percent ?? 0) >= 90 ? '#a64831' : (controls.percent ?? 0) >= 75 ? '#9c722a' : '#477052',
+}))
 const sendModeKey = computed(() => auth.session?.user.id ? 'ea-chat-send-mode:' + auth.session.user.id : '')
 const sendMode = ref<'enter' | 'modifier'>('enter')
 const draftFallback = new Map<string, string>()
 const active = computed(() => run.value !== null && isActive(run.value))
-const title = computed(() => conversations.value.find(item => item.id === currentId.value)?.title ?? '新对话')
+const loadedTitle = ref('')
+const title = computed(() => conversations.value.find(item => item.id === currentId.value)?.title || loadedTitle.value || '新对话')
 const currentAgent = computed(() => agents.value.find(item => item.id === selectedAgentId.value) ?? null)
 const retryable = computed(() => run.value?.status === 'failed' || run.value?.status === 'cancelled')
 const prompts = computed(() => currentAgent.value?.starter_prompts.length
   ? currentAgent.value.starter_prompts
-  : ['请帮我制定一个学习企业级 Agent 开发的实践计划', '查询最近七天的运行统计', '检索知识库并给出带来源的结论'])
+  : ['检索知识库', '查看运行情况', '总结一份材料'])
 const statuses: Record<string, string> = { pending: '等待生成', running: '正在生成', completed: '已完成', failed: '生成失败', cancelled: '已停止' }
 let dispose: (() => void) | null = null
 let revision = 0
@@ -69,6 +82,20 @@ let reconnectAttempt = 0
 let pending: { conversationId: string; content: string; fileKeys: string; key: string } | null = null
 let alive = true
 
+function promptDraft(prompt: string): void {
+  const defaults: Record<string, string> = {
+    检索知识库: '请检索知识库中的差旅报销规范，并标明来源。',
+    查看运行情况: '请汇总近七天的运行情况，并列出需要关注的异常。',
+    总结一份材料: '请总结我附上的材料，列出关键结论和待办事项。',
+  }
+  usePrompt(defaults[prompt] ?? prompt)
+}
+function formatTime(stamp: string): string {
+  const date = new Date(stamp)
+  if (!Number.isFinite(date.getTime())) return ''
+  if (date.toDateString() === new Date().toDateString()) return '今天 ' + date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  return date.toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })
+}
 function getDraftKey(id: string): string {
   return draftScope.value ? 'ea-chat-draft:' + JSON.stringify([...draftScope.value, id]) : ''
 }
@@ -153,25 +180,38 @@ function showError(value: unknown): void {
   if (value instanceof ApiError && value.requestId) error.value += ' · 请求标识：' + value.requestId
 }
 async function refreshList(append = false): Promise<void> {
+  const key = draftScope.value?.join(':')
   const items = await listConversations(append ? conversations.value.length : 0)
+  if (!alive || key !== draftScope.value?.join(':')) return
   conversations.value = append ? [...conversations.value, ...items] : items
   more.value = items.length === 50
-  const found = conversations.value.find(item => item.id === currentId.value)
-  if (found) selectedAgentId.value = found.agent_profile_id ?? null
+
+}
+function rememberedAgent(): string | null {
+  try {
+    const saved = sessionStorage.getItem('ea-last-agent:' + JSON.stringify(draftScope.value))
+    return agents.value.some(item => item.id === saved && item.status === 'active') ? saved : null
+  } catch { return null }
 }
 async function loadAgents(): Promise<void> {
   try {
-    agents.value = await listAgents()
-    const saved = localStorage.getItem('ea-last-agent')
-    if (!currentId.value && saved && agents.value.some(item => item.id === saved)) selectedAgentId.value = saved
+    const all: Agent[] = []
+    for (;;) {
+      const page = await listAgents(all.length)
+      if (!alive) return
+      all.push(...page)
+      if (page.length < 50) break
+    }
+    agents.value = all.filter(item => item.status === 'active' || item.id === selectedAgentId.value)
+    if (!currentId.value && !route.query.agent) selectedAgentId.value = rememberedAgent()
   } catch (value) { showError(value) }
 }
 async function switchAgent(value: string | null): Promise<void> {
   if (active.value || loading.value || submitting.value || switchingAgent.value) return
   if (!currentId.value) {
     selectedAgentId.value = value
-    if (value) localStorage.setItem('ea-last-agent', value)
-    else localStorage.removeItem('ea-last-agent')
+    if (value) sessionStorage.setItem('ea-last-agent:' + JSON.stringify(draftScope.value), value)
+    else sessionStorage.removeItem('ea-last-agent:' + JSON.stringify(draftScope.value))
     return
   }
   if (selectedAgentId.value === value) return
@@ -185,8 +225,8 @@ async function switchAgent(value: string | null): Promise<void> {
     if (index >= 0) conversations.value[index] = conversation
     if (id !== currentId.value) return
     selectedAgentId.value = value
-    if (value) localStorage.setItem('ea-last-agent', value)
-    else localStorage.removeItem('ea-last-agent')
+    if (value) sessionStorage.setItem('ea-last-agent:' + JSON.stringify(draftScope.value), value)
+    else sessionStorage.removeItem('ea-last-agent:' + JSON.stringify(draftScope.value))
   } catch (value) { if (alive && id === currentId.value) showError(value) }
   finally { switchingAgent.value = false }
 }
@@ -235,6 +275,7 @@ async function scrollToEnd(): Promise<void> {
 }
 function applySnapshot(snapshot: Snapshot): void {
   if (snapshot.run.conversation_id !== currentId.value) return
+  const previousActive = active.value
   run.value = snapshot.run
   connection.value = ''
   approval.value = snapshot.approval ?? null
@@ -244,11 +285,18 @@ function applySnapshot(snapshot: Snapshot): void {
     // 报表一旦挂到消息上就会保留，较早的快照可能尚未携带这份引用。
     const reports = new Map(messages.value[index]?.reports?.map(report => [report.id, report]))
     for (const report of snapshot.message.reports ?? []) reports.set(report.id, report)
-    messages.value[index] = reports.size ? { ...snapshot.message, reports: [...reports.values()] } : snapshot.message
+    const previous = messages.value[index]
+    messages.value[index] = {
+      ...previous, ...snapshot.message,
+      agent_name: snapshot.message.agent_name || previous?.agent_name,
+      model: snapshot.message.model || previous?.model || snapshot.run.model,
+      reports: [...reports.values()],
+    }
   }
   if (!isActive(snapshot.run)) {
     dispose?.(); dispose = null
     void refreshList().catch(showError)
+    if (previousActive || submitting.value) void controls.refreshUsage()
   }
   void scrollToEnd()
 }
@@ -277,8 +325,9 @@ async function loadConversation(): Promise<void> {
   dispose?.(); dispose = null
   run.value = null; approval.value = null; messages.value = []; error.value = ''; connection.value = ''; pending = null
   const currentConversation = conversations.value.find(item => item.id === currentId.value)
-  if (currentConversation) selectedAgentId.value = currentConversation.agent_profile_id ?? null
-  if (!currentId.value) { loading.value = false; return }
+  if (currentId.value) selectedAgentId.value = currentConversation?.agent_profile_id ?? null
+  loadedTitle.value = ''
+  if (!currentId.value) { selectedAgentId.value = rememberedAgent(); loading.value = false; return }
   const id = currentId.value
   loading.value = true
   try {
@@ -286,6 +335,8 @@ async function loadConversation(): Promise<void> {
     while (alive && token === revision) {
       const page = await getMessages(id, after)
       if (!alive || token !== revision) return
+      if (page.title) loadedTitle.value = page.title
+      if (page.agent_profile_id !== undefined) selectedAgentId.value = page.agent_profile_id
       messages.value.push(...page.items)
       if (!page.has_more) {
         if (page.active_run_id) {
@@ -317,7 +368,9 @@ async function send(): Promise<void> {
   const original = input.value
   const content = original.trim() ? original : attachmentOnlyQuestion
   const attachments = fileDraft.value
-  const fileKeys = attachments.map(item => item.key).join(',')
+  const choices = controls.payload()
+  const hasChoices = Object.keys(choices).length > 0
+  const fileKeys = JSON.stringify([attachments.map(item => item.key), choices])
   let submissionKey = draftKey.value
   let uploadKey = fileDraftKey.value
   let id = currentId.value
@@ -328,6 +381,8 @@ async function send(): Promise<void> {
       conversations.value.unshift(conversation)
       const nextKey = getDraftKey(conversation.id)
       if (await router.replace('/chat/' + conversation.id) || !alive || currentId.value !== conversation.id || draftKey.value !== nextKey) return
+      controls.save(choices)
+      controls.save({}, 'ea-chat-selection:' + uploadKey)
       writeDraft(original, nextKey)
       if (submissionKey && submissionKey !== nextKey) writeDraft('', submissionKey)
       submissionKey = nextKey
@@ -349,8 +404,10 @@ async function send(): Promise<void> {
     const attempt = pending
     const files = attachments.flatMap(item => item.file ? [item.file] : [])
     const refs = attachments.flatMap(item => item.savedId ? [item.savedId] : [])
-    const snapshot = files.length ? await createRunWithFiles(id, content, attempt.key, files, refs)
-      : refs.length ? await createRun(id, content, attempt.key, refs) : await createRun(id, content, attempt.key)
+    const chosenArgs: [typeof choices] | [] = hasChoices ? [choices] : []
+    const snapshot = files.length ? await createRunWithFiles(id, content, attempt.key, files, refs, ...chosenArgs)
+      : refs.length || hasChoices ? await createRun(id, content, attempt.key, refs, ...chosenArgs) : await createRun(id, content, attempt.key)
+    if (alive && currentId.value === id && draftKey.value === submissionKey) controls.save(choices.model ? { model: choices.model } : {})
     if (pending === attempt) pending = null
     if (submissionKey ? getDraft(submissionKey) === original : currentId.value === id && input.value === original) writeDraft('', submissionKey)
     if (alive && fileDrafts.get(uploadKey) === attachments) {
@@ -406,11 +463,34 @@ watch(sendModeKey, key => {
 }, { immediate: true })
 watch(currentId, loadConversation, { immediate: true })
 watch(fileDraftKey, () => { mailDialogOpen.value = false }, { flush: 'sync' })
-watch(() => route.query.plugin, async (key) => {
-  if (key !== 'qq_mail') return
+watch(() => route.query.history, async value => {
+  if (value !== '1') return
+  dialog.value = 'history'
+  await router.replace({ query: { ...route.query, history: undefined } })
+}, { immediate: true })
+watch(() => route.query.agent, async value => {
+  if (typeof value !== 'string' || !value || currentId.value) return
+  await loadAgents()
+  if (!alive || route.query.agent !== value) return
+  if (agents.value.some(item => item.id === value)) await switchAgent(value)
+  else error.value = '此智能体当前不可用'
+  await router.replace({ query: { ...route.query, agent: undefined } })
+}, { immediate: true })
+watch(() => [route.query.plugin, route.query.skill, route.query.prompt], async ([plugin, skill, prompt]) => {
+  if (typeof plugin !== 'string' && typeof skill !== 'string' && typeof prompt !== 'string') return
   const context = fileDraftKey.value
-  if (!input.value.trim()) writeDraft(meetingQuestion)
-  await router.replace({ query: { ...route.query, plugin: undefined } })
+  if (!input.value.trim()) {
+    if (typeof prompt === 'string' && prompt.trim()) writeDraft(prompt)
+    else if (plugin === 'qq_mail') writeDraft(meetingQuestion)
+  }
+  if (typeof skill === 'string' || typeof plugin === 'string') {
+    await controls.refreshOptions()
+    if (!alive || fileDraftKey.value !== context || route.query.plugin !== plugin || route.query.skill !== skill || route.query.prompt !== prompt) return
+    const kind = typeof skill === 'string' ? 'skills' : 'connectors'
+    const key = kind === 'skills' ? skill : plugin
+    if (typeof key === 'string' && controls.options?.[kind].some(item => item.key === key) && !controls.selection[kind]?.includes(key)) controls.toggle(kind, key)
+  }
+  await router.replace({ query: { ...route.query, plugin: undefined, skill: undefined, prompt: undefined } })
   await nextTick()
   if (alive && fileDraftKey.value === context) void composer.value?.focus()
 }, { immediate: true })
@@ -440,61 +520,31 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="chat">
-    <aside class="chat__history">
-      <div class="chat__history-heading">
-        <span>对话记录</span><button
-          type="button"
-          aria-label="刷新对话列表"
-          @click="refreshList().catch(showError)"
-        >
-          ↻
-        </button>
-      </div>
-      <button
-        type="button"
-        class="chat__new"
-        :disabled="submitting"
-        @click="router.push('/chat')"
-      >
-        ＋ 新对话
-      </button>
-      <nav aria-label="历史对话">
-        <RouterLink
-          v-for="item in conversations"
-          :key="item.id"
-          :to="'/chat/' + item.id"
-          class="chat__conversation"
-          :class="{ 'chat__conversation--active': item.id === currentId }"
-        >{{ item.title }}</RouterLink>
-      </nav>
-      <p
-        v-if="!conversations.length"
-        class="chat__hint"
-      >
-        从第一个问题开始，<br />对话会自动保存在这里。
-      </p>
-      <button
-        v-if="more"
-        type="button"
-        class="chat__link"
-        @click="refreshList(true).catch(showError)"
-      >
-        加载更多
-      </button>
-      <span class="chat__local">私有对话 · 当前工作空间</span>
-    </aside>
+  <div
+    class="chat"
+    :class="{ 'chat--home': home }"
+  >
     <section
       class="chat__workspace"
       aria-label="问答工作区"
     >
       <div class="chat__top">
-        <h1>{{ title }}</h1>
+        <Teleport
+          :to="headerTarget || 'body'"
+          :disabled="!headerTarget"
+        >
+          <AgentSelector
+            :agents="agents"
+            :model-value="selectedAgentId"
+            :disabled="active || loading || submitting || switchingAgent || controls.compressing"
+            :current="currentAgent"
+            @update:model-value="switchAgent"
+          />
+        </Teleport>
+        <h1 v-if="!home">
+          {{ title }}
+        </h1>
         <div class="chat__top-actions">
-          <span
-            v-if="run || currentAgent"
-            class="chat__model"
-          >{{ run?.model ?? currentAgent?.model }}</span>
           <div ref="progressTarget" />
         </div>
       </div>
@@ -511,33 +561,23 @@ onBeforeUnmount(() => {
             正在读取对话…
           </div>
           <div
-            v-else-if="!messages.length"
+            v-else-if="home"
             class="chat__welcome"
           >
-            <span
+            <svg
               class="chat__symbol"
+              width="43"
+              height="43"
+              viewBox="0 0 40 40"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="3.2"
+              stroke-linecap="round"
               aria-hidden="true"
-            >≋</span>
-            <h2>从一个问题开始</h2>
-            <p>当前使用「{{ currentAgent?.name ?? '序列助手' }}」。可以直接提问，也可以描述要完成的任务。</p>
-            <div class="chat__prompts">
-              <button
-                type="button"
-                :disabled="submitting || active"
-                @click="mailDialogOpen = true"
-              >
-                查邮箱里的会议通知 ↗
-              </button>
-              <button
-                v-for="prompt in prompts"
-                :key="prompt"
-                type="button"
-                :disabled="Boolean(input.trim())"
-                @click="usePrompt(prompt)"
-              >
-                {{ prompt }} ↗
-              </button>
-            </div>
+            >
+              <path d="M4 13C15 13 17 2 26 3h10M4 20C15 20 17 9 26 10h10M4 27C15 27 17 16 26 17h10" />
+            </svg>
+            <h1>今天，先处理哪件事？</h1>
           </div>
           <article
             v-for="message in messages"
@@ -546,13 +586,14 @@ onBeforeUnmount(() => {
             :class="'chat__message--' + message.role"
           >
             <template v-if="message.role === 'user'">
-              <div class="chat__speaker">
-                你
-              </div>
               <MarkdownBody
                 class="chat__body"
                 :content="message.content"
               />
+              <small
+                v-if="message.selected_resources?.length"
+                class="chat__used"
+              >本轮选择 · {{ message.selected_resources.join('、') }}</small>
             </template>
             <AnswerMessage
               v-else
@@ -658,7 +699,8 @@ onBeforeUnmount(() => {
           :model-value="input"
           :context-key="draftKey || currentId"
           :active="active"
-          :loading="loading || switchingAgent"
+          :loading="loading || switchingAgent || controls.compressing"
+          :placeholder="home ? undefined : '继续追问…'"
           :submitting="submitting"
           :stopping="stopping"
           :send-mode="sendMode"
@@ -671,6 +713,22 @@ onBeforeUnmount(() => {
           @attach="addFiles"
         >
           <template #attachments>
+            <div
+              v-if="controls.chosen.length"
+              class="chat__chips"
+              aria-label="本轮已选能力"
+            >
+              <button
+                v-for="item in controls.chosen"
+                :key="item.kind + item.key"
+                type="button"
+                :aria-label="'移除 ' + item.name"
+                :disabled="submitting"
+                @click="controls.toggle(item.kind, item.key)"
+              >
+                {{ item.name }} ×
+              </button>
+            </div>
             <div
               v-if="fileDraft.length"
               class="chat__files chat__files--draft"
@@ -695,7 +753,63 @@ onBeforeUnmount(() => {
               </ChatFileCard>
             </div>
           </template>
+          <template #controls>
+            <button
+              type="button"
+              class="chat__model-pick"
+              :disabled="submitting || controls.compressing || active"
+              :aria-label="'切换模型：' + controls.modelName"
+              @click="dialog = 'models'; controls.refreshModels()"
+            >
+              {{ controls.modelName }}{{ controls.models && controls.modelKey === controls.defaultModel ? '（默认）' : '' }}
+            </button>
+            <button
+              type="button"
+              class="chat__meter"
+              :aria-label="'上下文用量 ' + (controls.percent === null ? '待读取' : controls.percent + '%')"
+              @click="dialog = 'usage'; controls.refreshUsage()"
+            >
+              <i
+                aria-hidden="true"
+                :style="meterStyle"
+              />
+              {{ controls.percent === null ? '—' : controls.percent + '%' }}
+            </button>
+          </template>
           <template #tools="{ close }">
+            <template
+              v-for="kind in (['skills', 'connectors'] as const)"
+              :key="kind"
+            >
+              <p>{{ kind === 'skills' ? '已配置的技能' : '已配置的连接器' }}</p>
+              <button
+                v-for="item in controls.options?.[kind]"
+                :key="item.key"
+                type="button"
+                class="chat__resource"
+                :disabled="active"
+                :aria-pressed="!!controls.selection[kind]?.includes(item.key)"
+                @click="controls.toggle(kind, item.key)"
+              >
+                {{ item.name }} <span>{{ controls.selection[kind]?.includes(item.key) ? '✓' : '＋' }}</span>
+              </button>
+              <small v-if="!controls.options?.[kind].length">{{ controls.options ? '暂无可用项' : controls.optionError || '正在读取…' }}</small>
+            </template>
+            <button
+              v-if="controls.optionError"
+              type="button"
+              @click="controls.refreshOptions()"
+            >
+              重试读取能力
+            </button>
+            <p>对话</p>
+            <button
+              type="button"
+              :disabled="active || !controls.usage?.can_compress"
+              @click="close(); dialog = 'usage'; controls.compress()"
+            >
+              压缩上下文
+            </button>
             <button
               type="button"
               class="chat__mail-shortcut"
@@ -711,13 +825,6 @@ onBeforeUnmount(() => {
             >
               我的材料 ↗
             </RouterLink>
-            <AgentSelector
-              :agents="agents"
-              :model-value="selectedAgentId"
-              :disabled="active || loading || submitting || switchingAgent"
-              :current="currentAgent"
-              @update:model-value="switchAgent"
-            />
             <button
               type="button"
               class="chat__capabilities"
@@ -728,11 +835,180 @@ onBeforeUnmount(() => {
             </button>
           </template>
         </ChatComposer>
-        <p class="chat__disclaimer">
-          回答由 AI 生成，请核实重要信息。对话保存在本地数据库。
-        </p>
+        <div
+          v-if="home"
+          class="chat__prompts"
+        >
+          <button
+            v-for="(prompt, index) in prompts"
+            :key="prompt"
+            type="button"
+            :disabled="!!input.trim() || submitting"
+            @click="promptDraft(prompt)"
+          >
+            <NavigationIcon :icon="(['knowledge', 'schedules', 'materials'] as const)[index % 3] || 'chat'" /> {{ prompt }}
+          </button>
+        </div>
       </div>
+      <section
+        v-if="home"
+        class="chat__recent"
+      >
+        <header>
+          <h2>最近对话</h2><button
+            type="button"
+            @click="dialog = 'history'"
+          >
+            查看全部 ›
+          </button>
+        </header>
+        <RouterLink
+          v-for="item in conversations.slice(0, 3)"
+          :key="item.id"
+          :to="'/chat/' + item.id"
+          class="chat__row"
+        >
+          <NavigationIcon icon="chat" /><strong>{{ item.title }}</strong><time>{{ formatTime(item.updated_at) }}</time><span>›</span>
+        </RouterLink>
+        <p
+          v-if="!conversations.length"
+          class="chat__hint"
+        >
+          还没有对话，发送第一个问题后会保存在这里。
+        </p>
+      </section>
     </section>
+    <ChatDialog
+      v-if="dialog === 'history'"
+      title="历史对话"
+      @close="dialog = null"
+    >
+      <RouterLink
+        v-for="item in conversations"
+        :key="item.id"
+        :to="'/chat/' + item.id"
+        class="chat__row"
+        @click="dialog = null"
+      >
+        <strong>{{ item.title }}</strong><time>{{ formatTime(item.updated_at) }}</time><span>›</span>
+      </RouterLink>
+      <p
+        v-if="!conversations.length"
+        class="chat__hint"
+      >
+        还没有对话记录。
+      </p>
+      <button
+        v-if="more"
+        type="button"
+        class="chat__choice"
+        @click="refreshList(true).catch(showError)"
+      >
+        加载更多
+      </button>
+    </ChatDialog>
+    <ChatDialog
+      v-if="dialog === 'models'"
+      title="模型选择"
+      @close="dialog = null"
+    >
+      <p
+        v-if="controls.modelError"
+        role="alert"
+      >
+        {{ controls.modelError }} <button
+          type="button"
+          @click="controls.refreshModels()"
+        >
+          重试
+        </button>
+      </p>
+      <template v-if="controls.models">
+        <small>个人模型</small>
+        <p
+          v-if="!controls.models.profiles.length"
+          class="chat__hint"
+        >
+          尚未添加个人模型
+        </p>
+        <button
+          v-for="profile in controls.models.profiles"
+          :key="profile.id"
+          class="chat__choice"
+          type="button"
+          :aria-pressed="controls.modelKey === profile.id"
+          @click="controls.save({ ...controls.selection, model: profile.id === controls.defaultModel ? undefined : profile.id }); dialog = null"
+        >
+          {{ profile.model_id }} · {{ profile.name }} <span v-if="controls.modelKey === profile.id">✓</span>
+        </button>
+        <small>企业默认模型</small>
+        <button
+          class="chat__choice"
+          type="button"
+          :aria-pressed="controls.modelKey === 'shared'"
+          @click="controls.save({ ...controls.selection, model: controls.defaultModel === 'shared' ? undefined : 'shared' }); dialog = null"
+        >
+          {{ controls.models.shared_default.model_id }} <span v-if="controls.modelKey === 'shared'">✓</span>
+        </button>
+      </template>
+      <RouterLink
+        to="/account/models"
+        class="chat__choice"
+      >管理模型 ›</RouterLink>
+    </ChatDialog>
+    <ChatDialog
+      v-if="dialog === 'usage'"
+      title="上下文用量"
+      @close="dialog = null"
+    >
+      <div class="chat__usage-summary">
+        <div
+          class="chat__usage-ring"
+          :style="meterStyle"
+        >
+          <b>{{ controls.percent === null ? '—' : controls.percent + '%' }}</b>
+        </div>
+        <strong>{{ controls.modelName }}</strong>
+      </div>
+      <p class="chat__hint">
+        按服务端问答字符预算估算。统计历史摘要、未压缩的成功问答及当前输入，不含待上传附件、系统提示及工具调用。
+      </p>
+      <dl
+        v-if="controls.percent !== null"
+        class="chat__stats"
+      >
+        <div><dt>历史对话</dt><dd>{{ (controls.usage?.characters ?? 0).toLocaleString() }} 字符</dd></div>
+        <div><dt>当前输入</dt><dd>{{ controls.inputCharacters.toLocaleString() }} 字符</dd></div>
+        <div><dt>剩余容量</dt><dd>{{ Math.max(0, controls.capacity - controls.used).toLocaleString() }} 字符</dd></div>
+        <div><dt>已用 / 容量</dt><dd>{{ controls.used.toLocaleString() }} / {{ controls.capacity.toLocaleString() }}</dd></div>
+      </dl>
+      <p
+        v-if="controls.usageError || (!controls.capacity && controls.optionError)"
+        role="alert"
+      >
+        {{ controls.usageError || controls.optionError }} <button
+          type="button"
+          @click="controls.refreshUsage(); controls.refreshOptions()"
+        >
+          重试
+        </button>
+      </p>
+      <p
+        v-if="controls.notice"
+        role="status"
+        class="chat__hint"
+      >
+        {{ controls.notice }}
+      </p>
+      <button
+        class="chat__choice"
+        type="button"
+        :disabled="!controls.usage?.can_compress || controls.compressing || active || submitting"
+        @click="controls.compress()"
+      >
+        {{ controls.compressing ? '正在压缩…' : '压缩上下文' }}
+      </button>
+    </ChatDialog>
     <ConnectorConfigDialog
       v-if="mailDialogOpen"
       connector-key="qq_mail"
@@ -746,90 +1022,69 @@ onBeforeUnmount(() => {
 <style scoped lang="scss">
 @use '../styles/variables' as *;
 .chat {
-  display: grid; grid-template-columns: 216px minmax(0, 1fr); height: calc(100dvh - #{$header-height}); min-height: 540px;
-  &__history { background: $paper; border-right: 1px solid $line; padding: 17px 13px; display: flex; flex-direction: column; gap: 12px; overflow: auto; }
-  &__history-heading {
-    display: flex; justify-content: space-between; align-items: center; padding: 0 6px; color: $muted; font-size: 12px;
-    button { background: none; border: 0; font-size: 20px; color: $green; }
-  }
-  &__new {
-    border: 1px solid $line; color: $green; background: $surface; padding: 8px 11px;
-    border-radius: $control-radius; text-align: left; font-weight: 650;
-    &:enabled:hover { border-color: $green; }
-  }
-  &__conversation {
-    display: block; padding: 9px 10px; color: $muted; font-size: 13px; line-height: 1.5; border-radius: $control-radius;
-    text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    &:hover { background: $sidebar; color: $ink; }
-    &--active, &--active:hover { background: $selection; color: $green; font-weight: 650; }
-  }
-  &__local { margin-top: auto; color: $muted; font-size: 11px; padding: 16px 6px 0; }
-  &__workspace { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
-  &__top {
-    padding: 13px clamp(16px, 4vw, 42px); display: flex; align-items: center; justify-content: space-between;
-    gap: 14px; min-height: 57px; border-bottom: 1px solid $line; background: $surface;
-    h1 { font-size: 17px; font-weight: 650; overflow-wrap: anywhere; min-width: 0; }
-  }
-  &__top-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 10px; }
-  &__top-actions > :empty { display: none; }
+  width: min(100%, 880px); margin: 0 auto; padding: 0 24px; color: $ink;
+  &__workspace { display: flex; flex-direction: column; min-width: 0; height: calc(100dvh - #{$header-height}); }
+  &__top { display: flex; align-items: center; gap: 12px; justify-content: space-between; padding: 18px 0 8px; }
+  &__top h1 { min-width: 0; overflow-wrap: anywhere; font-size: 16px; }
+  &__top-actions { display: flex; align-items: center; margin-inline-start: auto; }
   &__stage { flex: 1; display: flex; min-height: 0; min-width: 0; }
-  &__model { font-size: 11px; color: $green; background: $sidebar; border-radius: 5px; padding: 4px 8px; }
-  &__transcript { flex: 1; min-width: 0; overflow-y: auto; padding: 25px clamp(22px, 5vw, 84px); scroll-behavior: smooth; }
-  &__welcome {
-    max-width: 920px; margin: 8px auto; padding: clamp(18px, 3vw, 32px);
-    border: 1px solid $line; border-radius: $panel-radius; background: linear-gradient(112deg, $hero-glow, $hero 73%);
-    h2 { @include page-title; margin: 12px 0 7px; }
-    p { line-height: 1.75; color: $muted; font-size: 14px; }
-  }
-  &__prompts {
-    display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px;
-    button {
-      min-height: 34px; background: $surface; border: 1px solid $line; border-radius: $control-radius;
-      padding: 7px 10px; color: $green; font-size: 12px; text-align: left;
-      &:enabled:hover { border-color: $green; }
-    }
-  }
-  &__symbol {
-    display: grid; place-items: center; width: 38px; height: 38px;
-    color: $on-green; background: $green; border-radius: 8px; font-size: 22px;
-  }
-  &__message {
-    max-width: 920px; margin: 0 auto 10px; padding: 20px 0; border-bottom: 1px solid $line;
-    &--user .chat__body { background: $selection; padding: 12px 15px; border-radius: $panel-radius; }
-  }
-  &__files {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr)); gap: 7px; margin-top: 8px;
-    &--draft { margin: 0 0 8px; max-height: 125px; overflow-y: auto; }
-  }
+  &__transcript { overflow-y: auto; flex: 1; min-width: 0; scrollbar-width: thin; padding: 4px 3px 24px; }
+  &__welcome { padding-top: clamp(44px, 8.6vh, 87px); }
+  &__symbol { color: $green; display: block; margin-bottom: 14px; }
+  &__welcome h1 { margin: 0 0 27px; font-family: 'SimSun', 'Songti SC', serif; font-weight: 600; font-size: clamp(32px, 4vw, 49px); letter-spacing: -.035em; line-height: 1.35; }
+  &__prompts, &__chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  &__prompts { margin-top: 16px; }
+  &__prompts button, &__chips button { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border: 1px solid $line;
+    border-radius: 999px; color: $muted; background: $surface; font-size: 12px; }
+  &__prompts svg { width: 15px; height: 15px; }
+  &__chips { padding: 4px; }
+  &__chips button { padding: 4px 9px; background: $selection; color: $green; }
+  &__message { margin: 18px 0 24px; }
+  &__message--user { margin-inline-start: auto; width: fit-content; max-width: 80%; padding: 10px 16px; background: $selection; border-radius: 13px 13px 4px 13px; }
+  &__body { overflow-wrap: anywhere; font-size: 14px; line-height: 1.9; }
+  &__used { display: block; font-size: 11px; color: $muted; margin-top: 5px; }
+  &__files { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr)); gap: 7px; margin-top: 8px; }
+  &__files--draft { margin: 0 0 8px; max-height: 125px; overflow-y: auto; }
   &__material-link { padding: 8px; color: $green; font-size: 12px; }
-  &__speaker { font-size: 12px; color: $green; margin-bottom: 13px; display: flex; align-items: center; gap: 16px; span { font-size: 10px; color: $muted; } }
-  &__body { overflow-wrap: anywhere; font-size: 14px; line-height: 1.95; }
-  &__composer {
-    width: 100%; max-width: calc(920px + clamp(44px, 10vw, 168px)); margin-inline: auto;
-    padding: 14px clamp(22px, 5vw, 84px) 16px; background: $paper;
-  }
-  &__disclaimer { text-align: center; color: $muted; font-size: 11px; margin-top: 8px; }
+  &__composer { padding: 6px 0 20px; }
+  &__recent { margin-top: clamp(38px, 7vh, 68px); padding-bottom: 35px; }
+  &__recent header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 14px; border-bottom: 1px solid #bec8bb; }
+  &__recent h2 { font-size: 17px; }
+  &__recent header button, &__model-pick, &__meter { border: 0; background: transparent; color: $muted; font-size: 13px; padding: 5px 7px; }
+  &__model-pick { max-width: min(43vw, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: $green; }
+  &__meter { margin-inline-start: auto; display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }
+  &__meter i { display: block; width: 21px; height: 21px; border-radius: 50%; background: conic-gradient(var(--meter-color, #477052) var(--fill), $line 0);
+    mask: radial-gradient(circle at center, transparent 46%, #000 49%); }
+  &__row { display: flex; align-items: center; gap: 12px; min-height: 53px; border-bottom: 1px solid $line; color: $ink; text-decoration: none; font-size: 14px; }
+  &__row strong { min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; font-weight: 550; }
+  &__row time { margin-inline-start: auto; white-space: nowrap; font-size: 12px; color: $muted; }
+  &__row svg { flex: none; width: 16px; color: $green; }
+  &__resource, &__choice { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  &__choice { width: 100%; text-align: left; border: 1px solid $line; background: $surface; padding: 10px 12px; border-radius: 7px; margin: 8px 0; color: $ink; font-size: 14px; text-decoration: none; }
+  &__choice[aria-pressed='true'] { color: $green; border-color: $green; }
+  &__usage-summary { display: flex; gap: 16px; align-items: center; }
+  &__usage-ring { display: grid; place-items: center; width: 64px; height: 64px; flex: none; border-radius: 50%;
+    background: conic-gradient(var(--meter-color) var(--fill), $line 0); }
+  &__usage-ring b { display: grid; place-items: center; width: 53px; height: 53px; border-radius: 50%; background: $surface; font-size: 14px; }
+  &__stats div { display: flex; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid $line; font-size: 13px; }
   &__error { color: $log-error; background: $log-error-bg; padding: 10px 12px; border-radius: $control-radius; font-size: 12px; margin-bottom: 10px; overflow-wrap: anywhere; }
   &__run { color: $log-error; font-size: 12px; margin-bottom: 8px; overflow-wrap: anywhere; }
-  &__connection, &__hint { font-size: 12px; color: $muted; line-height: 1.9; }
+  &__connection, &__hint { font-size: 12px; color: $muted; line-height: 1.9; margin: 8px 0; }
   &__link { background: none; border: 0; color: $green; text-decoration: underline; padding: 5px; font-size: 12px; }
+  &--home { max-width: 840px; }
+  &--home &__workspace { height: auto; }
+  &--home &__stage { flex: none; }
+  &--home &__top:has(.chat__top-actions:only-child) { padding: 0; }
+  &--home &__transcript { overflow: visible; padding: 0; }
+  &--home &__composer { padding: 0; }
 }
-@media (max-width: 1100px) { .chat { grid-template-columns: 168px minmax(0, 1fr); } }
-@media (max-width: 760px) {
-  .chat {
-    grid-template-columns: minmax(0, 1fr); height: auto; min-height: calc(100dvh - 170px);
-    &__history {
-      max-height: 190px; border-right: 0; border-bottom: 1px solid $line; gap: 8px; padding: 12px 14px;
-      nav { display: flex; overflow-x: auto; }
-    }
-    &__conversation { max-width: 180px; flex-shrink: 0; }
-    &__history-heading, &__local { display: none; }
-    &__hint br { display: none; }
-    &__transcript { min-height: 250px; max-height: 60dvh; padding-inline: 14px; }
-    &__welcome { margin-block: 0; }
-    &__composer { padding-inline: 14px; }
-  }
+@media (max-width: 700px) {
+  .chat { padding: 0 18px; }
+  .chat__workspace { height: calc(100dvh - #{$header-mobile-height}); }
+  .chat__top { padding-top: 10px; }
+  .chat__welcome { padding-top: 38px; }
+  .chat__message--user { max-width: 92%; }
+  .chat__prompts { gap: 5px; }
+  .chat__prompts button { padding: 7px 8px; }
 }
-@media (max-width: 540px) { .chat { &__top { gap: 10px; } &__top-actions { max-width: 55%; flex: 0 0 auto; flex-direction: column; align-items: flex-end; } } }
-@media (prefers-reduced-motion: reduce) { .chat__transcript { scroll-behavior: auto; } }
 </style>

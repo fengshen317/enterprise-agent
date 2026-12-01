@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
-import { attachmentSizeLabel, isAttachmentImage } from '../api/chatAttachments'
-import { getMaterial, listMaterials, materialFileUrl, type Material } from '../api/materials'
+import { attachmentAccept, attachmentSizeLabel, isAttachmentImage, maxAttachmentBytes, maxAttachmentCount, maxTotalAttachmentBytes } from '../api/chatAttachments'
+import { getMaterial, listMaterials, materialFileUrl, uploadMaterials, type Material } from '../api/materials'
+import { useAuthStore } from '../stores/auth'
 
 const pageSize = 20
 const route = useRoute()
+const auth = useAuthStore()
+const filePicker = ref<HTMLInputElement>()
 const input = ref('')
 const query = ref('')
 const items = ref<Material[]>([])
@@ -13,7 +16,9 @@ const selected = ref<Material | null>(null)
 const page = ref(0)
 const hasMore = ref(false)
 const loading = ref(false)
+const uploading = ref(false)
 const error = ref('')
+const notice = ref('')
 const detailError = ref('')
 let alive = true
 let revision = 0
@@ -38,7 +43,34 @@ async function load(target = page.value): Promise<void> {
 
 async function search(): Promise<void> {
   query.value = input.value.trim()
+  notice.value = ''
   await load(0)
+}
+
+async function upload(event: Event): Promise<void> {
+  const picker = event.target as HTMLInputElement
+  const files = Array.from(picker.files ?? [])
+  picker.value = ''
+  if (!files.length || uploading.value) return
+  error.value = ''; notice.value = ''
+  if (files.length > maxAttachmentCount || files.some(file => !file.size || file.size > maxAttachmentBytes)
+    || files.reduce((size, file) => size + file.size, 0) > maxTotalAttachmentBytes) {
+    error.value = '每次最多上传 4 个非空文件，单个最多 8 MB，合计最多 16 MB。'
+    return
+  }
+  uploading.value = true
+  try {
+    const result = await uploadMaterials(files)
+    if (!alive) return
+    input.value = ''; query.value = ''
+    notice.value = `已归档 ${result.length} 份材料。`
+    await load(0)
+  } catch (value) { if (alive) error.value = message(value) }
+  finally { uploading.value = false }
+}
+
+function sourceLabel(item: Material): string {
+  return item.origin === 'generated' ? '序列生成' : '我上传的'
 }
 
 function status(item: Material): string {
@@ -64,9 +96,32 @@ onBeforeUnmount(() => { alive = false })
     <header class="materials__heading">
       <div>
         <h1>我的材料</h1>
-        <p>仅收录序列为你生成的文件。员工上传的文件保留在对话附件中，不进入个人材料。</p>
+        <p>查找你上传的资料和序列生成的文件，也可以把材料带入新的对话。</p>
       </div>
+      <input
+        ref="filePicker"
+        type="file"
+        :accept="attachmentAccept"
+        multiple
+        hidden
+        @change="upload"
+      />
+      <button
+        type="button"
+        class="materials__primary"
+        :disabled="uploading || auth.activeWorkspace?.status === 'archived'"
+        @click="filePicker?.click()"
+      >
+        {{ uploading ? '正在上传…' : '＋ 上传材料' }}
+      </button>
     </header>
+    <p
+      v-if="notice"
+      class="materials__notice"
+      role="status"
+    >
+      {{ notice }}
+    </p>
     <p
       v-if="error || detailError"
       class="materials__error"
@@ -86,7 +141,7 @@ onBeforeUnmount(() => { alive = false })
       />
       <div class="materials__info">
         <h2>{{ selected.filename }}</h2>
-        <p>{{ attachmentSizeLabel(selected.size_bytes) }} · {{ status(selected) }}</p>
+        <p>{{ sourceLabel(selected) }} · {{ attachmentSizeLabel(selected.size_bytes) }} · {{ status(selected) }}</p>
         <details
           v-if="selected.excerpt"
           class="materials__preview"
@@ -128,7 +183,7 @@ onBeforeUnmount(() => { alive = false })
         v-if="!items.length"
         class="materials__empty"
       >
-        {{ loading ? '正在读取材料…' : query ? '没有找到匹配的材料。' : '还没有材料。让序列在对话中生成报告或表格后，会显示在这里。' }}
+        {{ loading ? '正在读取材料…' : query ? '没有找到匹配的材料。' : '还没有材料。在对话中发送附件或直接上传文件。' }}
       </p>
       <ul
         v-else
@@ -148,7 +203,7 @@ onBeforeUnmount(() => { alive = false })
               class="materials__filename"
               :to="'/materials/' + item.id"
             >{{ item.filename }}</RouterLink>
-            <p>{{ attachmentSizeLabel(item.size_bytes) }} · {{ status(item) }}</p>
+            <p>{{ sourceLabel(item) }} · {{ attachmentSizeLabel(item.size_bytes) }} · {{ status(item) }}</p>
             <p
               v-if="item.excerpt"
               class="materials__excerpt"
@@ -187,7 +242,7 @@ onBeforeUnmount(() => { alive = false })
 <style scoped lang="scss">
 @use '../styles/variables' as *;
 .materials {
-  max-width: 1180px; margin: 0 auto; padding: 36px clamp(16px, 4vw, 54px) 50px;
+  @include page-frame;
   &__heading, &__search, &__pagination, &__row, &__detail, &__links { display: flex; align-items: center; gap: 12px; }
   &__heading { justify-content: space-between; margin-bottom: 24px; }
   h1 { @include page-title; }
@@ -202,6 +257,7 @@ onBeforeUnmount(() => { alive = false })
   button { background: $paper; border: 1px solid $line; padding: 8px 11px; border-radius: 6px; color: $green; white-space: nowrap; font: inherit; font-size: 13px; }
   button:enabled:hover { border-color: $green; }
   button:disabled { opacity: .55; }
+  button.materials__primary { background: $green; border-color: $green; color: $on-green; min-height: 38px; font-weight: 650; &:enabled:hover { background: $green-hover; } }
   &__list { margin: 0; padding: 0; list-style: none; }
   &__row { padding: 13px 16px; &:hover, &:focus-within { background: $paper; } }
   &__row + &__row { border-top: 1px solid $line; }
@@ -216,8 +272,9 @@ onBeforeUnmount(() => { alive = false })
   &__preview pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 22rem; overflow: auto; }
   &__links { flex-wrap: wrap; margin-top: 10px; font-size: 13px; }
   &__pagination { justify-content: end; padding: 12px 16px; border-top: 1px solid $line; font-size: 13px; }
-  &__empty, &__error { padding: 12px 16px; font-size: 13px; }
+  &__empty, &__error, &__notice { padding: 12px 16px; font-size: 13px; }
   p.materials__error { color: $log-error; background: $log-error-bg; }
+  p.materials__notice { color: $green; background: $selection; }
   @media (max-width: 600px) { &__heading { align-items: flex-start; flex-direction: column; } &__row { flex-wrap: wrap; } }
 }
 </style>

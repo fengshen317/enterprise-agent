@@ -22,11 +22,12 @@ function change(event: Event): void {
       :title="disabled ? '读取、提交或生成期间不能切换 Agent' : undefined"
       @change="change"
     >
-      <option value="">序列助手（内置）</option>
+      <option value="">默认助手</option>
       <option
         v-for="item in agents"
         :key="item.id"
         :value="item.id"
+        :disabled="item.status !== 'active'"
       >
         {{ item.name }}{{ item.visibility === 'private' ? '（私有）' : '' }}
       </option>
@@ -37,7 +38,7 @@ function change(event: Event): void {
 <style scoped lang="scss">
 @use '../../styles/variables' as *;
 .agent-select {
-  display: flex; align-items: center; gap: 6px; border: 1px solid $line; background: $paper;
+  display: flex; align-items: center; gap: 6px; border: 0; background: transparent;
   border-radius: 7px; padding: 0 7px; min-width: 0;
   &__icon { font-size: 15px; color: $green; }
   &__control { border: 0; background: transparent; font: inherit; font-size: 12px; color: $ink; min-height: 32px; max-width: min(210px, 60vw); }

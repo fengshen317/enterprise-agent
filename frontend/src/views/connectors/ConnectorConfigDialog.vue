@@ -5,10 +5,12 @@ import { RouterLink } from 'vue-router'
 import { ApiError } from '../../api/client'
 import { useAuthStore } from '../../stores/auth'
 import { useConnectorsStore } from '../../stores/connectors'
+import { connectorChat, connectorQuestions } from './connectorQuestions'
 import YangJiBaoHoldings from './YangJiBaoHoldings.vue'
 import PersonalConnectorAccount from './PersonalConnectorAccount.vue'
 import RssSourcePicker from './RssSourcePicker.vue'
 import {
+  connectorAvailable,
   getConnector,
   updateConnectorConfig,
   setConnectorEnabled,
@@ -23,7 +25,7 @@ import {
   type PersonalAccount,
 } from '../../api/connectors'
 
-const props = defineProps<{ connectorKey: string; adminMode?: boolean; memberMode?: boolean }>()
+const props = defineProps<{ connectorKey: string; adminMode?: boolean; memberMode?: boolean; overviewFirst?: boolean }>()
 const emit = defineEmits<{ close: []; accountUpdated: [account: PersonalAccount]; mailReady: [] }>()
 const auth = useAuthStore()
 const store = useConnectorsStore()
@@ -43,7 +45,9 @@ const authenticating = ref(false)
 const error = ref('')
 const testResult = ref<ConnectorTestResult | null>(null)
 const authResult = ref<AuthResult | null>(null)
+const showAccount = ref(!props.overviewFirst)
 const accountOnly = computed(() => props.memberMode && Boolean(detail.value?.personal_account))
+const ready = computed(() => detail.value && connectorAvailable(detail.value, detail.value.personal_account?.bound))
 const qrImage = ref('')
 const qrError = ref('')
 
@@ -287,6 +291,7 @@ function updateAccount(account: PersonalAccount): void {
   if (!detail.value) return
   detail.value = { ...detail.value, personal_account: account, can_view_holdings: isYangJiBao.value && account.bound }
   if (!account.bound) stop()
+  if (props.memberMode && account.bound) showAccount.value = false
   emit('accountUpdated', account)
 }
 
@@ -303,11 +308,13 @@ onUnmounted(() => { stopped = true; stop() })
 <template>
   <div
     class="connector-dialog__overlay"
+    :class="{ 'connector-dialog__overlay--member': memberMode }"
     @click.self="close"
   >
     <div
       class="connector-dialog"
       role="dialog"
+      aria-modal="true"
       :aria-labelledby="titleId"
       @keydown.esc.stop="close"
     >
@@ -348,6 +355,46 @@ onUnmounted(() => { stopped = true; stop() })
         </button>
       </div>
       <template v-else-if="detail">
+        <section
+          v-if="memberMode && (!accountOnly || !showAccount)"
+          class="connector-dialog__overview"
+        >
+          <span
+            class="connector-dialog__tile"
+            aria-hidden="true"
+          >{{ detail.icon || '⬡' }}</span>
+          <p>{{ ready ? '已连接' : !detail.enabled ? '未开放' : detail.personal_account ? '待绑定' : connectorHealthLabel(detail) }} · {{ detail.personal_account ? '个人账号' : '工作空间共享' }}</p>
+          <p>{{ detail.description }}</p>
+          <RouterLink
+            v-if="ready"
+            class="connector-dialog__btn connector-dialog__btn--primary"
+            :to="connectorChat(detail.key, detail.name)"
+          >去问问</RouterLink>
+          <button
+            v-if="accountOnly && (detail.enabled || detail.personal_account?.bound)"
+            type="button"
+            class="connector-dialog__btn connector-dialog__btn--secondary"
+            @click="showAccount = true"
+          >
+            {{ detail.personal_account?.bound ? '管理我的账号' : '＋ 添加连接' }}
+          </button>
+          <RouterLink
+            class="connectors__tools-link"
+            :to="{ path: '/capabilities', query: { tab: 'tools', source: detail.key } }"
+          >查看工具目录</RouterLink>
+          <h3>试试这样问</h3>
+          <div
+            v-for="question in connectorQuestions(detail.key, detail.name)"
+            :key="question"
+            class="connector-dialog__question"
+          >
+            <RouterLink
+              v-if="ready"
+              :to="connectorChat(detail.key, detail.name, question)"
+            >{{ question }} ↗</RouterLink>
+            <span v-else>{{ question }}</span>
+          </div>
+        </section>
         <!-- 状态信息 -->
         <div
           v-if="!accountOnly"
@@ -378,7 +425,7 @@ onUnmounted(() => { stopped = true; stop() })
           >
             {{ changingEnabled ? '正在更新…' : detail.enabled ? '停用连接器' : '启用连接器' }}
           </button>
-          <p v-if="!isAdmin && (!detail.personal_account || !detail.enabled)">
+          <p v-if="!isAdmin && !ready && (!detail.personal_account || !detail.enabled)">
             请联系管理员配置或授权插件
           </p>
         </div>
@@ -389,8 +436,16 @@ onUnmounted(() => { stopped = true; stop() })
         >
           当前工作空间未开放 QQ 邮箱，请联系空间管理员。
         </p>
+        <button
+          v-if="accountOnly && showAccount"
+          type="button"
+          class="connector-dialog__back"
+          @click="showAccount = false"
+        >
+          ← 返回连接详情
+        </button>
         <PersonalConnectorAccount
-          v-if="detail.personal_account && !adminMode"
+          v-if="detail.personal_account && !adminMode && (!memberMode || showAccount)"
           :key="store.scope + detail.key"
           class="connector-dialog__section"
           :connector-key="detail.key"
@@ -399,17 +454,6 @@ onUnmounted(() => { stopped = true; stop() })
           :confirm-before-unbind="memberMode"
           @updated="updateAccount"
         />
-        <footer
-          v-if="accountOnly && detail.key === 'qq_mail' && detail.enabled && detail.personal_account?.bound"
-          class="connector-dialog__footer"
-        >
-          <RouterLink
-            class="connector-dialog__btn connector-dialog__btn--primary"
-            :to="{ path: '/chat', query: { plugin: 'qq_mail' } }"
-          >
-            去问答查会议通知 ↗
-          </RouterLink>
-        </footer>
         <YangJiBaoHoldings
           v-if="!adminMode && isYangJiBao && detail.enabled && detail.can_view_holdings && !authenticating"
           :key="store.scope"
@@ -564,7 +608,7 @@ onUnmounted(() => { stopped = true; stop() })
 
         <!-- 操作按钮 -->
         <footer
-          v-if="isAdmin || personalScan"
+          v-if="isAdmin || (personalScan && showAccount)"
           class="connector-dialog__footer"
         >
           <button
@@ -609,6 +653,10 @@ onUnmounted(() => { stopped = true; stop() })
   z-index: 100;
 }
 
+.connector-dialog__overlay--member {
+  align-items: center; justify-content: center; padding: 16px;
+  .connector-dialog { width: min(540px, 100%); max-height: 88dvh; height: auto; border-radius: 18px; }
+}
 .connector-dialog {
   --connector-dialog-gutter: clamp(1rem, 5vw, 1.5rem);
   width: 480px;
@@ -620,6 +668,10 @@ onUnmounted(() => { stopped = true; stop() })
   flex-direction: column;
   overflow-y: auto;
 
+  &__back { margin: 12px var(--connector-dialog-gutter); align-self: flex-start; border: 0; color: $green; background: none; }
+  &__overview { padding: 18px var(--connector-dialog-gutter); p { color: $muted; margin: 8px 0; } h3 { margin: 18px 0 8px; font-size: 16px; } a { color: $green; } .connector-dialog__btn { color: $on-green; margin-right: 12px; } }
+  &__tile { display: inline-grid; place-items: center; width: 48px; height: 48px; border-radius: 12px; background: $selection; color: $green; }
+  &__question { padding: 9px 0; border-top: 1px solid $line; font-size: 14px; }
   &__header {
     display: flex;
     justify-content: space-between;

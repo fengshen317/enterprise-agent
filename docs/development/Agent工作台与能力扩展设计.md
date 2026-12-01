@@ -113,10 +113,10 @@ GET      /api/runs/{id}/trace
 
 ```text
 /chat                     问答工作台：Agent 选择、能力抽屉、审批卡片、执行轨迹
-/agents                   智能体列表
-/agents/:agentId          智能体编辑器
-/capabilities             能力中心：工具目录 / 技能库
-/capabilities/skills/:id  技能编辑器与版本历史
+/agents                   兼容入口，跳转能力中心的智能体分类
+/agents/:agentId          智能体配置弹窗，可直接访问
+/capabilities             能力中心，默认展示连接器，支持 skills / agents 分类及 tools 目录
+/capabilities/skills/:id  技能配置弹窗，保留版本历史、草稿与发布
 /knowledge                知识库
 /schedules                定时任务
 /system                   系统概览

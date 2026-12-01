@@ -1,174 +1,120 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
+import { listWeChatAccounts, loadEnterpriseBinding, type EnterpriseChannel } from '../../api/channels'
+import { useAuthStore } from '../../stores/auth'
+import ChannelMark from './ChannelMark.vue'
 
-const enterpriseChannels = [
-  { key: 'feishu', name: '飞书', mark: '飞', description: '企业自建应用机器人。管理员配置后，员工用绑定码在单聊里对应到自己的工作台账号。' },
-  { key: 'dingtalk', name: '钉钉', mark: '钉', description: '企业内部机器人。员工通常需要先打开与机器人的单聊，定时结果才会送达。' },
-  { key: 'qq', name: 'QQ', mark: 'QQ', description: '官方 QQ 机器人。被动回复 60 分钟、每条消息 4 次；主动消息需要好友且用户允许。' },
+type Channel = 'wechat' | EnterpriseChannel
+interface ChannelState { bound: boolean; configured: boolean; paused?: boolean }
+const channels: { key: Channel; name: string; description: string }[] = [
+  { key: 'wechat', name: '个人微信', description: '通过微信单聊向智能体提问，并在聊天窗口接收任务结果。' },
+  { key: 'qq', name: 'QQ 机器人', description: '添加机器人为好友，在 QQ 私聊中提问并查看回复。' },
+  { key: 'feishu', name: '飞书机器人', description: '绑定企业自建应用，在飞书单聊中提问、接收工作台通知。' },
+  { key: 'dingtalk', name: '钉钉机器人', description: '连接企业内部机器人，在钉钉单聊中查看回复和定时任务结果。' },
 ]
+const auth = useAuthStore()
+const states = ref<Partial<Record<Channel, ChannelState>>>({})
+const errors = ref<Partial<Record<Channel, string>>>({})
+const revision = ref(0)
+watch([() => auth.selectedWorkspaceId, revision], (_scope, _previous, onCleanup) => {
+  let current = true
+  onCleanup(() => { current = false })
+  states.value = {}
+  errors.value = {}
+  channels.forEach(async ({ key }) => {
+    try {
+      let state: ChannelState
+      if (key === 'wechat') {
+        const accounts = await listWeChatAccounts()
+        state = { bound: accounts.length > 0, configured: true, paused: accounts.length > 0 && accounts.every(row => row.status === 'paused') }
+      } else {
+        const binding = await loadEnterpriseBinding(key)
+        state = { bound: binding.bound, configured: binding.app_configured }
+      }
+      if (current) states.value[key] = state
+    } catch (error) {
+      if (current) errors.value[key] = error instanceof Error ? error.message : '绑定状态读取失败'
+    }
+  })
+}, { immediate: true })
+function label(key: Channel): string {
+  const status = states.value[key]
+  if (!status) return errors.value[key] ? '状态读取失败' : '读取中…'
+  if (status.paused) return '会话暂停'
+  return status.bound ? '已绑定' : status.configured ? '待绑定' : '待管理员配置'
+}
+function configure(key: Channel): boolean {
+  return key !== 'wechat' && auth.session?.system_admin === true && states.value[key]?.configured === false
+}
+function action(key: Channel): string {
+  if (states.value[key]?.bound) return '管理绑定'
+  if (configure(key)) return '配置机器人'
+  return states.value[key]?.configured ? '连接' : '查看详情'
+}
+function destination(key: Channel): string {
+  return '/channels/' + key + (key === 'wechat' ? '' : configure(key) ? '#configuration' : '#binding')
+}
 </script>
 
 <template>
-  <section
-    class="channel-directory"
-    aria-labelledby="channel-directory-title"
-  >
-    <header class="channel-directory__header">
-      <h1 id="channel-directory-title">
-        通讯通道
-      </h1>
-      <p>在常用聊天应用中与 Agent 对话、接收任务通知。</p>
-    </header>
-
-    <article
-      class="channel-directory__featured"
-      aria-labelledby="channel-wechat-title"
-    >
-      <span
-        class="channel-directory__mark channel-directory__mark--wechat"
-        aria-hidden="true"
-      >微</span>
-      <div class="channel-directory__summary">
-        <h2 id="channel-wechat-title">
-          微信
-        </h2>
-        <p>绑定个人微信，与 Agent 一对一对话，并接收已开启推送的定时任务结果。</p>
-      </div>
-      <RouterLink
-        class="channel-directory__action"
-        to="/channels/wechat"
+  <section class="channel-directory">
+    <header><h1>通讯通道</h1><p>连接常用聊天应用，在单聊中向智能体提问、接收定时任务结果。</p></header>
+    <div class="channel-directory__grid">
+      <article
+        v-for="channel in channels"
+        :key="channel.key"
+        class="channel-directory__tile"
       >
-        管理微信 <span aria-hidden="true">↗</span>
-      </RouterLink>
-    </article>
-
-    <section aria-labelledby="channel-enterprise-title">
-      <h2
-        id="channel-enterprise-title"
-        class="channel-directory__section-title"
-      >
-        企业机器人
-      </h2>
-      <ul class="channel-directory__list">
-        <li
-          v-for="channel in enterpriseChannels"
-          :key="channel.key"
-          class="channel-directory__item"
-        >
-          <span
-            class="channel-directory__mark"
-            :class="'channel-directory__mark--' + channel.key"
-            aria-hidden="true"
-          >{{ channel.mark }}</span>
-          <div class="channel-directory__summary">
-            <h3>{{ channel.name }}</h3>
-            <p>{{ channel.description }}</p>
-          </div>
+        <div class="channel-directory__top">
+          <ChannelMark :channel="channel.key" /><h2>{{ channel.name }}</h2>
           <RouterLink
-            class="channel-directory__manage"
-            :to="'/channels/' + channel.key"
+            :to="destination(channel.key)"
+            class="channel-directory__action"
+            :class="{ 'channel-directory__action--bound': states[channel.key]?.bound }"
           >
-            管理{{ channel.name }}
+            {{ action(channel.key) }}
           </RouterLink>
-        </li>
-      </ul>
-    </section>
+        </div>
+        <p>{{ channel.description }}</p>
+        <div class="channel-directory__footer">
+          <span :class="{ 'channel-directory__bound': states[channel.key]?.bound && !states[channel.key]?.paused }">{{ label(channel.key) }}</span>
+          <button
+            v-if="errors[channel.key]"
+            type="button"
+            :title="errors[channel.key]"
+            @click="revision++"
+          >
+            重新读取
+          </button>
+          <RouterLink
+            v-else-if="channel.key !== 'wechat' && auth.session?.system_admin && states[channel.key]?.configured"
+            :to="'/channels/' + channel.key + '#configuration'"
+          >机器人配置</RouterLink>
+        </div>
+      </article>
+    </div>
   </section>
 </template>
 
 <style scoped lang="scss">
 @use '../../styles/variables' as *;
-
 .channel-directory {
-  max-width: 1180px;
-  margin-inline: auto;
-  padding: 1.25rem clamp(1rem, 3.4vw, 2.25rem) 2rem;
-  color: $ink;
-
-  &__header {
-    margin-bottom: 1.25rem;
-    h1 { @include page-title; margin: 0; }
-    p { margin: .45rem 0 0; color: $muted; }
-  }
-
-  &__featured, &__item {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    gap: .8rem;
-    border: 1px solid $line;
-    border-radius: $panel-radius;
-  }
-
-  &__featured {
-    flex-wrap: wrap;
-    padding: clamp(1rem, 2.6vw, 1.5rem);
-    background: linear-gradient(112deg, $hero-glow, $hero);
-  }
-
-  &__summary {
-    flex: 1;
-    min-width: 0;
-    h2, h3 { margin: 0; line-height: 1.3; }
-    h2 { font-size: 1.35rem; }
-    h3 { font-size: 1rem; }
-    p { margin: .25rem 0 0; color: $muted; font-size: .85rem; overflow-wrap: anywhere; }
-  }
-
-  &__featured &__summary { flex-basis: min(100%, 15rem); }
-
-  &__mark {
-    display: grid;
-    place-items: center;
-    flex: 0 0 2.35rem;
-    height: 2.35rem;
-    border-radius: 8px;
-    background: $sidebar;
-    color: $ink;
-    font-size: .9rem;
-    font-weight: 700;
-
-    &--wechat { flex-basis: 2.75rem; height: 2.75rem; background: $green; color: $on-green; }
-    &--feishu { background: #e5ecfa; color: #2a4e85; }
-    &--qq { background: #e6eff5; color: #34596d; }
-    &--dingtalk { background: #e9ebf8; color: #464d8a; }
-  }
-
-  &__action {
-    display: inline-flex;
-    align-items: center;
-    gap: .35rem;
-    min-height: 2.5rem;
-    padding: .4rem .75rem;
-    border-radius: $control-radius;
-    background: $green;
-    color: $on-green;
-    font-weight: 650;
-    text-decoration: none;
-    &:hover { background: $green-hover; }
-  }
-
-  &__section-title { margin: 1.4rem 0 .65rem; font-size: 1.1rem; }
-  &__list {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
-    gap: .65rem;
-    padding: 0;
-    margin: 0;
-    list-style: none;
-  }
-  &__item { flex-wrap: wrap; padding: .85rem; background: $surface; }
-  &__manage {
-    display: inline-flex;
-    align-items: center;
-    min-height: 2.25rem;
-    padding: .3rem .65rem;
-    border-radius: $control-radius;
-    background: $sidebar;
-    color: $ink;
-    font-weight: 650;
-    text-decoration: none;
-    &:hover { background: $line; }
-  }
+  max-width: 1080px; margin: auto; padding: clamp(24px, 4vw, 52px) clamp(18px, 4.3vw, 58px) 44px;
+  h1 { @include page-title; margin: 0; }
+  header p { margin: 8px 0 24px; color: $muted; }
+  &__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  &__tile { display: flex; flex-direction: column; min-width: 0; padding: 20px; border: 1px solid $line; border-radius: 17px; background: $surface; }
+  &__top, &__footer { display: flex; align-items: center; gap: 10px; }
+  &__top svg { flex: none; }
+  h2 { font-size: 17px; line-height: 1.4; margin: 0; }
+  &__action { margin-left: auto; white-space: nowrap; background: $green; color: $on-green; text-decoration: none; border: 1px solid $green; border-radius: $control-radius; padding: 7px 12px; font-size: 13px; }
+  &__action--bound { background: $surface; color: $green; border-color: $line; }
+  &__tile p { margin: 15px 0 18px; color: $muted; font-size: 14px; line-height: 1.7; }
+  &__footer { margin-top: auto; justify-content: space-between; min-height: 24px; color: $muted; font-size: 12px; }
+  &__footer span::before { display: inline-block; content: ''; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: #a1ada2; }
+  &__footer span.channel-directory__bound::before { background: #1da562; }
+  &__footer button, &__footer a { color: $green; font: inherit; background: transparent; border: 0; text-decoration: underline; }
+  @media (max-width: 760px) { &__grid { grid-template-columns: 1fr; gap: 12px; } &__tile { padding: 17px; } }
 }
 </style>

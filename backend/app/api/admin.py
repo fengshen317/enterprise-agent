@@ -11,7 +11,7 @@ from app.capabilities.registry import ToolRegistry
 from app.core.errors import ApplicationError
 from app.schemas.admin import AdminAuditView, MemberCreate, MemberPage, MemberUpdate, MemberView
 from app.schemas.auth import ResourceScope
-from app.schemas.model_profiles import ModelProfileDraft, ModelProfileView
+from app.schemas.model_profiles import ModelProfileDraft, ModelProfileEdit, ModelProfileView
 from app.services.admin import AdminService
 from app.services.config_probe import ConfigCheck, probe_connections
 from app.services.config_service import ConfigGroup, ConfigItem, ConfigService
@@ -45,6 +45,7 @@ async def members(
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     q: Annotated[str, Query(max_length=100)] = "",
+    active_only: bool = False,
 ) -> MemberPage:
     """分页列出当前空间成员。
 
@@ -55,12 +56,13 @@ async def members(
         offset: 分页偏移。
         limit: 页大小。
         q: 搜索词。
+        active_only: 仅统计账号和空间访问均已启用的成员。
 
     Returns:
         当前空间成员列表。
     """
     response.headers["Cache-Control"] = "no-store"
-    return await service(request).members(scope, offset, limit, q)
+    return await service(request).members(scope, offset, limit, q, active_only=active_only)
 
 
 @router.post("/members", response_model=MemberView, status_code=201)
@@ -247,6 +249,27 @@ async def test_model_profile(
     config_service: ConfigService = request.app.state.config_service
     candidate = await config_service.settings_for_test("llm", body.config_values())
     return await probe_connections(candidate, "llm")
+
+
+@router.put("/model-profiles/{profile_id}", response_model=ModelProfileView)
+async def edit_model_profile(
+    profile_id: UUID, body: ModelProfileEdit, request: Request, response: Response, identity: SystemAdminDependency,
+) -> ModelProfileView:
+    """更新企业模型档案，已设为默认的档案即时生效。"""
+    response.headers["Cache-Control"] = "no-store"
+    config: ConfigService = request.app.state.config_service
+    return await config.edit_model_profile(profile_id, identity.user_id, body)
+
+
+@router.post("/model-profiles/{profile_id}/test", response_model=list[ConfigCheck])
+async def test_model_profile_edit(
+    profile_id: UUID, body: ModelProfileEdit, request: Request, response: Response, identity: SystemAdminDependency,
+) -> list[ConfigCheck]:
+    """测试企业档案编辑后的配置，兼容留空沿用凭据。"""
+    response.headers["Cache-Control"] = "no-store"
+    config: ConfigService = request.app.state.config_service
+    draft = await config.model_edit_preview(profile_id, identity.user_id, body)
+    return await probe_connections(await config.settings_for_test("llm", draft.config_values()), "llm")
 
 
 @router.post("/model-profiles/{profile_id}/activate", response_model=list[ConfigItem])

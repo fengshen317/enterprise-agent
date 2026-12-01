@@ -1,4 +1,4 @@
-import { API_BASE_URL, ApiError, getWorkspaceId, requestForm, requestJson } from './client'
+import { ApiError, requestForm, requestJson, scopedApiUrl } from './client'
 
 export type KnowledgeVisibility = 'workspace' | 'private'
 export interface KnowledgeAccessMember {
@@ -197,7 +197,7 @@ export async function deleteKnowledgeDocument(id: string): Promise<void> {
 }
 
 export function documentFileUrl(id: string): string {
-  return API_BASE_URL + '/api/knowledge-documents/' + encodeURIComponent(id) + '/file?workspace_id=' + encodeURIComponent(getWorkspaceId())
+  return scopedApiUrl(`/api/knowledge-documents/${encodeURIComponent(id)}/file`)
 }
 
 export async function listDocumentChunks(id: string, offset = 0, limit = 20): Promise<KnowledgeChunkPage> {

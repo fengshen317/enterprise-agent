@@ -331,6 +331,13 @@ async def test_add_test_and_switch_saved_models(
         fresh = Settings(_env_file=None, integration_config_key_file=settings.integration_config_key_file)
         await ConfigService(factory, fresh).load()
         assert fresh.active_llm_model == "model-two" and fresh.llm_api_key.get_secret_value() == "second-model-key"
+        edited = {**second, "model_id": "model-two-updated", "api_key": None}
+        updated = await client.put(f"{path}/{created[-1]}", json=edited)
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["active"] and updated.json()["id"] == created[-1]
+        assert settings.active_llm_model == "model-two-updated"
+        assert settings.llm_api_key.get_secret_value() == second["api_key"]
+        assert second["api_key"] not in updated.text
         changed = await client.post("/api/admin/configs", json={"configs": [{"key": "llm_model", "value": "manual"}]})
         assert changed.status_code == 200
         assert not any(item["active"] for item in (await client.get(path)).json())
@@ -456,6 +463,9 @@ async def test_roles_revoke_restore_and_other_space_boundaries(
         await provider.received.wait()
         assert (await client.post(path, json={"role": "member", "status": "revoked"})).status_code == 200
         assert (await member.get("/api/conversations")).status_code == 403
+        filters = {"q": created["username"], "active_only": "true"}
+        assert (await client.get("/api/admin/members", params=filters)).json()["total"] == 0
+        assert (await client.get("/api/admin/members", params={"q": created["username"]})).json()["total"] == 1
         async with app.state.database.session_factory() as session:
             user = await session.get(User, UUID(created["user_id"]))
             assert user is not None and user.status == "active"

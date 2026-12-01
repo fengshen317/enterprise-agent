@@ -1,4 +1,4 @@
-"""仅为序列生成的个人材料提供检索与原件接口。"""
+"""个人材料的上传、检索与原件接口。"""
 
 from typing import Annotated
 from urllib.parse import quote
@@ -7,17 +7,16 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request, Response
 
 from app.api.auth import ScopeDependency
-from app.core.errors import ApplicationError
 from app.models.conversation import ChatAttachment
 from app.schemas.materials import MAX_MATERIAL_QUERY, MaterialPage, MaterialView
-from app.services.chat_attachments import IMAGE_MIME
-from app.services.materials import MaterialStore
+from app.services.chat_attachments import IMAGE_MIME, attachment_form, read_attachments
+from app.services.materials import MaterialStore, material_namespace
 
 router = APIRouter(prefix="/api/materials", tags=["我的材料"])
 
 
 def _store(request: Request) -> MaterialStore:
-    """材料浏览复用数据库，无需启动问答运行。"""
+    """材料浏览和直接上传复用数据库，无需启动问答运行。"""
     return MaterialStore(request.app.state.database.session_factory)
 
 
@@ -32,10 +31,12 @@ async def list_materials(
     return await _store(request).listing(scope, q, offset, limit)
 
 
-@router.post("", status_code=410)
-async def upload_materials(scope: ScopeDependency) -> None:
-    """明确拒绝旧客户端直传，来源只能由服务器生成流程认定。"""
-    raise ApplicationError("MATERIAL_UPLOAD_DISABLED", "个人材料仅收录序列生成的文件，请在对话中上传附件", 410)
+@router.post("", response_model=list[MaterialView], status_code=201)
+async def upload_materials(request: Request, scope: ScopeDependency) -> list[MaterialView]:
+    """把上传文件直接归档至个人材料。"""
+    async with attachment_form(request) as form:
+        files = await read_attachments(form, material_namespace(scope))
+    return await _store(request).upload(scope, files)
 
 
 @router.get("/{material_id}", response_model=MaterialView)

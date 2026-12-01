@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
 import {
   createMember, listAudits, listMembers, resetMemberPassword, updateMember,
   type Audit, type Member, type MemberUpdate, type Role,
 } from '../api/admin'
+import MemberPasswordDialog from './MemberPasswordDialog.vue'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
@@ -26,7 +27,29 @@ const resetDialog = ref<HTMLDialogElement | null>(null)
 const resetTarget = ref<Member | null>(null)
 const resetting = ref(false)
 const resetError = ref('')
-const showCreate = ref(false)
+const memberDialog = ref<HTMLDialogElement>()
+const editTarget = ref<Member | null>(null)
+const memberError = ref('')
+const passwordOpen = ref(false)
+const route = useRoute()
+watch([() => route.hash, () => auth.session?.system_admin], ([hash, authorized]) => {
+  passwordOpen.value = Boolean(authorized && hash === '#member-initial-password')
+}, { immediate: true })
+
+function closePassword(): void {
+  passwordOpen.value = false
+  if (route.hash === '#member-initial-password') void router.replace({ path: route.path, query: route.query })
+}
+
+function openMember(item?: Member): void {
+  editTarget.value = item ?? null
+  memberError.value = ''
+  username.value = item?.username ?? ''
+  displayName.value = item?.display_name ?? ''
+  role.value = item?.role ?? 'member'
+  if (item) drafts.value[item.user_id] = { role: item.role, status: item.status }
+  memberDialog.value?.showModal()
+}
 const error = ref('')
 const notice = ref('')
 const username = ref('')
@@ -68,11 +91,11 @@ async function create(): Promise<void> {
   try {
     await createMember({ username: username.value, display_name: displayName.value, role: role.value })
     if (!alive) return
-    username.value = ''; displayName.value = ''; role.value = 'member'; showCreate.value = false
+    username.value = ''; displayName.value = ''; role.value = 'member'; memberDialog.value?.close()
     query.value = ''; appliedQuery.value = ''; offset.value = 0; auditOffset.value = 0
     notice.value = '用户已创建。请将统一初始密码告知本人，首次登录时需修改。'
     await load()
-  } catch (value) { if (alive) await handleError(value) }
+  } catch (value) { if (alive) { await handleError(value); memberError.value = error.value } }
   finally { creating.value = false }
 }
 function openReset(item: Member): void {
@@ -112,9 +135,10 @@ async function save(item: Member): Promise<void> {
       await auth.restore()
       if (!allowed.value) { await router.replace('/chat'); return }
     }
+    memberDialog.value?.close()
     notice.value = '成员权限已更新。'; auditOffset.value = 0
     await load()
-  } catch (value) { if (alive) await handleError(value) }
+  } catch (value) { if (alive) { await handleError(value); memberError.value = error.value } }
   finally { saving.value = '' }
 }
 function dirty(item: Member): boolean {
@@ -139,34 +163,51 @@ onBeforeUnmount(() => { alive = false; revision++ })
         </p>
       </div>
       <div
-        v-if="allowed"
+        v-if="allowed || auth.session?.system_admin"
         class="admin__actions"
       >
-        <RouterLink
+        <button
           v-if="auth.session?.system_admin"
+          type="button"
           class="admin__settings-link"
-          to="/admin/api-settings#member-initial-password"
-        >设置初始密码</RouterLink>
+          @click="passwordOpen = true"
+        >
+          设置默认密码
+        </button>
         <RouterLink
+          v-if="allowed"
           class="admin__logs-link"
           to="/admin/system-logs"
         >系统日志</RouterLink>
         <button
+          v-if="allowed"
           class="admin__primary"
           type="button"
           :disabled="loading || creating || !!saving"
-          @click="showCreate = !showCreate"
+          @click="openMember()"
         >
-          {{ showCreate ? '收起表单' : '＋ 添加用户' }}
+          ＋ 创建用户
         </button>
       </div>
     </header>
+    <MemberPasswordDialog
+      v-if="auth.session?.system_admin && passwordOpen"
+      @close="closePassword"
+      @saved="notice = '默认密码已保存，后续新建和重置成员将使用新密码。'; closePassword()"
+    />
+    <p
+      v-if="notice"
+      class="admin__notice"
+      role="status"
+    >
+      {{ notice }}
+    </p>
     <p
       v-if="!allowed"
       class="admin__error"
       role="alert"
     >
-      仅当前工作空间的管理员可访问此页面。
+      仅当前工作空间的管理员可查看和管理该空间成员。
     </p>
     <template v-else>
       <p class="admin__boundary">
@@ -179,27 +220,80 @@ onBeforeUnmount(() => { alive = false; revision++ })
       >
         {{ error }}
       </p>
-      <p
-        v-if="notice"
-        class="admin__notice"
-        role="status"
+      <dialog
+        ref="memberDialog"
+        class="admin__reset-dialog"
+        aria-labelledby="member-editor-title"
+        @cancel="(creating || !!saving) && $event.preventDefault()"
       >
-        {{ notice }}
-      </p>
-      <form
-        v-if="showCreate"
-        class="admin__create"
-        @submit.prevent="create"
-      >
-        <h2>创建用户</h2>
-        <div class="admin__fields">
+        <form
+          v-if="editTarget && drafts[editTarget.user_id]"
+          class="admin__editor"
+          @submit.prevent="save(editTarget)"
+        >
+          <h2 id="member-editor-title">
+            管理成员
+          </h2>
+          <p class="admin__hint">
+            {{ editTarget.display_name }} · {{ editTarget.username }}
+          </p>
+          <label>空间角色<select
+            v-model="drafts[editTarget.user_id]!.role"
+            :aria-label="editTarget.username + '的角色'"
+            :disabled="!!saving"
+          >
+            <option value="member">普通成员</option><option value="admin">管理员</option>
+          </select></label>
+          <label>空间访问<select
+            v-model="drafts[editTarget.user_id]!.status"
+            :aria-label="editTarget.username + '的空间访问'"
+            :disabled="!!saving"
+          >
+            <option value="active">启用</option><option value="revoked">停用</option>
+          </select></label>
+          <p
+            v-if="memberError"
+            class="admin__error"
+            role="alert"
+          >
+            {{ memberError }}
+          </p>
+          <div class="admin__reset-actions">
+            <button
+              type="button"
+              class="admin__save"
+              :disabled="!!saving"
+              @click="memberDialog?.close()"
+            >
+              取消
+            </button>
+            <button
+              class="admin__primary"
+              type="submit"
+              :disabled="!!saving || !dirty(editTarget)"
+            >
+              {{ saving ? '保存中…' : '保存权限' }}
+            </button>
+          </div>
+        </form>
+        <form
+          v-else
+          class="admin__editor admin__create"
+          @submit.prevent="create"
+        >
+          <h2 id="member-editor-title">
+            创建用户
+          </h2>
+          <p class="admin__hint">
+            新用户使用统一默认密码登录，首次登录时须修改密码。
+          </p>
           <label>登录账号<input
             v-model="username"
             name="username"
             maxlength="64"
             required
             :disabled="creating"
-            placeholder="如 alice（3–64 位字母、数字、_ . -）"
+            placeholder="3–64 位字母、数字、_ . -"
           /></label>
           <label>显示名<input
             v-model="displayName"
@@ -207,25 +301,38 @@ onBeforeUnmount(() => { alive = false; revision++ })
             maxlength="100"
             required
             :disabled="creating"
-            placeholder="输入成员姓名"
           /></label>
           <label>空间角色<select
             v-model="role"
             name="newRole"
             :disabled="creating"
           ><option value="member">普通成员</option><option value="admin">管理员</option></select></label>
-        </div>
-        <p class="admin__hint">
-          新用户加入当前空间，使用统一初始密码登录后需修改密码。
-        </p>
-        <button
-          class="admin__primary"
-          type="submit"
-          :disabled="creating || !username.trim() || !displayName.trim()"
-        >
-          {{ creating ? '正在创建…' : '创建用户' }}
-        </button>
-      </form>
+          <p
+            v-if="memberError"
+            class="admin__error"
+            role="alert"
+          >
+            {{ memberError }}
+          </p>
+          <div class="admin__reset-actions">
+            <button
+              type="button"
+              class="admin__save"
+              :disabled="creating"
+              @click="memberDialog?.close()"
+            >
+              取消
+            </button>
+            <button
+              class="admin__primary"
+              type="submit"
+              :disabled="creating || !username.trim() || !displayName.trim()"
+            >
+              {{ creating ? '正在创建…' : '创建用户' }}
+            </button>
+          </div>
+        </form>
+      </dialog>
       <section
         class="admin__card"
         aria-label="成员列表"
@@ -267,42 +374,17 @@ onBeforeUnmount(() => { alive = false; revision++ })
                 :key="item.user_id"
               >
                 <td><strong>{{ item.display_name }}</strong><small>{{ item.username }}{{ item.user_id === auth.session?.user.id ? ' · 你' : '' }}{{ item.user_status === 'disabled' ? ' · 账号已禁用' : '' }}</small></td>
-                <td>
-                  <select
-                    v-if="drafts[item.user_id]"
-                    v-model="drafts[item.user_id]!.role"
-                    :aria-label="item.username + '的角色'"
-                    :disabled="loading || !!saving"
-                  >
-                    <option value="member">
-                      普通成员
-                    </option><option value="admin">
-                      管理员
-                    </option>
-                  </select>
-                </td>
-                <td>
-                  <select
-                    v-if="drafts[item.user_id]"
-                    v-model="drafts[item.user_id]!.status"
-                    :aria-label="item.username + '的空间访问'"
-                    :disabled="loading || !!saving"
-                  >
-                    <option value="active">
-                      启用
-                    </option><option value="revoked">
-                      停用
-                    </option>
-                  </select>
-                </td>
+                <td>{{ roleName(item.role) }}</td>
+                <td>{{ stateName(item.status) }}</td>
                 <td>
                   <button
                     type="button"
                     class="admin__save"
-                    :disabled="loading || !!saving || !dirty(item)"
-                    @click="save(item)"
+                    :aria-label="'管理 ' + item.username"
+                    :disabled="loading || !!saving"
+                    @click="openMember(item)"
                   >
-                    {{ saving === item.user_id ? '保存中…' : '保存权限' }}
+                    管理
                   </button>
                   <button
                     v-if="item.user_id !== auth.session?.user.id && item.status === 'active' && item.user_status === 'active'"
@@ -439,15 +521,15 @@ onBeforeUnmount(() => { alive = false; revision++ })
 <style scoped lang="scss">
 @use '../styles/variables' as *;
 .admin {
-  max-width: 1200px; margin: 0 auto; padding: 40px clamp(20px, 4vw, 56px) 70px;
+  max-width: 1080px; margin: 0 auto; padding: 40px clamp(20px, 4vw, 56px) 70px;
   &__heading { display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-bottom: 22px; h1 { @include page-title; margin-bottom: 7px; } }
   &__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   &__logs-link, &__settings-link { border: 1px solid $line; border-radius: 6px; padding: 10px 15px; background: $surface; color: $green; text-decoration: none; &:hover { border-color: $green; } }
   &__description, &__hint, &__boundary { color: $muted; font-size: 12px; line-height: 1.9; }
   &__boundary { padding: 12px 14px; margin-bottom: 22px; border: 1px solid $line; border-radius: $panel-radius; background: linear-gradient(110deg, $hero, $paper); }
   &__primary { background: $green; color: $on-green; border: 0; border-radius: $control-radius; padding: 10px 14px; font-weight: 650; &:enabled:hover { background: $green-hover; } }
-  &__create, &__card { margin: 22px 0; background: $surface; border: 1px solid $line; border-radius: $panel-radius; overflow: hidden; }
-  &__create { padding: 24px; h2 { margin-bottom: 20px; font-size: 17px; font-weight: 500; } .admin__hint { margin: 16px 0; } }
+  &__card { margin: 22px 0; background: $surface; border: 1px solid $line; border-radius: $panel-radius; overflow: hidden; }
+  &__editor { display: grid; gap: 12px; label { display: grid; gap: 6px; font-size: 13px; } }
   &__fields { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; label { color: $green; font-size: 12px; } input, select { display: block; margin-top: 8px; width: 100%; } }
   input, select { border: 1px solid $line; border-radius: 5px; padding: 9px 11px; background: $paper; color: $ink; font: inherit; font-size: 12px; &:focus { outline: 2px solid $green; outline-offset: 2px; } }
   &__toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 20px; label { font-size: 14px; span { color: $muted; margin-left: 6px; } } div { display: flex; flex-wrap: wrap; gap: 8px; } }

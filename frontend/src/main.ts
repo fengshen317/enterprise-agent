@@ -1,4 +1,5 @@
 import { createApp } from 'vue'
+import { initializeTabSession } from './api/sessionSlot'
 import { createPinia } from 'pinia'
 import { useAuthStore } from './stores/auth'
 import LoginView from './views/LoginView.vue'
@@ -10,11 +11,10 @@ import App from './App.vue'
 import SystemStatusView from './views/SystemStatusView.vue'
 import ChatView from './views/ChatView.vue'
 import AdminView from './views/AdminView.vue'
-import ApiSettingsView from './views/ApiSettingsView.vue'
+import AdminDashboardView from './views/AdminDashboardView.vue'
 import KnowledgeModelSettingsView from './views/knowledge/KnowledgeModelSettingsView.vue'
 import RagflowAdminView from './views/knowledge/RagflowAdminView.vue'
 import SystemLogsView from './views/SystemLogsView.vue'
-import AgentListView from './views/agents/AgentListView.vue'
 import AgentEditorView from './views/agents/AgentEditorView.vue'
 import CapabilityCenterView from './views/capabilities/CapabilityCenterView.vue'
 import SkillEditorView from './views/capabilities/SkillEditorView.vue'
@@ -35,9 +35,9 @@ const router = createRouter({
     { path: '/login', name: 'login', component: LoginView },
     { path: '/account/password', name: 'change-password', component: ChangePasswordView, meta: { title: '修改密码' } },
     { path: '/account/models', component: PersonalModelsView, meta: { title: '模型配置' } },
-    { path: '/account/connections', component: PersonalConnectionsView, meta: { title: '我的账号与连接' } },
+    { path: '/account/connections', component: PersonalConnectionsView, meta: { title: '我的账号' } },
     { path: '/chat/:conversationId?', name: 'chat', component: ChatView, meta: { title: '问答' } },
-    { path: '/agents', component: AgentListView, meta: { title: '智能体' } },
+    { path: '/agents', redirect: to => ({ path: '/capabilities', query: { ...to.query, tab: 'agents' } }) },
     { path: '/agents/new', component: AgentEditorView, meta: { title: '智能体' } },
     { path: '/agents/:agentId', component: AgentEditorView, meta: { title: '智能体' } },
     { path: '/capabilities', component: CapabilityCenterView, meta: { title: '能力中心' } },
@@ -56,9 +56,11 @@ const router = createRouter({
     { path: '/channels/dingtalk', component: EnterpriseChannelView, props: { channel: 'dingtalk' }, meta: { title: '钉钉' } },
     { path: '/channels/qq', component: EnterpriseChannelView, props: { channel: 'qq' }, meta: { title: 'QQ' } },
     { path: '/tasks/:taskId?', redirect: '/chat' },
-    { path: '/admin/members', component: AdminView, meta: { admin: true, title: '成员与权限' } },
+    { path: '/admin', component: AdminDashboardView, meta: { management: true, title: '管理后台' } },
+    { path: '/admin/members', component: AdminView, meta: { management: true, title: '成员与权限' } },
     { path: '/admin/plugins', component: CapabilityCenterView, meta: { admin: true, title: '插件管理' } },
-    { path: '/admin/api-settings', component: ApiSettingsView, meta: { systemAdmin: true, title: 'API 配置' } },
+    { path: '/admin/api-settings', redirect: to => to.hash === '#member-initial-password'
+      ? '/admin/members#member-initial-password' : '/account/models' },
     { path: '/admin/knowledge-model', component: KnowledgeModelSettingsView, meta: { systemAdmin: true, title: '知识库模型' } },
     { path: '/admin/ragflow', component: RagflowAdminView, meta: { systemAdmin: true, title: 'RAGFlow 后台' } },
     { path: '/admin/system-logs', component: SystemLogsView, meta: { admin: true, title: '系统日志' } },
@@ -79,9 +81,10 @@ router.beforeEach(async to => {
   if (auth.session?.must_change_password && to.name !== 'change-password') return { name: 'change-password' }
   if (to.name === 'login' && auth.authenticated) return '/chat'
   if (to.meta.systemAdmin && auth.session?.system_admin !== true) return '/chat'
-  if (to.meta.admin) {
+  if (to.meta.admin || to.meta.management) {
     try { await auth.restore() } catch { return '/chat' }
-    if (auth.activeWorkspace?.role !== 'admin' || auth.activeWorkspace.status !== 'active') return '/chat'
+    const workspaceAdmin = auth.activeWorkspace?.role === 'admin' && auth.activeWorkspace.status === 'active'
+    if (!workspaceAdmin && !(to.meta.management && auth.session?.system_admin)) return '/chat'
   }
   const workspaceId = to.query.workspace_id
   if (linkedConversation && typeof workspaceId === 'string' && workspaceId !== auth.selectedWorkspaceId
@@ -91,5 +94,4 @@ router.beforeEach(async to => {
 })
 function expire(): void { auth.clear(); void router.replace('/login') }
 window.addEventListener('auth-expired', expire)
-window.addEventListener('storage', event => { if (event.key === 'ea-auth-event') expire() })
-createApp(App).use(pinia).use(router).mount('#app')
+void initializeTabSession().then(() => createApp(App).use(pinia).use(router).mount('#app'))

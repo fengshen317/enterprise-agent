@@ -9,14 +9,17 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
-from app.api.auth import ScopeDependency, auth_service
+from app.agents.provider import DeepSeekProvider
+from app.api.auth import ScopeDependency, auth_service, request_session_token
 from app.api.materials import attachment_response
 from app.core.errors import ApplicationError
-from app.core.security import COOKIE_NAME
 from app.models.conversation import Run
 from app.schemas.approval import ApprovalDecisionInput, ApprovalView, RunTrace
 from app.schemas.auth import ResourceScope
 from app.schemas.chat import (
+    ComposerOptions,
+    ComposerSelection,
+    ContextUsage,
     ConversationAgentInput,
     ConversationCreate,
     ConversationView,
@@ -31,6 +34,8 @@ from app.services.approvals import ApprovalService
 from app.services.chat_attachments import PreparedAttachment, parse_attachment_run
 from app.services.chat_runtime import ChatRuntime
 from app.services.chat_store import ACTIVE
+from app.services.composer_resources import available_resources
+from app.services.context_builder import assemble_history, summarize_history
 from app.services.materials import material_namespace
 from app.services.tools import list_tool_calls
 
@@ -90,6 +95,88 @@ def approval_service(request: Request) -> ApprovalService:
     if executor is None:
         raise ApplicationError("APPROVAL_DISABLED", "写操作审批未启用", 503)
     return executor
+
+
+@router.get("/chat/composer-options")
+async def composer_options(
+    scope: ScopeDependency, runtime: RuntimeDependency, agent_profile_id: UUID | None = None,
+) -> ComposerOptions:
+    """返回当前身份、智能体可实际装配的技能和连接器。
+
+    Args:
+        scope: 已认证用户和当前工作空间。
+        runtime: 应用问答运行时。
+        agent_profile_id: 草稿所选智能体，留空时使用内置助手。
+
+    Returns:
+        经过权限过滤的选项和业务上下文预算。
+    """
+    assembly = await runtime.assembler.assemble(scope, agent_profile_id)
+    async with runtime.database.session_factory() as session:
+        resources = await available_resources(session, scope, assembly, runtime.settings)
+    return resources.options(runtime.settings.model_context_characters)
+
+
+@router.get("/conversations/{conversation_id}/context")
+async def context_usage(conversation_id: UUID, scope: ScopeDependency, runtime: RuntimeDependency) -> ContextUsage:
+    """统计下一轮会携带的业务上下文。
+
+    Args:
+        conversation_id: 当前对话标识。
+        scope: 已认证用户和当前工作空间。
+        runtime: 应用问答运行时。
+
+    Returns:
+        服务端字符用量、预算和最近提交的模型选择。
+    """
+    conversation, messages, latest = await runtime.store.conversation_context(scope, conversation_id)
+    history = assemble_history(conversation.summary, [(item.role, item.content) for item in messages])
+    selection = ComposerSelection.model_validate((latest.agent_snapshot or {}).get("selection", {})) if latest else None
+    return ContextUsage(
+        characters=sum(len(text) for _, text in history), capacity=runtime.settings.model_context_characters,
+        can_compress=bool(messages and latest and latest.status not in ACTIVE),
+        summary_version=conversation.summary_version, model=selection.model if selection else None,
+        agent_profile_id=conversation.agent_profile_id,
+    )
+
+
+@router.post("/conversations/{conversation_id}/context/compress")
+async def compress_context(
+    conversation_id: UUID, scope: ScopeDependency, runtime: RuntimeDependency, body: ComposerSelection,
+) -> ContextUsage:
+    """使用本次选择的模型压缩所有尚未进入摘要的成功回合。
+
+    Args:
+        conversation_id: 当前对话标识。
+        scope: 已认证用户和当前工作空间。
+        runtime: 应用问答运行时。
+        body: 用于压缩的模型选择。
+
+    Returns:
+        更新后的上下文状态。
+    """
+    conversation, messages, latest = await runtime.store.conversation_context(
+        scope, conversation_id, for_compression=True,
+    )
+    if latest and latest.status in ACTIVE:
+        raise ApplicationError("RUN_IN_PROGRESS", "生成期间不能压缩上下文", 409)
+    if messages:
+        provider = runtime.provider
+        settings = runtime.settings
+        if body.model or isinstance(provider, DeepSeekProvider):
+            settings = await runtime.config_service.settings_for_user(scope.user_id, base=settings, model=body.model)
+        if isinstance(provider, DeepSeekProvider):
+            provider = DeepSeekProvider(settings)
+        try:
+            async with asyncio.timeout(settings.model_timeout_seconds):
+                history = [(item.role, item.content) for item in messages]
+                summary = await summarize_history(provider, settings, conversation.summary, history)
+        except TimeoutError as exc:
+            raise ApplicationError("CONTEXT_COMPRESSION_TIMEOUT", "压缩超时，请重试", 504) from exc
+        await runtime.store.save_manual_summary(
+            scope, conversation, messages[-1].sequence, summary, settings.active_llm_model,
+        )
+    return await context_usage(conversation_id, scope, runtime)
 
 
 @router.post("/conversations", response_model=ConversationView, status_code=201)
@@ -302,7 +389,7 @@ async def events(
         previous, polls = "", 0
         while not await request.is_disconnected():
             try:
-                identity = await auth_service(request).authenticate(request.cookies.get(COOKIE_NAME, ""))
+                identity = await auth_service(request).authenticate(request_session_token(request))
                 fresh = await auth_service(request).scope(identity, scope.workspace_id)
                 await auth_service(request).run(fresh, run_id)
             except ApplicationError:

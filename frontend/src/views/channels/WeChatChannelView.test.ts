@@ -75,7 +75,7 @@ describe('微信绑定页', () => {
     await flushPromises()
     expect(qrcodeMocks.toDataURL).toHaveBeenCalledWith(loginUrl, expect.objectContaining({ width: 220 }))
     expect(wrapper.get('img').attributes('src')).toBe('data:image/png;base64,generated-qr')
-    expect(wrapper.get('a').attributes('href')).toBe(loginUrl)
+    expect(wrapper.get('.wechat__qr a').attributes('href')).toBe(loginUrl)
     expect(wrapper.text()).toContain('等待扫码')
     wrapper.unmount()
   })
@@ -118,7 +118,10 @@ describe('微信绑定页', () => {
     wrapper.unmount()
   })
 
-  it('可以解除已有绑定', async () => {
+  it('确认后可以解除已有绑定', async () => {
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true, value(this: HTMLDialogElement) { this.open = true },
+    })
     vi.mocked(listWeChatAccounts).mockResolvedValue([account])
     const wrapper = mount(WeChatChannelView)
     await flushPromises()
@@ -126,6 +129,8 @@ describe('微信绑定页', () => {
     expect(wrapper.text()).toContain('推送已暂停')
     expect(wrapper.text()).toContain('未推送（已超过 24 小时）：晨报正文')
     await wrapper.get('.wechat__account button').trigger('click')
+    expect(unbindWeChat).not.toHaveBeenCalled()
+    await wrapper.get('dialog form').trigger('submit')
     await flushPromises()
     expect(unbindWeChat).toHaveBeenCalledWith('account-1')
     wrapper.unmount()

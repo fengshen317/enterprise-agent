@@ -174,11 +174,16 @@ class ChatRuntime:
         Returns:
             新运行快照。
         """
-        agent_snapshot, agent_profile_id = await self.assembler.snapshot_for_conversation(scope, conversation_id)
+        agent_snapshot, agent_profile_id = await self.assembler.snapshot_for_conversation(
+            scope, conversation_id, body.selection,
+        )
         settings = self.settings
         connection = None
+        if body.selection.model or isinstance(self.provider, DeepSeekProvider):
+            settings = await self.config_service.settings_for_user(
+                scope.user_id, base=self.settings, model=body.selection.model,
+            )
         if isinstance(self.provider, DeepSeekProvider):
-            settings = await self.config_service.settings_for_user(scope.user_id, base=self.settings)
             DeepSeekProvider(settings).validate()
             connection = await self.config_service.seal_model_connection(settings)
         else:
@@ -363,6 +368,14 @@ class ChatRuntime:
                 raise ApplicationError("AGENT_ASSEMBLY_FAILED", "无法加载本次运行的 Agent 能力配置", 500) from exc
             # 构建长对话上下文可能调用模型生成摘要，因此要等能力装配成功。
             history = await ContextBuilder(self.store, provider, settings).build(state)
+            choice = assembly.snapshot.get("selection")
+            if isinstance(choice, dict) and choice.get("connectors"):
+                keys = set(choice["connectors"])
+                selected_tools = [item.key for item in assembly.tools if item.connector_key in keys]
+                if not selected_tools:
+                    raise ApplicationError("COMPOSER_RESOURCE_UNAVAILABLE", "所选连接器当前不可用", 409)
+                role, question = history[-1]
+                history[-1] = (role, question + "\n\n本次优先使用已选连接器工具：" + "、".join(selected_tools))
             # 自动知识库检索注入：把参考资料改写进 history[-1]，不依赖模型调工具。
             # 附件内容只用于问答，不作为查询发送给外部知识库服务。
             retrieval_text = await self._auto_retrieve(run_id, assembly, state.query or history[-1][1])

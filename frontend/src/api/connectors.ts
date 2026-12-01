@@ -313,6 +313,13 @@ export function connectorHealthLabel(connector: ConnectorHealth & { enabled: boo
   return connector.status === 'connected' ? '健康' : '待确认'
 }
 
+export function connectorAvailable(
+  connector: ConnectorHealth & Pick<ConnectorView, 'enabled' | 'key' | 'status'>,
+  personalBound = false,
+): boolean {
+  return connector.enabled && (isPersonalConnector(connector.key) ? personalBound : connectorHealthLabel(connector) === '健康')
+}
+
 export function connectorActionLabel(connector: ConnectorHealth & { key?: string }): string {
   if (connector.auth_action === 'authorize') return connector.key === 'yangjibao' ? '扫码连接' : '去授权'
   if (connector.auth_action === 'configure') return '配置'

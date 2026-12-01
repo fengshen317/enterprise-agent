@@ -1,12 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import ChatView from './ChatView.vue'
-import PersonalConnectionsView from './PersonalConnectionsView.vue'
+import * as composerApi from '../api/chatComposer'
 import { getConnector, savePersonalAccount, type ConnectorDetail } from '../api/connectors'
 import { listPersonalModels } from '../api/personalModels'
-import { listWeChatAccounts } from '../api/channels'
+
 import * as api from '../api/chat'
 import * as agentApi from '../api/agents'
 import type { Message, Snapshot } from '../api/chat'
@@ -21,7 +21,7 @@ vi.mock('../api/connectors', async original => ({
   ...await original<typeof import('../api/connectors')>(), getConnector: vi.fn(), savePersonalAccount: vi.fn(),
 }))
 vi.mock('../api/personalModels', () => ({ listPersonalModels: vi.fn() }))
-vi.mock('../api/channels', () => ({ listWeChatAccounts: vi.fn() }))
+vi.mock('../api/chatComposer', () => ({ getComposerOptions: vi.fn(), getContextUsage: vi.fn(), compressContext: vi.fn() }))
 vi.mock('../api/tools', () => ({ getToolCalls: vi.fn() }))
 vi.mock('../api/chatReports', async (getActual) => ({ ...await getActual<typeof import('../api/chatReports')>(), getChatReport: vi.fn() }))
 vi.mock('../api/materials', async (importOriginal) => {
@@ -73,6 +73,9 @@ beforeEach(() => {
   auth.session = { user: { id: 'u1', username: 'user', display_name: '测试用户' }, workspaces: [], csrf_token: '', expires_at: '' }
   auth.selectedWorkspaceId = 'w1'
   vi.resetAllMocks()
+  vi.mocked(composerApi.getComposerOptions).mockResolvedValue({ skills: [], connectors: [], capacity: 1000 })
+  vi.mocked(composerApi.getContextUsage).mockResolvedValue({ characters: 100, capacity: 1000, can_compress: true, summary_version: 0, model: null, agent_profile_id: null })
+  vi.mocked(listPersonalModels).mockResolvedValue({ profiles: [], shared_default: { name: '共享', model_id: '模型 A', provider: 'deepseek', vision_model_id: '', base_url: '' } })
   vi.mocked(getToolCalls).mockResolvedValue([])
   vi.mocked(agentApi.listAgents).mockResolvedValue([])
   vi.mocked(api.listConversations).mockResolvedValue([{ id: 'c1', title: '测试对话', status: 'active', updated_at: '' }])
@@ -98,38 +101,47 @@ it('从 QQ 邮箱进入问答只预填草稿，且不覆盖正在编辑的内容
   wrapper.unmount()
 })
 
-it('员工从账号入口绑定邮箱后回到原对话，查询草稿等待确认发送', async () => {
-  const auth = useAuthStore()
-  auth.session!.workspaces = [{ id: 'w1', name: '测试空间', slug: 'space', status: 'active', role: 'member' }]
-  vi.mocked(getConnector).mockResolvedValue(mailDetail)
-  vi.mocked(savePersonalAccount).mockResolvedValue({ ...mailAccount, bound: true })
-  vi.mocked(listWeChatAccounts).mockResolvedValue([])
-  vi.mocked(listPersonalModels).mockResolvedValue({ profiles: [], shared_default: {
-    name: '空间模型', model_id: 'shared-test', base_url: '', vision_model_id: '', provider: 'deepseek',
-  } })
-  const router = createRouter({ history: createMemoryHistory(), routes: [
-    { path: '/account/connections', component: PersonalConnectionsView },
-    { path: '/chat/:conversationId?', name: 'chat', component: ChatView },
-    { path: '/channels/wechat', component: { template: '<div />' } },
-    { path: '/account/models', component: { template: '<div />' } },
-  ] })
-  await router.push('/account/connections?conversation=c1')
-  const wrapper = mount(RouterView, { global: { plugins: [router] } })
-  await flushPromises()
-  expect(wrapper.get('a[href="/channels/wechat"]').text()).toBe('管理微信')
-  expect(wrapper.text()).toContain('空间默认 · shared-test')
-  expect(wrapper.get('a[href="/account/models"]').text()).toBe('管理模型')
-  expect(wrapper.find('a[href*="plugin=qq_mail"]').exists()).toBe(false)
-  await wrapper.get('button[aria-expanded="false"]').trigger('click')
-  await wrapper.get('input[type="email"]').setValue('member@example.com')
-  await wrapper.get('input[type="password"]').setValue('example-code')
-  await wrapper.get('.personal-account__form').trigger('submit')
-  await flushPromises()
-  await wrapper.get('a[href="/chat/c1?plugin=qq_mail"]').trigger('click')
+it('连接器使用入口返回原对话，接收授权能力及草稿，等待用户发送', async () => {
+  vi.mocked(composerApi.getComposerOptions).mockResolvedValue({ capacity: 1000, skills: [], connectors: [{ key: 'qq_mail', name: 'QQ 邮箱' }] })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push({ path: '/chat/c1', query: { plugin: 'qq_mail', prompt: '帮我整理收件箱' } })
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
   await flushPromises()
   expect(router.currentRoute.value.fullPath).toBe('/chat/c1')
-  expect(wrapper.get('textarea').element.value).toContain('项目会议通知')
+  expect(wrapper.get('textarea').element.value).toBe('帮我整理收件箱')
+  expect(wrapper.get('[aria-label="本轮已选能力"]').text()).toContain('QQ 邮箱')
   expect(api.createRun).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('切换本对话模型和技能进入实际提交参数，上下文使用服务端字符预算', async () => {
+  vi.mocked(composerApi.getComposerOptions).mockResolvedValue({ capacity: 1000, skills: [{ key: 's1', name: '提取要点' }], connectors: [] })
+  vi.mocked(listPersonalModels).mockResolvedValue({ shared_default: { name: '企业', model_id: '企业模型', provider: 'deepseek', vision_model_id: '', base_url: '' },
+    profiles: [{ id: 'p1', model_id: '个人模型', name: '工作', provider: 'deepseek', active: false, has_api_key: true, base_url: '', vision_model_id: '' }] })
+  vi.mocked(composerApi.compressContext).mockResolvedValue({ characters: 15, capacity: 1000, can_compress: false, summary_version: 1, model: null, agent_profile_id: null })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat/c1')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  expect(wrapper.get('.chat__model-pick').text()).toBe('企业模型（默认）')
+  await wrapper.get('.chat__model-pick').trigger('click')
+  await wrapper.findAll('dialog button').find(button => button.text().includes('个人模型'))!.trigger('click')
+  expect(wrapper.get('.chat__model-pick').text()).toBe('个人模型')
+  await wrapper.get('.chat__meter').trigger('click')
+  await wrapper.findAll('dialog button').find(button => button.text() === '压缩上下文')!.trigger('click')
+  await flushPromises()
+  expect(composerApi.compressContext).toHaveBeenCalledWith('c1', 'p1')
+  expect(wrapper.get('dialog').text()).toContain('100 → 15')
+  await wrapper.get('[aria-label="关闭弹窗"]').trigger('click')
+  await wrapper.get('[aria-label="更多功能"]').trigger('click')
+  await wrapper.findAll('.chat__resource').find(button => button.text().includes('提取要点'))!.trigger('click')
+  expect(wrapper.get('[aria-label="本轮已选能力"]').text()).toContain('提取要点')
+  await wrapper.get('textarea').setValue('汇总进展')
+  vi.mocked(api.createRun).mockResolvedValue(current)
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(api.createRun).toHaveBeenCalledWith('c1', '汇总进展', expect.any(String), [], { model: 'p1', skills: ['s1'] })
+  expect(wrapper.find('[aria-label="本轮已选能力"]').exists()).toBe(false)
   wrapper.unmount()
 })
 
@@ -172,13 +184,15 @@ it('已绑定的邮箱快捷入口直接准备问题，空间停用时保留原�
   await router.push('/chat')
   const wrapper = mount(ChatView, { global: { plugins: [router] } })
   await flushPromises()
+  await wrapper.get('[aria-label="更多功能"]').trigger('click')
   const shortcut = wrapper.findAll('button').find(b => b.text().includes('查邮箱里的会议通知'))!
   await shortcut.trigger('click')
   await flushPromises()
   expect(wrapper.get('[role="dialog"]').find('input[type="password"]').exists()).toBe(false)
   await wrapper.get('[aria-label="关闭插件详情"]').trigger('click')
   expect(wrapper.get('textarea').element.value).toBe('')
-  await shortcut.trigger('click')
+  await wrapper.get('[aria-label="更多功能"]').trigger('click')
+  await wrapper.findAll('button').find(b => b.text().includes('查邮箱里的会议通知'))!.trigger('click')
   await flushPromises()
   expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
   expect(wrapper.get('textarea').element.value).toContain('项目会议通知')
@@ -252,7 +266,7 @@ it('历史回答直接显示生成文件并提供鉴权下载', async () => {
 })
 
 it('材料页的引用进入目标会话草稿，刷新链接不会反复添加', async () => {
-  vi.mocked(getMaterial).mockResolvedValue({ ...imageAttachment, created_at: '', excerpt: '', source_conversation_id: 'other' })
+  vi.mocked(getMaterial).mockResolvedValue({ ...imageAttachment, origin: 'uploaded', created_at: '', excerpt: '', source_conversation_id: 'other' })
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
   await router.push('/chat/c1?material=f1')
   const wrapper = mount(ChatView, { global: { plugins: [router] } })
@@ -292,11 +306,11 @@ it('输入区通过加号统一打开 Agent、能力和快捷指令，点击外�
   const wrapper = mount(ChatView, { global: { plugins: [router] }, attachTo: document.body })
   await flushPromises()
   const opener = wrapper.get('[aria-label="更多功能"]')
-  expect(opener.text()).toContain('工具')
-  expect(wrapper.find('[aria-label="选择 Agent"]').exists()).toBe(false)
+  expect(opener.text()).toContain('+')
+  expect(wrapper.find('[aria-label="选择 Agent"]').exists()).toBe(true)
   await opener.trigger('click')
   const menu = wrapper.get('[aria-label="输入框功能"]')
-  expect(menu.find('[aria-label="选择 Agent"]').exists()).toBe(true)
+  expect(menu.text()).toContain('已配置的连接器')
   expect(menu.get('a[href="/materials"]').text()).toContain('我的材料')
   expect(menu.text()).toContain('整理成表格')
   await wrapper.get('textarea').trigger('pointerdown')
@@ -506,7 +520,7 @@ it('新对话在首次发送时创建，并导航到可刷新的地址', async (
   })
   const wrapper = mount(ChatView, { global: { plugins: [router] } })
   await flushPromises()
-  expect(wrapper.text()).toContain('从一个问题')
+  expect(wrapper.text()).toContain('今天，先处理哪件事？')
   await wrapper.get('textarea').setValue('新问题')
   await wrapper.get('form').trigger('submit')
   await vi.waitFor(() => expect(api.createRun).toHaveBeenCalled())

@@ -143,7 +143,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
 @use '../../styles/variables' as *;
 @use '../../styles/knowledge';
 .knowledge-detail {
-  max-width: 1280px; margin: 0 auto; padding: 40px clamp(20px, 4vw, 56px) 70px;
+  @include page-frame;
   &__back { display: inline-flex; align-items: center; min-height: 34px; color: $log-muted; font-size: 13px; text-underline-offset: 3px; &:hover { color: $green; } }
   &__heading h1 { @include page-title; margin: 6px 0 12px; overflow-wrap: anywhere; }
   &__description { color: $log-muted; font-size: 14px; line-height: 1.65; margin-bottom: 10px; overflow-wrap: anywhere; }
@@ -170,7 +170,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
 @media (min-width: $knowledge-stack-width + 1px) {
   .knowledge-detail {
     padding-top: 28px;
-    &__heading { @include knowledge.desktop-header; }
+    &__heading { border-bottom: 1px solid $line; padding-bottom: 16px; }
     &__heading h1 { margin-bottom: 8px; }
     &__overview { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
     &__identity { min-width: 0; }
@@ -195,7 +195,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
     padding: 16px 16px 32px;
     &__back { min-height: 44px; }
     &__heading h1 { font-size: 26px; }
-    &__description { display: none; }
+
     &__tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; button { padding-inline: 5px; } }
   }
 }

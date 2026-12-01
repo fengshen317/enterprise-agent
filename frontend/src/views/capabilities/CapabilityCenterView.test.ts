@@ -13,7 +13,7 @@ import * as connectorApi from '../../api/connectors'
 vi.mock('../../api/tools', () => ({ listTools: vi.fn(), setToolEnabled: vi.fn() }))
 vi.mock('../../api/skills', () => ({ listSkills: vi.fn() }))
 vi.mock('../../api/connectors', async original => ({
-  ...await original<typeof connectorApi>(), listConnectors: vi.fn(), listBuiltinConnectors: vi.fn(),
+  ...await original<typeof connectorApi>(), listConnectors: vi.fn(), listBuiltinConnectors: vi.fn(), getConnector: vi.fn(),
 }))
 
 const tool: toolApi.Tool = {
@@ -40,6 +40,7 @@ beforeEach(() => {
   vi.mocked(skillApi.listSkills).mockResolvedValue([skill])
   vi.mocked(connectorApi.listConnectors).mockResolvedValue([connection])
   vi.mocked(connectorApi.listBuiltinConnectors).mockResolvedValue([])
+  vi.mocked(connectorApi.getConnector).mockResolvedValue({ ...connection, config_fields: [], config_values: {}, tools: [] })
 })
 
 function setup(role: 'admin' | 'member' = 'admin') {
@@ -51,6 +52,7 @@ function setup(role: 'admin' | 'member' = 'admin') {
     history: createMemoryHistory(),
     routes: [
       { path: '/capabilities', component: CapabilityCenterView },
+      { path: '/chat', component: { template: '<div />' } },
       { path: '/admin/plugins', component: CapabilityCenterView },
       legacyConnectorsRoute,
       legacyPluginsRoute,
@@ -63,12 +65,12 @@ function setup(role: 'admin' | 'member' = 'admin') {
 
 it('工具目录展示风险与审批，管理员可停用', async () => {
   const { pinia, router } = setup()
-  await router.push('/capabilities')
+  await router.push('/capabilities?tab=tools')
   const wrapper = mount(CapabilityCenterView, { global: { plugins: [pinia, router] } })
   await flushPromises()
   expect(wrapper.text()).toContain('我的运行统计')
   expect(wrapper.text()).toContain('逐次审批')
-  await wrapper.findAll('tbody button')[0]?.trigger('click')
+  await wrapper.findAll('.capabilities__tool button')[0]?.trigger('click')
   await flushPromises()
   expect(toolApi.setToolEnabled).toHaveBeenCalledWith('get_my_run_stats', false)
   wrapper.unmount()
@@ -76,7 +78,7 @@ it('工具目录展示风险与审批，管理员可停用', async () => {
 
 it('技能库 Tab 展示版本与状态', async () => {
   const { pinia, router } = setup()
-  await router.push('/capabilities')
+  await router.push('/capabilities?tab=tools')
   const wrapper = mount(CapabilityCenterView, { global: { plugins: [pinia, router] } })
   await flushPromises()
   await wrapper.findAll('.capabilities__tabs button')[1]?.trigger('click')
@@ -106,18 +108,20 @@ it('连接器可筛选它提供的工具，工具来源可返回连接器配置'
   vi.mocked(toolApi.listTools).mockResolvedValue([tool, connectorTool])
   const { pinia, router } = setup()
   await router.push('/capabilities?tab=connectors')
-  const wrapper = mount(RouterView, { global: { plugins: [pinia, router], stubs: { ConnectorConfigDialog: true } } })
+  const wrapper = mount(RouterView, { global: { plugins: [pinia, router] } })
+  await flushPromises()
+  await wrapper.get('.connectors__main').trigger('click')
   await flushPromises()
   await wrapper.get('.connectors__tools-link').trigger('click')
   await flushPromises()
   expect(router.currentRoute.value.query).toMatchObject({ tab: 'tools', source: 'test' })
-  expect(wrapper.findAll('tbody tr')).toHaveLength(1)
-  expect(wrapper.get('tbody').text()).toContain('外部检索')
-  expect(wrapper.get('tbody').text()).toContain('连接器')
-  await wrapper.get('tbody a').trigger('click')
+  expect(wrapper.findAll('.capabilities__tool')).toHaveLength(1)
+  expect(wrapper.get('.capabilities__tool').text()).toContain('外部检索')
+  expect(wrapper.get('.capabilities__tool').text()).toContain('连接器')
+  await wrapper.get('.capabilities__tool a').trigger('click')
   await flushPromises()
   expect(router.currentRoute.value.query).toMatchObject({ tab: 'connectors', connector: 'test' })
-  expect(wrapper.find('connector-config-dialog-stub').exists()).toBe(true)
+  expect(wrapper.findComponent(ConnectorConfigDialog).exists()).toBe(true)
   wrapper.unmount()
 })
 
@@ -128,15 +132,14 @@ it('管理员可在能力中心切换插件管理，旧插件目录保留详情�
   await flushPromises()
   expect(router.currentRoute.value.fullPath).toBe('/capabilities?connector=test&tab=connectors#catalog')
   const nav = wrapper.get('[aria-label="能力分类"]')
-  expect(nav.get('[aria-current="page"]').text()).toBe('插件')
-  await nav.findAll('button').find(button => button.text() === '插件管理')!.trigger('click')
+  expect(nav.get('[aria-current="page"]').text()).toBe('连接器')
+  await wrapper.get('a[href="/admin/plugins"]').trigger('click')
   await flushPromises()
   expect(router.currentRoute.value.path).toBe('/admin/plugins')
-  expect(nav.get('[aria-current="page"]').text()).toBe('插件管理')
-  expect(wrapper.findAll('h1').map(heading => heading.text())).toEqual(['能力中心'])
+  expect(wrapper.findAll('h1').map(heading => heading.text())).toEqual(['插件管理'])
   expect(wrapper.text()).toContain('启停范围为全部工作空间')
   expect(toolApi.listTools).not.toHaveBeenCalled()
-  await nav.findAll('button').find(button => button.text() === '插件')!.trigger('click')
+  await nav.findAll('button').find(button => button.text() === '连接器')!.trigger('click')
   await flushPromises()
   expect(router.currentRoute.value.fullPath).toBe('/capabilities?tab=connectors')
   wrapper.unmount()
@@ -147,7 +150,8 @@ it('普通成员只看到工具、技能和插件入口', async () => {
   await router.push('/capabilities?tab=management')
   const wrapper = mount(RouterView, { global: { plugins: [pinia, router] } })
   await flushPromises()
-  expect(wrapper.findAll('.capabilities__tabs button').map(button => button.text())).toEqual(['工具', '技能', '插件'])
+  expect(wrapper.findAll('.capabilities__tabs button').map(button => button.text())).toEqual(['连接器', '技能', '智能体'])
+  expect(wrapper.get('.connectors__directory').text()).toBe('工具目录')
   expect(wrapper.find('[aria-label="插件管理"]').exists()).toBe(false)
   wrapper.unmount()
 })

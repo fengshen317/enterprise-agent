@@ -30,7 +30,10 @@ it('SSE 使用公开空间和游标，接收终态后关闭', () => {
   const receive = vi.fn(); const connection = vi.fn()
   const dispose = watchTask('t1', 3, receive, connection)
   const source = FakeSource.instances[0]!
-  expect(source.url).toContain('workspace_id=w1&after_sequence=3')
+  const query = new URL(source.url, location.origin).searchParams
+  expect(query.get('workspace_id')).toBe('w1')
+  expect(query.get('after_sequence')).toBe('3')
+  expect(query.get('session_slot')).toBe(sessionStorage.getItem('ea-session-slot'))
   expect(source.options).toEqual({ withCredentials: true })
   source.dispatchEvent(new MessageEvent('snapshot', { data: JSON.stringify(snapshot) }))
   expect(receive).toHaveBeenCalledWith(snapshot)

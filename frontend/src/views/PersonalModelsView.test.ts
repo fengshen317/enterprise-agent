@@ -5,7 +5,7 @@ import ModelProfilesPanel from './ModelProfilesPanel.vue'
 
 vi.mock('../api/personalModels', () => ({
   listPersonalModels: vi.fn(), personalProviders: vi.fn(), discoverPersonalModels: vi.fn(),
-  addPersonalModel: vi.fn(), activatePersonalModel: vi.fn(), followSharedModel: vi.fn(), testPersonalModel: vi.fn(),
+  addPersonalModel: vi.fn(), editPersonalModel: vi.fn(), testEditedPersonalModel: vi.fn(), activatePersonalModel: vi.fn(), followSharedModel: vi.fn(), testPersonalModel: vi.fn(),
 }))
 
 it('成员用个人凭据发现模型，保存为本人默认并恢复公共模型', async () => {
@@ -42,8 +42,21 @@ it('成员用个人凭据发现模型，保存为本人默认并恢复公共模�
     }, true)
     expect(view.get('.model-profiles__default').text()).toContain('personal-model')
     expect(view.find('#model-api-key').exists()).toBe(false)
-    await button('空间模型').trigger('click')
-    await button('跟随空间默认').trigger('click')
+    vi.mocked(api.testEditedPersonalModel).mockResolvedValue([{ check: 'text', ok: true, message: '连接成功' }])
+    vi.mocked(api.editPersonalModel).mockResolvedValue({ profiles: [{ ...profile, name: '工作模型' }], shared_default: shared })
+    await button('编辑').trigger('click')
+    await flushPromises()
+    expect(view.get<HTMLInputElement>('#model-api-key').element.value).toBe('')
+    expect(view.get('#model-api-key').attributes('required')).toBeUndefined()
+    await view.get('details input').setValue('工作模型')
+    await button('测试连接').trigger('click')
+    await flushPromises()
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.testEditedPersonalModel).toHaveBeenCalledWith(profile.id, expect.objectContaining({ api_key: undefined }))
+    expect(api.editPersonalModel).toHaveBeenCalledWith(profile.id, expect.objectContaining({ name: '工作模型', api_key: undefined }), true)
+    expect(view.get('.model-profiles__default').text()).toContain('工作模型')
+    await button('跟随企业默认').trigger('click')
     await flushPromises()
     expect(api.followSharedModel).toHaveBeenCalledOnce()
     expect(view.get('.model-profiles__default').text()).toContain('shared-model')

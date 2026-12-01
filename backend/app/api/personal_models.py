@@ -6,7 +6,13 @@ from fastapi import APIRouter, Request, Response
 
 from app.api.auth import IdentityDependency
 from app.core.errors import ApplicationError
-from app.schemas.model_profiles import ModelProfileDraft, PersonalModelDraft, PersonalModelsView
+from app.schemas.model_profiles import (
+    ModelProfileDraft,
+    ModelProfileEdit,
+    PersonalModelDraft,
+    PersonalModelEdit,
+    PersonalModelsView,
+)
 from app.services.config_probe import ConfigCheck, probe_connections
 from app.services.config_service import ConfigService
 from app.services.model_catalog import (
@@ -26,12 +32,13 @@ def service(request: Request, response: Response) -> ConfigService:
     return config
 
 
-def validate_personal_endpoint(draft: ModelProfileDraft) -> None:
+def validate_personal_endpoint(draft: ModelProfileDraft | ModelProfileEdit) -> None:
     """普通用户只向已知厂商发凭据，服务端限定出站地址。"""
     if draft.provider == "deepseek":
         return
     allowed = {preset.base_url.rstrip("/") for preset in list_model_providers()}
-    if draft.base_url.rstrip("/") not in allowed or not draft.api_key.get_secret_value().strip():
+    empty_key = draft.api_key is not None and not draft.api_key.get_secret_value().strip()
+    if draft.base_url.rstrip("/") not in allowed or empty_key:
         raise ApplicationError("PERSONAL_MODEL_INVALID", "请选择支持的厂商并填写该厂商的 API Key", 422)
 
 
@@ -102,3 +109,25 @@ async def activate(
     config = service(request, response)
     await config.activate_model_profile(profile_id, identity.user_id, personal=True)
     return await overview(config, identity.user_id)
+
+
+@router.put("/{profile_id}", response_model=PersonalModelsView)
+async def edit_model(
+    profile_id: UUID, body: PersonalModelEdit, request: Request, response: Response, identity: IdentityDependency,
+) -> PersonalModelsView:
+    """仅修改本人档案，响应只包含凭据状态。"""
+    validate_personal_endpoint(body)
+    config = service(request, response)
+    await config.edit_model_profile(profile_id, identity.user_id, body, personal=True, make_default=body.make_default)
+    return await overview(config, identity.user_id)
+
+
+@router.post("/{profile_id}/test", response_model=list[ConfigCheck])
+async def test_edited_model(
+    profile_id: UUID, body: ModelProfileEdit, request: Request, response: Response, identity: IdentityDependency,
+) -> list[ConfigCheck]:
+    """在保存前用个人档案的凭据验证本次编辑。"""
+    validate_personal_endpoint(body)
+    config = service(request, response)
+    draft = await config.model_edit_preview(profile_id, identity.user_id, body, personal=True)
+    return await probe_connections(await config.settings_for_test("llm", draft.config_values()), "llm")

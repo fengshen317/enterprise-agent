@@ -141,9 +141,7 @@ async function signOut(): Promise<void> {
 @use '../styles/variables' as *;
 
 .password-page {
-  padding: 40px clamp(16px, 4vw, 56px);
-  max-width: 1200px;
-  margin-inline: auto;
+  @include page-frame;
 
   &--required {
     display: grid;

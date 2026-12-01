@@ -35,11 +35,47 @@ class ConversationCreate(BaseModel):
         return value.strip()
 
 
+class ComposerSelection(BaseModel):
+    """本次提交显式选择的模型与能力，省略时沿用账号和智能体默认配置。"""
+
+    model_config = ConfigDict(extra="forbid")
+    model: UUID | Literal["shared"] | None = None
+    skills: list[UUID] = Field(default_factory=list, max_length=20)
+    connectors: list[str] = Field(default_factory=list, max_length=20)
+
+
+class ComposerOption(BaseModel):
+    """可在当前身份与智能体下使用的能力。"""
+
+    key: str
+    name: str
+
+
+class ComposerOptions(BaseModel):
+    """服务端按实际执行权限生成的编辑器选项。"""
+
+    skills: list[ComposerOption]
+    connectors: list[ComposerOption]
+    capacity: int
+
+
+class ContextUsage(BaseModel):
+    """按问答服务的字符预算统计，可与当前草稿相加。"""
+
+    characters: int
+    capacity: int
+    can_compress: bool
+    summary_version: int
+    model: UUID | Literal["shared"] | None = None
+    agent_profile_id: UUID | None = None
+
+
 class RunCreate(BaseModel):
     """重复提交必须复用同一个幂等键。"""
 
     content: str = Field(min_length=1, max_length=20000)
     idempotency_key: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    selection: ComposerSelection = Field(default_factory=ComposerSelection)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=MAX_CHAT_ATTACHMENTS)
 
     @field_validator("content")
@@ -107,6 +143,9 @@ class MessageView(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     attachments: list[ChatAttachmentView] = Field(default_factory=list)
+    agent_name: str | None = None
+    model: str | None = None
+    selected_resources: list[str] = Field(default_factory=list)
     reports: list[ReportRef] = Field(default_factory=list)
     status: Literal["streaming", "completed", "interrupted"]
     created_at: datetime
@@ -142,5 +181,7 @@ class MessagePage(BaseModel):
     """按序号递增分页，包含当前未结束运行标识。"""
 
     items: list[MessageView]
+    title: str | None = None
     has_more: bool
+    agent_profile_id: UUID | None = None
     active_run_id: UUID | None

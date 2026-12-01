@@ -1,5 +1,5 @@
 import { ApiError, requestJson } from './client'
-import { parseProfile, parseChecks, type ModelProfile, type ModelProfileDraft, type ModelProviderPreset } from './config'
+import { parseProfile, parseChecks, type ModelProfile, type ModelProfileDraft, type ModelProfileEdit, type ModelProviderPreset } from './config'
 
 export interface SharedModel { name: string; provider: 'deepseek' | 'openai_compatible'; model_id: string; vision_model_id: string; base_url: string }
 export interface PersonalModels { profiles: ModelProfile[]; shared_default: SharedModel }
@@ -47,4 +47,15 @@ export async function discoverPersonalModels(provider: string, key: string): Pro
 }
 export async function testPersonalModel(draft: ModelProfileDraft) {
   return parseChecks(await requestJson(`${BASE}/test`, { method: 'POST', body: JSON.stringify(draft) }, TEST_TIMEOUT_MS))
+}
+
+export async function editPersonalModel(id: string, draft: ModelProfileEdit, makeDefault: boolean): Promise<PersonalModels> {
+  return parse(await requestJson(BASE + '/' + encodeURIComponent(id), {
+    method: 'PUT', body: JSON.stringify({ ...draft, make_default: makeDefault }),
+  }))
+}
+export async function testEditedPersonalModel(id: string, draft: ModelProfileEdit) {
+  return parseChecks(await requestJson(BASE + '/' + encodeURIComponent(id) + '/test', {
+    method: 'POST', body: JSON.stringify(draft),
+  }, TEST_TIMEOUT_MS))
 }

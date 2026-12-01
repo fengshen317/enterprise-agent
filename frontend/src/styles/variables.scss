@@ -1,20 +1,20 @@
-$ink: #203b33;
+$ink: #25352a;
 $muted: #566b60;
-$green: #17664f;
+$green: #285e46;
 $green-hover: #12543f;
 $on-green: #fff;
 $line: #dbe4d9;
-$paper: #f8f9f5;
-$surface: #fffefa;
+$paper: #fcfbf7;
+$surface: #fff;
 $sidebar: #edf1e9;
 $selection: #dfeade;
 $hero: #e4eee3;
 $hero-glow: #f0f5e8;
 $control-radius: 7px;
 $panel-radius: 11px;
-$header-height: 56px;
-$header-mobile-height: 45px;
-$sidebar-width: 224px;
+$header-height: 66px;
+$header-mobile-height: 54px;
+$sidebar-width: 244px;
 $plugin-content-width: 1180px;
 $plugin-content-gutter: clamp(1rem, 3.4vw, 2.25rem);
 $knowledge-stack-width: 900px;
@@ -35,8 +35,57 @@ $code-string: #c8eaa2;
 $code-value: #b7dbfc;
 
 @mixin page-title {
-  font-size: clamp(25px, 3.2vw, 39px);
-  line-height: 1.2;
-  font-weight: 750;
+  font-family: 'SimSun', 'Songti SC', 'Noto Serif CJK SC', serif;
+  font-size: clamp(27px, 3.2vw, 39px);
+  line-height: 1.25;
+  font-weight: 600;
   letter-spacing: -.035em;
+}
+
+$rail: #193e34;
+$rail-selected: #335a49;
+$rail-text: #edf5ec;
+$rail-muted: #bed1c4;
+$rail-line: #496959;
+$rail-focus: #c1dcad;
+$avatar-bg: #e8d9bd;
+$avatar-ink: #644e34;
+
+@mixin page-frame {
+  width: 100%;
+  max-width: 1080px;
+  margin-inline: auto;
+  padding: clamp(25px, 4.1vw, 52px) clamp(17px, 4.2vw, 54px) 48px;
+}
+
+@mixin secondary-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  border: 1px solid $line;
+  border-radius: $control-radius;
+  padding: 6px 13px;
+  background: $surface;
+  color: $green;
+  text-decoration: none;
+  &:hover { border-color: $green; }
+}
+
+@mixin plugin-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(.35rem, 1.4vw, .85rem);
+}
+
+@mixin plugin-card {
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+  min-width: 0;
+  padding: clamp(.45rem, 1.3vw, 1rem);
+  overflow-wrap: anywhere;
+  border: 1px solid $line;
+  border-radius: $panel-radius;
+  background: $surface;
 }

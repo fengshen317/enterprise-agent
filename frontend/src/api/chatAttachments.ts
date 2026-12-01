@@ -1,4 +1,4 @@
-import { API_BASE_URL, ApiError, getWorkspaceId } from './client'
+import { ApiError, scopedApiUrl } from './client'
 
 export interface ChatAttachment {
   id: string
@@ -31,9 +31,9 @@ export function parseChatAttachment(value: unknown): ChatAttachment {
 }
 
 export function chatAttachmentUrl(conversationId: string, id: string, download = false): string {
-  const query = new URLSearchParams({ workspace_id: getWorkspaceId() })
+  const query = new URLSearchParams()
   if (download) query.set('download', 'true')
-  return `${API_BASE_URL}/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(id)}/file?${query}`
+  return scopedApiUrl(`/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(id)}/file`, query)
 }
 
 export function attachmentSizeLabel(bytes: number): string {

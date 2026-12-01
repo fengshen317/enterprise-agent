@@ -55,6 +55,17 @@ async def test_personal_models_ownership_and_run_snapshot(
             assert created.json()["profiles"][0]["active"]
             assert (await client.get(BASE)).json()["profiles"] == []
             assert (await client.post(f"{BASE}/{profile_id}/activate")).status_code == 404
+            edited = {**DRAFT, "api_key": None, "name": "我的工作模型"}
+            assert (await client.put(f"{BASE}/{profile_id}", json=edited)).status_code == 404
+            assert (await member.put(f"{BASE}/{profile_id}", json={
+                **edited, "base_url": "https://api.openai.com/v1",
+            })).status_code == 422
+            updated = await member.put(f"{BASE}/{profile_id}", json=edited)
+            assert updated.status_code == 200, updated.text
+            assert DRAFT["api_key"] not in updated.text
+            assert [(p["id"], p["name"], p["active"]) for p in updated.json()["profiles"]] == [
+                (profile_id, "我的工作模型", True),
+            ]
             settings.system_admin_username = (await client.get("/api/auth/me")).json()["user"]["username"]
             assert (await client.post(f"/api/admin/model-profiles/{profile_id}/activate")).status_code == 404
             assert (await member.post(BASE, json={**DRAFT, "base_url": "http://127.0.0.1:8000"})).status_code == 422

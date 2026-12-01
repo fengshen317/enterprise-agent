@@ -1,22 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { computed, onMounted, ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import { listConfigs, testConfigs, updateConfigs, type ConfigCheck, type ConfigGroup, type ConfigItem, type ConfigUpdate, type ModelProvider } from '../api/config'
-import ModelProfilesPanel from './ModelProfilesPanel.vue'
+import ModelProfilesPanel from '../views/ModelProfilesPanel.vue'
 
-const MEMBER_PASSWORD_KEY = 'member_initial_password'
-const MEMBER_PASSWORD_SECTION = 'member-initial-password'
-const MIN_MEMBER_PASSWORD_LENGTH = 8
-const MAX_MEMBER_PASSWORD_LENGTH = 128
 const settingsTabs = [
   { id: 'llm', label: '模型' },
   { id: 'search', label: '联网搜索' },
-  { id: 'account', label: '其他设置' },
 ] as const
 type SettingsTab = typeof settingsTabs[number]['id']
-const route = useRoute()
-const memberPasswordHash = '#' + MEMBER_PASSWORD_SECTION
-const activeTab = ref<SettingsTab>(route.hash === memberPasswordHash ? 'account' : 'llm')
+const activeTab = ref<SettingsTab>('llm')
+const emit = defineEmits<{ updated: [] }>()
 
 interface Field {
   key: string
@@ -55,15 +49,12 @@ const drafts = ref<Record<string, string>>({})
 const provider = ref<ModelProvider>('deepseek')
 const loading = ref(true)
 const loadError = ref('')
-const busy = ref<{ group: ConfigGroup | 'member-password', action: 'save' | 'test' } | null>(null)
+const busy = ref<{ group: ConfigGroup, action: 'save' | 'test' } | null>(null)
 const profileActivating = ref(false)
 const profileRevision = ref(0)
 const disabled = computed(() => busy.value !== null || profileActivating.value)
 const feedback = ref<Record<ConfigGroup, { text: string, error: boolean } | null>>({ llm: null, search: null })
 const checks = ref<Record<ConfigGroup, ConfigCheck[]>>({ llm: [], search: [] })
-const memberPassword = ref('')
-const memberPasswordConfirmation = ref('')
-const memberPasswordFeedback = ref<{ text: string, error: boolean } | null>(null)
 const checkLabels = { text: '文本模型', vision: '图片模型', search: 'Tavily' }
 const configuredProvider = computed(() => configs.value.llm_provider?.value_masked)
 const configuredModel = computed(() => configs.value[configuredProvider.value === 'deepseek' ? 'deepseek_model' : 'llm_model']?.value_masked)
@@ -87,6 +78,7 @@ function applyDefaultModel(items: ConfigItem[]): void {
     delete drafts.value[field.key]
   }
   resetFeedback('llm')
+  emit('updated')
 }
 
 async function load(): Promise<void> {
@@ -99,15 +91,6 @@ async function load(): Promise<void> {
     loadError.value = error instanceof Error ? error.message : '配置读取失败'
   } finally {
     loading.value = false
-  }
-  if (route.hash === memberPasswordHash) await showMemberPassword()
-}
-
-async function showMemberPassword(): Promise<void> {
-  activeTab.value = 'account'
-  if (!loading.value) {
-    await nextTick()
-    document.getElementById(`${MEMBER_PASSWORD_SECTION}-title`)?.focus()
   }
 }
 
@@ -169,7 +152,10 @@ async function save(group: ConfigGroup, fields: Field[]): Promise<void> {
   try {
     apply(await updateConfigs(updates))
     for (const item of updates) delete drafts.value[item.key]
-    if (group === 'llm') profileRevision.value += 1
+    if (group === 'llm') {
+      profileRevision.value += 1
+      emit('updated')
+    }
     feedback.value[group] = { text: '已保存，后续调用使用新配置。', error: false }
   } catch (error) {
     feedback.value[group] = { text: error instanceof Error ? error.message : '保存失败', error: true }
@@ -178,34 +164,7 @@ async function save(group: ConfigGroup, fields: Field[]): Promise<void> {
   }
 }
 
-async function saveMemberPassword(): Promise<void> {
-  if (disabled.value) return
-  const password = memberPassword.value
-  const length = Array.from(password).length
-  if (!password.trim() || length < MIN_MEMBER_PASSWORD_LENGTH || length > MAX_MEMBER_PASSWORD_LENGTH) {
-    memberPasswordFeedback.value = { text: '统一初始密码需为 8 至 128 个字符，且不能全为空白。', error: true }
-    return
-  }
-  if (password !== memberPasswordConfirmation.value) {
-    memberPasswordFeedback.value = { text: '两次输入的密码不一致。', error: true }
-    return
-  }
-  busy.value = { group: 'member-password', action: 'save' }
-  memberPasswordFeedback.value = null
-  try {
-    apply(await updateConfigs([{ key: MEMBER_PASSWORD_KEY, value: password }]))
-    memberPassword.value = ''
-    memberPasswordConfirmation.value = ''
-    memberPasswordFeedback.value = { text: '已保存，后续新建和重置成员将使用新密码。', error: false }
-  } catch (error) {
-    memberPasswordFeedback.value = { text: error instanceof Error ? error.message : '保存失败', error: true }
-  } finally {
-    busy.value = null
-  }
-}
-
 onMounted(load)
-watch(() => route.hash, hash => { if (hash === memberPasswordHash) void showMemberPassword() })
 </script>
 
 <template>
@@ -214,9 +173,9 @@ watch(() => route.hash, hash => { if (hash === memberPasswordHash) void showMemb
     aria-labelledby="api-settings-title"
   >
     <header class="api-settings__heading">
-      <h1 id="api-settings-title">
-        API 配置
-      </h1>
+      <h2 id="api-settings-title">
+        企业模型管理
+      </h2>
     </header>
 
     <nav
@@ -381,79 +340,7 @@ watch(() => route.hash, hash => { if (hash === memberPasswordHash) void showMemb
           </footer>
         </form>
       </component>
-      <form
-        v-show="activeTab === 'account'"
-        :id="MEMBER_PASSWORD_SECTION"
-        class="api-settings__panel"
-        :aria-labelledby="`${MEMBER_PASSWORD_SECTION}-title`"
-        @submit.prevent="saveMemberPassword"
-      >
-        <h2
-          :id="`${MEMBER_PASSWORD_SECTION}-title`"
-          tabindex="-1"
-        >
-          统一初始密码
-        </h2>
-        <p>所有工作空间的新建和重置成员使用此密码。已开通成员可继续使用当前密码。</p>
-        <p>
-          {{ configs[MEMBER_PASSWORD_KEY]?.value_masked ? '当前状态 · 已配置' : '当前状态 · 使用部署文件，首次开通时自动生成' }}
-        </p>
-        <fieldset
-          :disabled="disabled"
-          class="api-settings__fields"
-        >
-          <label for="member-initial-password-input">
-            统一初始密码
-            <input
-              id="member-initial-password-input"
-              v-model="memberPassword"
-              type="password"
-              autocomplete="new-password"
-              placeholder="8–128 个字符"
-              required
-              @input="memberPasswordFeedback = null"
-            />
-          </label>
-          <label for="member-initial-password-confirm">
-            确认初始密码
-            <input
-              id="member-initial-password-confirm"
-              v-model="memberPasswordConfirmation"
-              type="password"
-              autocomplete="new-password"
-              required
-              @input="memberPasswordFeedback = null"
-            />
-          </label>
-        </fieldset>
-        <footer class="api-settings__actions">
-          <p
-            v-if="memberPasswordFeedback"
-            :role="memberPasswordFeedback.error ? 'alert' : 'status'"
-            :class="{ 'api-settings__error': memberPasswordFeedback.error }"
-          >
-            {{ memberPasswordFeedback.text }}
-          </p>
-          <button
-            type="submit"
-            :disabled="disabled"
-          >
-            {{ busy?.group === 'member-password' ? '正在保存…' : '保存初始密码' }}
-          </button>
-        </footer>
-      </form>
     </template>
-
-    <section
-      v-show="activeTab === 'account'"
-      class="api-settings__panel api-settings__knowledge"
-    >
-      <div>
-        <h2>知识库 Embedding</h2>
-        <p>配置新知识库用于索引和语义检索的向量模型。</p>
-      </div>
-      <RouterLink to="/admin/knowledge-model">管理知识库模型 <span aria-hidden="true">↗</span></RouterLink>
-    </section>
   </section>
 </template>
 
@@ -463,7 +350,7 @@ watch(() => route.hash, hash => { if (hash === memberPasswordHash) void showMemb
 .api-settings {
   max-width: 1050px;
   margin: 0 auto;
-  padding: 38px clamp(16px, 4vw, 52px) 64px;
+  padding: 16px 0;
   color: $ink;
 
   h1, h2, p { margin: 0; }
@@ -532,13 +419,11 @@ watch(() => route.hash, hash => { if (hash === memberPasswordHash) void showMemb
     color: $green;
     font-size: 12px;
   }
-  &__actions, &__knowledge { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+  &__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
   &__actions { justify-content: flex-end; }
   &__buttons, &__secret-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   &__secret-actions span { color: $muted; font-size: 12px; }
   &__checks { margin: 0; padding: 0; list-style: none; color: $green; font-size: 13px; line-height: 1.65; }
-  &__knowledge { justify-content: space-between; }
-  &__knowledge a { color: $green; font-size: 13px; }
   &__error { color: $log-error !important; }
 
   @media (max-width: 640px) {

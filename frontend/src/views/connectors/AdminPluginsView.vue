@@ -18,7 +18,8 @@ import ConnectorConfigDialog from './ConnectorConfigDialog.vue'
 type Plugin = Pick<BuiltinConnector, 'key' | 'name' | 'description' | 'icon' | 'installed'> & {
   connection?: ConnectorView
 }
-type Selection = { key: string; mode: 'detail' } | { key: string; mode: 'change'; enabled: boolean }
+type PluginAction = '启动' | '停用'
+type Selection = { key: string; mode: 'detail' } | { key: string; mode: 'change'; action: PluginAction }
 type StatusFilter = 'all' | 'enabled' | 'disabled'
 
 defineProps<{ embedded?: boolean }>()
@@ -64,16 +65,16 @@ const filtered = computed(() => {
 })
 const selectedPlugin = computed(() => plugins.value.get(selection.value?.key ?? ''))
 const requestedKey = computed(() => typeof route.query.connector === 'string' ? route.query.connector : '')
-const requestedInstalled = computed(() => plugins.value.get(requestedKey.value)?.installed === true)
+const requestedInstalled = computed(() => plugins.value.get(requestedKey.value)?.installed)
 const error = computed(() => catalogError.value || store.error)
 const loading = computed(() => catalogLoading.value || store.loading)
-const changeVerb = computed(() => selection.value?.mode === 'change' && selection.value.enabled ? '启用' : '停用')
+const changeVerb = computed(() => selection.value?.mode === 'change' ? selection.value.action : '')
 const confirmation = computed(() => {
   if (selection.value?.mode !== 'change') return ''
   const personal = isPersonalConnector(selection.value.key)
-  if (selection.value.enabled) {
+  if (selection.value.action === '启动') {
     return personal
-      ? '启用后，各工作空间的成员可在插件中心绑定自己的账号。'
+      ? '启动后，各工作空间的成员可在连接器中绑定自己的账号。'
       : '启用后，插件的启用状态将应用于全部工作空间。'
   }
   return personal
@@ -94,10 +95,14 @@ function enabledState(plugin: Plugin): boolean | undefined {
   if (!store.error && !store.loading) return false
 }
 
+function pluginAction(plugin: Plugin): PluginAction {
+  return plugin.connection?.enabled ? '停用' : '启动'
+}
+
 function stateLabel(plugin: Plugin): string {
   const enabled = enabledState(plugin)
   if (enabled === undefined) return '待确认'
-  return enabled ? '已启用' : '未启用'
+  return enabled ? '已启动' : '未启动'
 }
 
 function current(version: number): boolean {
@@ -124,9 +129,9 @@ async function retry(): Promise<void> {
   await Promise.all([loadCatalog(), store.refresh(true)])
 }
 
-function openDialog(next: Selection, event: MouseEvent): void {
+function openDialog(next: Selection, event?: MouseEvent): void {
   if (!dialog.value || !scope.value || busy.value || selection.value) return
-  opener = event.currentTarget as HTMLElement
+  opener = event?.currentTarget instanceof HTMLElement ? event.currentTarget : null
   operationError.value = ''
   selection.value = next
   void nextTick(() => {
@@ -149,7 +154,9 @@ function closeDialog(restoreFocus = true): void {
 }
 
 function dismissDialog(): void {
-  if (!busy.value) closeDialog()
+  if (busy.value) return
+  closeDialog()
+  if (requestedKey.value) void router.replace({ query: { ...route.query, connector: undefined } })
 }
 
 function openConfig(key: string): void {
@@ -172,40 +179,34 @@ async function applyChange(): Promise<void> {
   if (target?.mode !== 'change' || !plugin || !scope.value || busy.value || loading.value || error.value) return
 
   const version = generation
-  let needsInstall = target.enabled && !plugin.installed
-  let updated = false
+  let confirmed = false
   busy.value = true
   operationError.value = ''
   feedback.value = ''
   try {
-    if (needsInstall) {
+    const enabled = target.action === '启动'
+    if (enabled && !plugin.installed) {
       try {
         await installConnector(plugin.key)
       } catch (value) {
         if (!(value instanceof ApiError && value.status === 409)) throw value
       }
-      // 安装已写入数据库时保留结果，启用失败后只重试启用。
       if (!current(version)) return
       confirmedInstallations.value.add(plugin.key)
-      needsInstall = false
     }
-    if (Boolean(plugins.value.get(plugin.key)?.connection?.enabled) !== target.enabled) {
-      const result = await setConnectorEnabled(plugin.key, target.enabled)
-      updated = result.enabled === target.enabled
-    } else {
-      updated = true
-    }
+    confirmed = (await setConnectorEnabled(plugin.key, enabled)).enabled === enabled
   } catch (value) {
     if (current(version)) operationError.value = value instanceof Error ? value.message : '插件状态更新失败，请重试'
   } finally {
     if (current(version)) {
-      // 超时后读取服务端状态，避免重复安装或重复启停。
-      await Promise.all([store.refresh(true), needsInstall ? loadCatalog() : Promise.resolve()])
+      // 请求可能在服务端完成后超时，先核对最终状态再允许重试。
+      await Promise.all([store.refresh(true), !plugin.installed ? loadCatalog() : Promise.resolve()])
       if (current(version)) {
         busy.value = false
-        const latest = plugins.value.get(plugin.key)?.connection
-        if (updated || latest?.enabled === target.enabled) {
-          feedback.value = `${plugin.name} ${target.enabled ? '已启用' : '已停用'}`
+        const latest = plugins.value.get(plugin.key)
+        const applied = latest?.connection?.enabled === (target.action === '启动')
+        if (confirmed || applied) {
+          feedback.value = plugin.name + ' 已' + target.action
           closeDialog()
         } else if (!operationError.value) {
           operationError.value = '未确认插件状态，请重试'
@@ -236,7 +237,9 @@ watch(scope, value => {
 }, { immediate: true, flush: 'sync' })
 
 watch([scope, requestedKey, requestedInstalled], ([activeScope, key, installed]) => {
-  if (activeScope && key && installed && !selection.value && !busy.value) openConfig(key)
+  if (!activeScope || !key || installed === undefined || selection.value || busy.value) return
+  if (installed) openConfig(key)
+  else openDialog({ key, mode: 'change', action: '启动' })
 }, { immediate: true })
 
 onBeforeUnmount(() => {
@@ -285,7 +288,7 @@ onBeforeUnmount(() => {
       <section aria-labelledby="admin-plugin-list">
         <div class="admin-plugins__toolbar">
           <h2 id="admin-plugin-list">
-            插件列表
+            全部插件
           </h2>
           <div class="admin-plugins__filters">
             <input
@@ -303,10 +306,10 @@ onBeforeUnmount(() => {
                 全部状态
               </option>
               <option value="enabled">
-                已启用
+                已启动
               </option>
               <option value="disabled">
-                未启用
+                未启动
               </option>
             </select>
           </div>
@@ -330,104 +333,53 @@ onBeforeUnmount(() => {
             重新加载
           </button>
         </div>
-        <div
-          class="admin-plugins__table"
-          role="table"
-          aria-label="插件列表"
-        >
-          <div
-            class="admin-plugins__columns"
-            role="row"
+        <div class="admin-plugins__grid">
+          <article
+            v-for="plugin in filtered"
+            :key="plugin.key"
+            class="admin-plugins__card"
+            :data-plugin="plugin.key"
           >
-            <div role="columnheader">
-              插件
+            <div class="admin-plugins__card-top">
+              <span
+                class="admin-plugins__icon"
+                :data-icon="plugin.key"
+                aria-hidden="true"
+              >{{ plugin.icon || '⬡' }}</span>
+              <button
+                class="admin-plugins__button"
+                :class="{ 'admin-plugins__button--primary': !plugin.connection?.enabled }"
+                type="button"
+                :disabled="busy || loading || !!error"
+                :aria-label="`${pluginAction(plugin)} ${plugin.name}`"
+                @click="openDialog({ key: plugin.key, mode: 'change', action: pluginAction(plugin) }, $event)"
+              >
+                {{ pluginAction(plugin) }}
+              </button>
             </div>
-            <div role="columnheader">
-              授权方式
-            </div>
-            <div role="columnheader">
-              状态
-            </div>
-            <div role="columnheader">
-              操作
-            </div>
-          </div>
-          <div role="rowgroup">
-            <div
-              v-for="plugin in filtered"
-              :key="plugin.key"
-              class="admin-plugins__row"
-              :data-plugin="plugin.key"
-              role="row"
+            <button
+              class="admin-plugins__product"
+              type="button"
+              :disabled="busy || loading"
+              :aria-label="`查看 ${plugin.name} 详情`"
+              @click="openDialog({ key: plugin.key, mode: 'detail' }, $event)"
             >
-              <div
-                class="admin-plugins__product"
-                role="cell"
-              >
-                <span
-                  class="admin-plugins__icon"
-                  :data-icon="plugin.key"
-                  aria-hidden="true"
-                >{{ plugin.icon || '⬡' }}</span>
-                <div>
-                  <strong>{{ plugin.name }}</strong>
-                  <p>{{ plugin.description }}</p>
-                </div>
-              </div>
-              <div
-                class="admin-plugins__auth"
-                role="cell"
-              >
-                {{ authLabel(plugin) }}
-              </div>
-              <div
-                class="admin-plugins__state"
-                role="cell"
-              >
-                <span :class="{ 'admin-plugins__badge--enabled': plugin.connection?.enabled }">
-                  {{ stateLabel(plugin) }}
-                </span>
-              </div>
-              <div
-                class="admin-plugins__actions"
-                role="cell"
-              >
-                <button
-                  class="admin-plugins__button"
-                  type="button"
-                  :disabled="busy || loading || !!error"
-                  :aria-label="`${plugin.connection?.enabled ? '停用' : '启用'} ${plugin.name}`"
-                  @click="openDialog({ key: plugin.key, mode: 'change', enabled: !plugin.connection?.enabled }, $event)"
-                >
-                  {{ plugin.connection?.enabled ? '停用' : '启用' }}
-                </button>
-                <button
-                  class="admin-plugins__button admin-plugins__button--quiet"
-                  type="button"
-                  :disabled="busy || loading"
-                  :aria-label="`查看 ${plugin.name} 详情`"
-                  @click="openDialog({ key: plugin.key, mode: 'detail' }, $event)"
-                >
-                  详情
-                </button>
-              </div>
-            </div>
-          </div>
-          <div
-            v-if="!filtered.length && !error"
-            role="row"
-          >
-            <div
-              class="admin-plugins__empty"
-              role="cell"
-              aria-colspan="4"
-            >
-              <p role="status">
-                {{ loading ? '正在加载插件…' : query.trim() || statusFilter !== 'all' ? '没有匹配的插件' : '暂无插件' }}
-              </p>
-            </div>
-          </div>
+              <strong>{{ plugin.name }}</strong>
+              <span>{{ plugin.description }}</span>
+            </button>
+            <footer class="admin-plugins__state">
+              <span :class="{ 'admin-plugins__badge--enabled': plugin.connection?.enabled }">{{ stateLabel(plugin) }}</span>
+              <small>{{ authLabel(plugin) }}</small>
+            </footer>
+          </article>
         </div>
+        <p
+          v-if="!filtered.length && !error"
+          class="admin-plugins__empty"
+          role="status"
+        >
+          {{ loading ? '正在加载插件…' : query.trim() || statusFilter !== 'all' ? '没有匹配的插件' : '暂无插件' }}
+        </p>
         <p
           class="admin-plugins__notice"
           role="status"
@@ -532,7 +484,7 @@ onBeforeUnmount(() => {
             <button
               v-if="selection.mode === 'change'"
               class="admin-plugins__button"
-              :class="selection.enabled ? 'admin-plugins__button--primary' : 'admin-plugins__button--danger'"
+              :class="selection.action !== '停用' ? 'admin-plugins__button--primary' : 'admin-plugins__button--danger'"
               type="button"
               :disabled="busy || loading || !!error"
               @click="applyChange"
@@ -646,49 +598,15 @@ onBeforeUnmount(() => {
     input::placeholder { color: $muted; }
   }
 
-  &__table {
-    border: 1px solid $line;
-    border-radius: $panel-radius;
-    background: $surface;
-    container-type: inline-size;
-  }
-
-  &__columns, &__row {
-    display: grid;
-    grid-template-columns: minmax(8rem, 2fr) minmax(6.75rem, 1fr) minmax(4.5rem, 0.75fr) minmax(6.75rem, auto);
-    align-items: center;
-    gap: 0.5rem;
-    padding-inline: 0.8rem;
-  }
-
-  &__columns {
-    min-height: 2.5rem;
-    border-radius: $panel-radius $panel-radius 0 0;
-    background: $sidebar;
-    color: $muted;
-    font-size: 0.8125rem;
-
-    > :last-child { justify-self: end; padding-right: 0.65rem; }
-  }
-
-  &__row {
-    min-height: 4rem;
-    padding-block: 0.6rem;
-    border-top: 1px solid $line;
-  }
-
+  &__grid { @include plugin-grid; }
+  &__card { @include plugin-card; }
+  &__card-top, &__state { display: flex; justify-content: space-between; align-items: center; gap: .3rem; flex-wrap: wrap; }
+  &__state { padding-top: .45rem; border-top: 1px solid $line; small { color: $muted; } }
   &__product {
-    display: flex;
-    align-items: center;
-    gap: 0.65rem;
-    min-width: 0;
-    overflow-wrap: anywhere;
-
-    strong { font-size: 0.925rem; }
-    p { margin-top: 0.15rem; color: $muted; font-size: 0.8125rem; line-height: 1.5; }
+    display: grid; align-content: start; gap: .25rem; flex: 1; padding: 0;
+    border: 0; background: transparent; color: inherit; text-align: left; font: inherit; overflow-wrap: anywhere;
+    span { color: $muted; font-size: .82rem; line-height: 1.5; }
   }
-
-  &__auth { color: $muted; font-size: 0.8125rem; }
 
   &__state {
     span {
@@ -708,7 +626,7 @@ onBeforeUnmount(() => {
     .admin-plugins__badge--enabled { background: $selection; color: $green; }
   }
 
-  &__actions, &__dialog-actions {
+  &__dialog-actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -790,19 +708,6 @@ onBeforeUnmount(() => {
   &__dialog &__detail-note { margin-top: 0.75rem; font-size: 0.8125rem; }
   &__dialog &__confirmation { margin-block: 0.85rem; font-size: 0.925rem; }
   &__dialog-actions { margin-top: 0.9rem; }
-}
-
-@container (width < 535px) {
-  .admin-plugins {
-    // 保留表格的列标题，便于移动端读屏识别栅格中的单元格。
-    &__columns { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
-    &__row { grid-template-columns: minmax(0, 1fr) auto; gap: 0.45rem; }
-    &__row:first-child { border-top: 0; }
-    &__product { grid-column: 1; grid-row: 1; }
-    &__state { grid-column: 2; grid-row: 1; justify-self: end; }
-    &__auth { grid-column: 1; grid-row: 2; }
-    &__actions { grid-column: 2; grid-row: 2; }
-  }
 }
 
 @media (max-width: 480px) {

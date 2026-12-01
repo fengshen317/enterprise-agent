@@ -22,6 +22,8 @@ from app.models.conversation import Conversation, Run
 from app.models.knowledge import KnowledgeBase
 from app.models.skill import Skill, SkillVersion
 from app.schemas.auth import ResourceScope
+from app.schemas.chat import ComposerSelection
+from app.services.composer_resources import available_resources
 
 if TYPE_CHECKING:
     from app.core.config import Settings
@@ -180,10 +182,18 @@ class AgentAssembler:
                 return await self.assemble(scope, row[2])
             if not isinstance(snapshot, dict) or snapshot.get("instructions") is None or not snapshot.get("agent_name"):
                 raise ApplicationError("AGENT_ASSEMBLY_FAILED", "本次运行的 Agent 能力快照无效", 500)
-            return await self._restore(session, scope, snapshot)
+            assembly = await self._restore(session, scope, snapshot)
+            if snapshot.get("selection"):
+                selection = ComposerSelection.model_validate(snapshot["selection"])
+                if selection.skills or selection.connectors:
+                    resources = await available_resources(session, scope, assembly, self.settings)
+                    if (set(selection.skills) - resources.skills.keys()
+                            or set(selection.connectors) - resources.connectors.keys()):
+                        raise ApplicationError("COMPOSER_RESOURCE_UNAVAILABLE", "所选能力的权限已变化", 409)
+            return assembly
 
     async def snapshot_for_conversation(
-        self, scope: ResourceScope, conversation_id: UUID
+        self, scope: ResourceScope, conversation_id: UUID, selection: ComposerSelection | None = None,
     ) -> tuple[dict[str, object], UUID | None]:
         """在创建运行前生成能力快照，保证提交和执行使用同一配置。
 
@@ -208,6 +218,12 @@ class AgentAssembler:
             if conversation is None:
                 raise ApplicationError("CONVERSATION_NOT_FOUND", "对话不存在", 404)
             assembly = await self.assemble(scope, conversation.agent_profile_id)
+            if selection and (selection.skills or selection.connectors):
+                resources = await available_resources(session, scope, assembly, self.settings)
+                return resources.apply(assembly, selection, self.settings), assembly.agent_id
+        if selection and selection.model:
+            snapshot = {**assembly.snapshot, "selection": selection.model_dump(mode="json", exclude_defaults=True)}
+            return snapshot, assembly.agent_id
         return assembly.snapshot, assembly.agent_id
 
     async def _readable_agent(

@@ -59,14 +59,14 @@ async function setup(role: 'admin' | 'member' = 'admin') {
     history: createMemoryHistory(),
     routes: [
       { path: '/admin/system-logs', component: SystemLogsView },
-      { path: '/admin/members', component: { template: '<p>成员与权限</p>' } },
+      { path: '/admin', component: { template: '<p>管理后台</p>' } },
       { path: '/chat', component: { template: '<p>问答</p>' } },
     ],
   })
   await router.push('/admin/system-logs')
   const wrapper = mount(SystemLogsView, { attachTo: document.body, global: { plugins: [pinia, router] } })
   await flushPromises()
-  return { wrapper, auth }
+  return { wrapper, auth, router }
 }
 
 it('按编号、时间、来源、级别和结果查询，并在筛选后使用新游标', async () => {
@@ -152,5 +152,14 @@ it('普通成员无法读取诊断事件', async () => {
   const { wrapper } = await setup('member')
   expect(listSystemLogs).not.toHaveBeenCalled()
   expect(wrapper.get('[role="alert"]').text()).toContain('仅当前工作空间的管理员')
+  wrapper.unmount()
+})
+
+it('从管理后台最近事件直接打开对应时间线', async () => {
+  const { wrapper, router } = await setup()
+  await router.push({ path: '/admin/system-logs', query: { event: failed.id } })
+  await flushPromises()
+  expect(getSystemLog).toHaveBeenCalledWith(failed.id)
+  expect(wrapper.get<HTMLDialogElement>('dialog').element.open).toBe(true)
   wrapper.unmount()
 })

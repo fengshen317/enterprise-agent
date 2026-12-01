@@ -1,10 +1,12 @@
 """登录、退出、会话及可信资源范围依赖。"""
 
+import re
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.security import APIKeyCookie
+from starlette.requests import HTTPConnection
 
 from app.core.errors import ApplicationError
 from app.core.security import COOKIE_NAME
@@ -12,7 +14,50 @@ from app.schemas.auth import AuthContext, LoginRequest, PasswordChange, Resource
 from app.services.auth import AuthService, validate_csrf, validate_origin
 
 router = APIRouter(prefix="/api", tags=["登录与工作空间"])
-cookie_scheme = APIKeyCookie(name=COOKIE_NAME, auto_error=False)
+SESSION_SLOT_HEADER = "X-Session-Slot"
+SESSION_SLOT_QUERY = "session_slot"
+SESSION_SLOT_PATTERN = re.compile(r"[0-9a-f]{32}")
+
+
+def session_cookie_name(request: HTTPConnection) -> str:
+    """根据标签页标识选择 Cookie，并保留旧 API 客户端的默认会话。
+
+    Args:
+        request: 当前请求，普通调用使用请求头，浏览器原生读取使用查询参数。
+
+    Returns:
+        需要读取、设置或清除的 Cookie 名称。
+    """
+    header = request.headers.get(SESSION_SLOT_HEADER)
+    query = request.query_params.get(SESSION_SLOT_QUERY)
+    if query is not None and (
+        request.scope.get("method") not in ("GET", "HEAD")
+        or not request.url.path.endswith(("/events", "/file"))
+        or (header is not None and header != query)
+    ):
+        raise ApplicationError("AUTH_REQUIRED", "会话标识无效，请重新登录", 401)
+    slot = header if header is not None else query
+    if slot is None:
+        return COOKIE_NAME
+    if not SESSION_SLOT_PATTERN.fullmatch(slot):
+        raise ApplicationError("AUTH_REQUIRED", "会话标识无效，请重新登录", 401)
+    return f"{COOKIE_NAME}_{slot}"
+
+
+def request_session_token(request: HTTPConnection) -> str:
+    """只读取当前请求选中的 Cookie，缺失时不得借用其他会话。"""
+    return request.cookies.get(session_cookie_name(request), "")
+
+
+class SessionCookie(APIKeyCookie):
+    """保留旧 Cookie 的 OpenAPI 声明，同时识别标签页的会话 Cookie。"""
+
+    async def __call__(self, request: HTTPConnection) -> str | None:
+        """解析请求所选的可选令牌，由身份服务统一校验是否有效。"""
+        return request_session_token(request) or None
+
+
+cookie_scheme = SessionCookie(name=COOKIE_NAME, auto_error=False)
 
 
 def auth_service(request: Request) -> AuthService:
@@ -124,14 +169,15 @@ async def login(body: LoginRequest, request: Request, response: Response) -> Ses
     settings = request.app.state.settings
     validate_origin(request.headers.get("origin"), settings)
     service = auth_service(request)
-    old = request.cookies.get(COOKIE_NAME)
+    cookie_name = session_cookie_name(request)
+    old = request.cookies.get(cookie_name)
     token = await service.login(
         body.username, body.password.get_secret_value(), request.client.host if request.client else "unknown"
     )
     if old:
         await service.logout(old)
     response.set_cookie(
-        COOKIE_NAME,
+        cookie_name,
         token,
         httponly=True,
         samesite="lax",
@@ -156,20 +202,27 @@ async def current_user(request: Request, identity: SessionIdentityDependency, re
         当前会话。
     """
     response.headers["Cache-Control"] = "no-store"
-    return await auth_service(request).view(identity, request.cookies[COOKIE_NAME])
+    return await auth_service(request).view(identity, request_session_token(request))
 
 
 @router.post("/auth/change-password", status_code=204)
 async def change_password(body: PasswordChange, request: Request, identity: SessionIdentityDependency) -> Response:
     """让当前用户改密并清除当前浏览器已失效的 Cookie。"""
     await auth_service(request).change_password(identity, body)
-    return clear_session_cookie()
+    return clear_session_cookie(request)
 
 
-def clear_session_cookie() -> Response:
+def clear_session_cookie(request: Request) -> Response:
     """沿用会话 Cookie 的作用域，兼容所有登录部署配置。"""
+    settings = request.app.state.settings
     response = Response(status_code=204, headers={"Cache-Control": "no-store"})
-    response.delete_cookie(COOKIE_NAME, path="/api", httponly=True, samesite="lax")
+    response.delete_cookie(
+        session_cookie_name(request),
+        path="/api",
+        httponly=True,
+        samesite="lax",
+        secure=settings.auth_cookie_secure or settings.environment == "production",
+    )
     return response
 
 
@@ -184,11 +237,11 @@ async def logout(request: Request) -> Response:
         清除 Cookie 的响应。
     """
     validate_origin(request.headers.get("origin"), request.app.state.settings)
-    token = request.cookies.get(COOKIE_NAME, "")
+    token = request_session_token(request)
     if token:
         validate_csrf(token, request.headers.get("x-csrf-token"))
         await auth_service(request).logout(token)
-    return clear_session_cookie()
+    return clear_session_cookie(request)
 
 
 @router.get("/workspaces", response_model=list[WorkspaceView])
@@ -202,4 +255,4 @@ async def workspaces(request: Request, identity: IdentityDependency) -> list[Wor
     Returns:
         当前可访问空间。
     """
-    return (await auth_service(request).view(identity, request.cookies[COOKIE_NAME])).workspaces
+    return (await auth_service(request).view(identity, request_session_token(request))).workspaces

@@ -12,6 +12,7 @@ const props = defineProps<{
   submitting: boolean
   stopping: boolean
   sendMode: SendMode
+  placeholder?: string
   attachmentCount?: number
 }>()
 const emit = defineEmits<{
@@ -36,6 +37,20 @@ const panel = ref<HTMLElement | null>(null)
 const tools = ref<HTMLElement | null>(null)
 const openPanel = ref<'tools' | 'shortcuts' | null>(null)
 const composing = ref(false)
+const panelStyle = ref<Record<string, string>>({})
+function positionPanel(): void {
+  if (!trigger.value || !panel.value) return
+  const rect = trigger.value.getBoundingClientRect()
+  const below = window.innerHeight - rect.bottom - 12
+  const above = rect.top - 12
+  const down = below >= panel.value.scrollHeight || below >= above
+  panelStyle.value = {
+    left: Math.max(8, Math.min(rect.left, window.innerWidth - panel.value.offsetWidth - 8)) + 'px',
+    top: down ? rect.bottom + 5 + 'px' : 'auto',
+    bottom: down ? 'auto' : window.innerHeight - rect.top + 5 + 'px',
+    maxHeight: Math.max(76, down ? below : above) + 'px',
+  }
+}
 const editorId = useId()
 const panelId = useId()
 const hintId = useId()
@@ -87,6 +102,7 @@ function update(event: Event): void {
 
 async function focusPanel(): Promise<void> {
   await nextTick()
+  positionPanel()
   panel.value?.querySelector<HTMLElement>('a[href], select:not(:disabled), button:not(:disabled)')?.focus()
 }
 
@@ -155,13 +171,20 @@ function changeSendMode(event: Event): void {
 }
 
 watch(() => props.contextKey, () => { closePanel(); composing.value = false })
+watch(openPanel, async value => { if (value) { await nextTick(); positionPanel() } })
 watch(disabled, value => { if (value) closePanel() })
 watch(() => props.modelValue, resize, { flush: 'post' })
 onMounted(() => {
   resize()
   document.addEventListener('pointerdown', closeOnOutsidePointer)
+  window.addEventListener('resize', positionPanel)
+  window.addEventListener('scroll', positionPanel, true)
 })
-onBeforeUnmount(() => document.removeEventListener('pointerdown', closeOnOutsidePointer))
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', closeOnOutsidePointer)
+  window.removeEventListener('resize', positionPanel)
+  window.removeEventListener('scroll', positionPanel, true)
+})
 defineExpose({ focus })
 </script>
 
@@ -173,7 +196,6 @@ defineExpose({ focus })
     @dragover="dragFiles"
     @drop="dropFiles"
   >
-    <slot name="attachments" />
     <label
       class="chat-composer__sr-only"
       :for="editorId"
@@ -183,7 +205,7 @@ defineExpose({ focus })
       ref="editor"
       class="chat-composer__editor"
       :value="modelValue"
-      :placeholder="active ? '补充要求…' : '输入问题或任务目标，键入 / 查看快捷指令'"
+      :placeholder="active ? '补充要求…' : placeholder || '输入问题，或上传一份需要处理的材料…'"
       :aria-describedby="hintId"
       :maxlength="LIMIT"
       :disabled="disabled"
@@ -194,6 +216,7 @@ defineExpose({ focus })
       @keydown="keydown"
       @paste="pasteFiles"
     />
+    <slot name="attachments" />
     <div class="chat-composer__toolbar">
       <div
         ref="tools"
@@ -215,15 +238,26 @@ defineExpose({ focus })
             class="chat-composer__plus-mark"
             aria-hidden="true"
           >+</span>
-          <span class="chat-composer__control-label">工具</span>
         </button>
         <section
           v-if="openPanel && !disabled"
           :id="panelId"
           ref="panel"
+          :style="panelStyle"
           class="chat-composer__panel"
           :aria-label="openPanel === 'tools' ? '输入框功能' : '快捷指令'"
         >
+          <template v-if="openPanel === 'tools'">
+            <p>附件</p>
+            <button
+              type="button"
+              aria-label="添加附件或图片"
+              :disabled="(attachmentCount ?? 0) >= maxAttachmentCount"
+              @click="closePanel(); picker?.click()"
+            >
+              添加文件…
+            </button>
+          </template>
           <slot
             v-if="openPanel === 'tools'"
             name="tools"
@@ -239,6 +273,26 @@ defineExpose({ focus })
           >
             {{ item.label }}
           </button>
+          <label
+            v-if="openPanel === 'tools'"
+            class="chat-composer__mode"
+          >发送快捷键
+            <select
+              class="chat-composer__send-mode"
+              :value="sendMode"
+              aria-label="选择发送快捷键"
+              :aria-describedby="hintId"
+              :title="sendMode === 'enter' ? 'Shift + Enter 换行' : 'Enter 换行'"
+              @change="changeSendMode"
+            >
+              <option value="enter">
+                Enter 发送
+              </option>
+              <option value="modifier">
+                Ctrl/⌘ + Enter 发送
+              </option>
+            </select>
+          </label>
         </section>
       </div>
       <input
@@ -249,36 +303,8 @@ defineExpose({ focus })
         hidden
         @change="pickFiles"
       />
-      <button
-        type="button"
-        class="chat-composer__attachment"
-        aria-label="添加附件或图片"
-        title="每条消息最多 4 个附件，也可粘贴图片"
-        :disabled="disabled || (attachmentCount ?? 0) >= maxAttachmentCount"
-        @click="picker?.click()"
-      >
-        <span
-          class="chat-composer__clip"
-          aria-hidden="true"
-        />
-        <span class="chat-composer__control-label">附件</span>
-      </button>
+      <slot name="controls" />
       <div class="chat-composer__actions">
-        <select
-          class="chat-composer__send-mode"
-          :value="sendMode"
-          aria-label="选择发送快捷键"
-          :aria-describedby="hintId"
-          :title="sendMode === 'enter' ? 'Shift + Enter 换行' : 'Enter 换行'"
-          @change="changeSendMode"
-        >
-          <option value="enter">
-            Enter 发送
-          </option>
-          <option value="modifier">
-            Ctrl/⌘ + Enter 发送
-          </option>
-        </select>
         <button
           v-if="active"
           type="button"
@@ -306,9 +332,10 @@ defineExpose({ focus })
           v-if="!active"
           type="submit"
           class="chat-composer__primary"
+          aria-label="发送"
           :disabled="!hasDraft || disabled || stopping"
         >
-          {{ submitting ? '正在提交…' : '发送' }}
+          <span v-if="submitting">…</span>
           <span
             v-if="!submitting"
             class="chat-composer__send-mark"
@@ -336,10 +363,10 @@ defineExpose({ focus })
 
 .chat-composer {
   background: $surface;
-  border: 1px solid $line;
-  border-radius: 16px;
+  border: 1px solid #adbcae;
+  border-radius: 14px;
   box-shadow: 0 4px 18px rgba($ink, .06);
-  padding: 8px;
+  padding: 17px 17px 12px;
 
   &:focus-within { border-color: $green; box-shadow: 0 0 0 3px rgba($green, .09), 0 4px 18px rgba($ink, .06); }
   :is(button, select):focus-visible { outline: 2px solid $green; outline-offset: 2px; }
@@ -367,10 +394,12 @@ defineExpose({ focus })
     margin-top: 4px;
     padding: 4px;
     border-radius: 10px;
-    background: $paper;
+    background: transparent;
   }
-  &__tools { position: relative; }
-  &__actions { margin-inline-start: auto; justify-content: flex-end; }
+  &__tools { position: relative; border-right: 1px solid $line; padding-right: 6px; }
+  &__mode { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px; font-size: 12px; color: $muted; }
+  &__plus-mark { font-weight: 400; }
+  &__actions { justify-content: flex-end; }
   &__plus, &__attachment, &__primary, &__secondary {
     display: inline-flex;
     align-items: center;
@@ -413,17 +442,15 @@ defineExpose({ focus })
     background: $green;
     font-weight: 650;
     &:hover:not(:disabled) { background: $green-hover; }
-    &:disabled { background: $selection; color: $muted; }
+    &:disabled { background: $green; color: $on-green; opacity: .7; }
   }
-  &__send-mark { font-size: 16px; line-height: 1; }
+  &__send-mark { font-size: 21px; line-height: 1; }
   &__secondary { color: $ink; background: $surface; border-color: $line; &:hover:not(:disabled) { background: $sidebar; } }
   &__stop { color: $log-warning; background: $log-warning-bg; &:hover:not(:disabled) { border-color: $log-warning; } }
   &__stop-mark { width: 7px; height: 7px; border-radius: 1px; background: currentColor; }
   &__panel {
-    position: absolute;
-    z-index: 2;
-    inset-block-end: calc(100% + 8px);
-    inset-inline-start: 0;
+    position: fixed;
+    z-index: 20;
     display: grid;
     gap: 4px;
     inline-size: 236px;

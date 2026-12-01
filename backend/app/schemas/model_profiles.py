@@ -66,6 +66,18 @@ class PersonalModelDraft(ModelProfileDraft):
         return ModelProfileDraft.model_validate(self.model_dump(exclude={"make_default"}))
 
 
+class ModelProfileEdit(ModelProfileFields):
+    """编辑已有模型时，省略凭据可沿用相同供应商地址的原凭据。"""
+
+    api_key: SecretStr | None = Field(default=None, max_length=10000)
+
+
+class PersonalModelEdit(ModelProfileEdit):
+    """编辑和个人默认选择在同一事务内保存。"""
+
+    make_default: bool = False
+
+
 class PersonalModelsView(BaseModel):
     """个人模型与空间提供的公共默认项。"""
 

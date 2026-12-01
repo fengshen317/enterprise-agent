@@ -133,8 +133,10 @@ async def test_chat_file_delivery(
     uploaded_message = (await client.get(f"/api/conversations/{uploaded_conversation}/messages")).json()["items"][0]
     uploaded_id = uploaded_message["attachments"][0]["id"]
     assert uploaded_id != identifier
-    assert (await client.get(f"/api/materials/{uploaded_id}/file")).status_code == 404
-    assert [item["id"] for item in (await client.get("/api/materials")).json()["items"]] == [identifier]
+    assert (await client.get(f"/api/materials/{uploaded_id}/file")).content == download.content
+    assert {item["id"]: item["origin"] for item in (await client.get("/api/materials")).json()["items"]} == {
+        identifier: "generated", uploaded_id: "uploaded",
+    }
     trace = (await client.get(f"/api/runs/{run_id}/trace")).json()
     assert trace["approvals"][0]["status"] == "executed"
     call = next(item for item in trace["tool_calls"] if item["tool_name"] == CREATE_DELIVERABLE)

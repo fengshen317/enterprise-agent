@@ -433,6 +433,14 @@ onBeforeUnmount(() => { alive = false; revision++ })
                   {{ item.calendar_waiting_year ? '等待日历' : item.enabled ? '已启用' : '已停用' }}
                 </span>
               </div>
+              <button
+                type="button"
+                class="schedules__toggle"
+                :disabled="!!rowBusy"
+                @click="toggle(item)"
+              >
+                {{ item.enabled ? '暂停' : '启用' }}
+              </button>
               <p
                 v-if="!selectedSchedule"
                 class="schedules__excerpt"
@@ -456,52 +464,47 @@ onBeforeUnmount(() => { alive = false; revision++ })
               </div>
             </dl>
           </div>
-          <div class="schedules__item-footer">
-            <RouterLink
-              class="schedules__conversation-link"
-              :to="'/chat/' + item.conversation_id"
-            >
-              {{ item.conversation_title || '打开固定对话' }} ↗
-            </RouterLink>
-            <div class="schedules__row-actions">
-              <button
-                type="button"
-                :disabled="!!rowBusy"
-                @click="runNow(item)"
-              >
-                {{ rowBusy === item.id ? '处理中…' : '运行一次' }}
-              </button><button
-                type="button"
-                :disabled="!!rowBusy"
-                @click="startEdit(item)"
-              >
-                编辑
-              </button><button
-                type="button"
-                :disabled="!!rowBusy"
-                @click="toggleWeChatPush(item)"
-              >
-                {{ item.push_to_wechat ? '关闭微信推送' : '推送到微信' }}
-              </button><button
-                type="button"
-                :disabled="!!rowBusy"
-                @click="toggle(item)"
-              >
-                {{ item.enabled ? '停用' : '启用' }}
-              </button><button
-                type="button"
-                :disabled="!!rowBusy"
-                @click="remove(item)"
-              >
-                删除
-              </button>
-            </div>
-          </div>
           <details
             class="schedules__details"
             :open="selectedSchedule === item.id"
           >
             <summary>任务详情</summary>
+            <div class="schedules__item-footer">
+              <RouterLink
+                class="schedules__conversation-link"
+                :to="'/chat/' + item.conversation_id"
+              >
+                {{ item.conversation_title || '打开固定对话' }} ↗
+              </RouterLink>
+              <div class="schedules__row-actions">
+                <button
+                  type="button"
+                  :disabled="!!rowBusy"
+                  @click="runNow(item)"
+                >
+                  {{ rowBusy === item.id ? '处理中…' : '运行一次' }}
+                </button><button
+                  type="button"
+                  :disabled="!!rowBusy"
+                  @click="startEdit(item)"
+                >
+                  编辑
+                </button><button
+                  type="button"
+                  :disabled="!!rowBusy"
+                  @click="toggleWeChatPush(item)"
+                >
+                  {{ item.push_to_wechat ? '关闭微信推送' : '推送到微信' }}
+                </button><button
+                  type="button"
+                  :disabled="!!rowBusy"
+                  @click="remove(item)"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+
             <dl class="schedules__details-grid">
               <div><dt>Cron / 时区</dt><dd><code>{{ item.cron_expression }}</code> · {{ item.timezone }}</dd></div>
               <div>
@@ -643,6 +646,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
   &__check { display: flex; align-items: center; width: fit-content; gap: 8px; margin-top: 14px; }
   &__check input { margin: 0; accent-color: $green; }
   &__hint { margin: 8px 0 0; color: $muted; font-size: 12px; line-height: 1.6; }
+  &__toggle { @include secondary-action; margin-block: 6px; }
   &__actions { display: flex; gap: 10px; margin-top: 18px; }
 
   &__toolbar {

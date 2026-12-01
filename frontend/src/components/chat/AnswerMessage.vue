@@ -61,7 +61,8 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
       class="answer-message__avatar"
       aria-hidden="true"
     >≋</span>
-    <strong>序列助手</strong>
+    <strong>{{ message.agent_name || '序列助手' }}</strong>
+    <span v-if="message.model || run?.model">{{ message.model || run?.model }}</span>
   </header>
   <ToolCallList
     v-if="message.run_id"
@@ -161,7 +162,7 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
       </div>
     </details>
     <span class="answer-message__meta">
-      <span v-if="run?.model">{{ run.model }}</span>
+
       <time
         v-if="time"
         :datetime="message.created_at"

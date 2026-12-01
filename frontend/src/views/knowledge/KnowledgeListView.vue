@@ -128,9 +128,6 @@ onBeforeUnmount(() => { alive = false; revision++ })
           aria-hidden="true"
         >＋</span>{{ showForm ? '收起表单' : '新建知识库' }}
       </button>
-      <p class="knowledge-list__boundary">
-        空间知识库供成员检索，由空间管理员创建和管理。私有知识库仅创建者可见。
-      </p>
     </header>
     <p
       v-if="error"
@@ -184,10 +181,13 @@ onBeforeUnmount(() => { alive = false; revision++ })
         :disabled="saving"
         placeholder="这个知识库用于什么场景"
       /></label>
-      <ParserFields
-        v-model="parserForm"
-        :show-template="true"
-      />
+      <details class="knowledge-list__parser">
+        <summary>解析设置</summary>
+        <ParserFields
+          v-model="parserForm"
+          :show-template="true"
+        />
+      </details>
       <div class="knowledge-list__actions">
         <button
           class="knowledge-list__primary"
@@ -221,121 +221,52 @@ onBeforeUnmount(() => { alive = false; revision++ })
           刷新
         </button>
       </div>
-      <div
-        class="knowledge-list__table-wrap"
-        :aria-busy="loading"
-      >
-        <table
-          class="knowledge-list__table"
-          aria-label="知识库"
-          role="table"
-        >
-          <thead role="rowgroup">
-            <tr role="row">
-              <th scope="col">
-                名称
-              </th><th scope="col">
-                可见性
-              </th><th scope="col">
-                状态
-              </th><th scope="col">
-                文档
-              </th>
-              <th scope="col">
-                分块
-              </th><th scope="col">
-                更新时间
-              </th><th scope="col">
-                操作
-              </th>
-            </tr>
-          </thead>
-          <tbody role="rowgroup">
-            <tr
-              v-for="item in bases"
-              :key="item.id"
-              role="row"
+      <div :aria-busy="loading">
+        <ul class="knowledge-list__rows">
+          <li
+            v-for="item in bases"
+            :key="item.id"
+            class="knowledge-list__row"
+          >
+            <div class="knowledge-list__identity">
+              <RouterLink
+                class="knowledge-list__name"
+                :to="'/knowledge/' + item.id"
+              >{{ item.name }}</RouterLink>
+              <p>{{ item.visibility === 'workspace' ? '空间知识库' : '私有知识库' }} · {{ item.document_count }} 份文档 · {{ item.chunk_count }} 个分块</p>
+              <p v-if="item.description">
+                {{ item.description }}
+              </p>
+              <p
+                v-if="item.error_code"
+                role="alert"
+              >
+                {{ errorLabel(item.error_code) }}
+              </p>
+            </div>
+            <span
+              class="knowledge-list__state"
+              :data-status="item.status"
+              :title="'更新于 ' + timeLabel(item.updated_at)"
+            >{{ statusLabel(item.status) }}</span>
+            <details
+              v-if="item.can_manage"
+              class="knowledge-list__more"
+              @toggle="resetDeleteConfirmation($event, item.id)"
             >
-              <td
-                class="knowledge-list__row-title"
-                role="cell"
+              <summary :aria-label="'更多操作：' + item.name">
+                更多
+              </summary>
+              <button
+                type="button"
+                :disabled="!!rowBusy"
+                @click="remove(item)"
               >
-                <div class="knowledge-list__item">
-                  <span
-                    class="knowledge-list__folder"
-                    aria-hidden="true"
-                  />
-                  <RouterLink
-                    class="knowledge-list__name"
-                    :to="'/knowledge/' + item.id"
-                  >
-                    {{ item.name }}
-                  </RouterLink>
-                  <small v-if="item.description">{{ item.description }}</small>
-                </div>
-              </td>
-              <td role="cell">
-                <span class="knowledge-list__scope">{{ item.visibility === 'workspace' ? '空间知识库' : '私有知识库' }}</span>
-              </td>
-              <td role="cell">
-                <span
-                  class="knowledge-list__state"
-                  :data-status="item.status"
-                >{{ statusLabel(item.status) }}</span>
-                <small v-if="item.error_code">{{ errorLabel(item.error_code) }}</small>
-              </td>
-              <td
-                class="knowledge-list__count"
-                role="cell"
-              >
-                <span
-                  class="knowledge-list__mobile-label"
-                  aria-hidden="true"
-                >文档</span>{{ item.document_count }}
-              </td>
-              <td
-                class="knowledge-list__count"
-                role="cell"
-              >
-                <span
-                  class="knowledge-list__mobile-label"
-                  aria-hidden="true"
-                >分块</span>{{ item.chunk_count }}
-              </td>
-              <td
-                class="knowledge-list__updated"
-                role="cell"
-              >
-                <span
-                  class="knowledge-list__mobile-label"
-                  aria-hidden="true"
-                >更新于</span>{{ timeLabel(item.updated_at) }}
-              </td>
-              <td
-                class="knowledge-list__row-actions"
-                role="cell"
-                :class="{ 'knowledge-list__row-actions--empty': !item.can_manage }"
-              >
-                <details
-                  v-if="item.can_manage"
-                  class="knowledge-list__more"
-                  @toggle="resetDeleteConfirmation($event, item.id)"
-                >
-                  <summary :aria-label="'更多操作：' + item.name">
-                    更多
-                  </summary>
-                  <button
-                    type="button"
-                    :disabled="!!rowBusy"
-                    @click="remove(item)"
-                  >
-                    {{ confirmDelete === item.id ? '确认删除' : '删除' }}
-                  </button>
-                </details>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+                {{ confirmDelete === item.id ? '确认删除' : '删除' }}
+              </button>
+            </details>
+          </li>
+        </ul>
         <p
           v-if="!bases.length"
           class="knowledge-list__empty"
@@ -351,7 +282,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
 @use '../../styles/variables' as *;
 @use '../../styles/knowledge';
 .knowledge-list {
-  max-width: 1280px; margin: 0 auto; padding: 40px clamp(20px, 4vw, 56px) 70px;
+  @include page-frame;
   &__heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; h1 { @include page-title; margin-bottom: 6px; } }
   &__description, &__boundary { color: $log-muted; font-size: 13px; line-height: 1.65; }
   &__boundary { flex-basis: 100%; border-left: 2px solid $line; padding-left: 14px; }
@@ -373,20 +304,13 @@ onBeforeUnmount(() => { alive = false; revision++ })
     h2 { font-size: 16px; font-weight: 600; }
     span { border-radius: 5px; background: $knowledge-tint; color: $log-success; padding: 3px 7px; font-size: 12px; }
   }
-  &__table {
-    @include knowledge.table(13px 12px);
-    th:nth-child(1) { width: 29%; }
-    th:nth-child(2), th:nth-child(7) { width: 11%; }
-    th:nth-child(3) { width: 14%; }
-    th:nth-child(4), th:nth-child(5) { width: 8%; }
-    th:nth-child(6) { width: 19%; }
-  }
-  &__folder { display: none; }
-  &__name { color: $ink; font-size: 15px; font-weight: 600; text-underline-offset: 3px; &:hover { color: $green; } }
-  &__scope { color: $log-muted; }
+  &__rows { list-style: none; margin: 0; padding: 0 20px; }
+  &__row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; border-top: 1px solid $line; padding: 16px 0; }
+  &__identity { flex: 1 1 180px; overflow-wrap: anywhere; }
+  &__identity p { font-size: 13px; margin: 4px 0 0; color: $muted; }
+  &__name { color: $ink; text-decoration: none; font-weight: 650; &:hover { text-decoration: underline; } }
   &__state { @include knowledge.state; }
-  &__count, &__updated { font-variant-numeric: tabular-nums; }
-  &__mobile-label { display: none; }
+  &__parser summary { cursor: pointer; color: $green; font-size: 14px; }
   &__more {
     @include knowledge.disclosure;
     button { @include knowledge.row-action; margin-top: 6px; color: $log-error; }
@@ -396,46 +320,5 @@ onBeforeUnmount(() => { alive = false; revision++ })
   &__notice { background: $selection; color: $green; }
   &__empty { padding: 24px; color: $muted; font-size: 12px; }
 }
-@media (min-width: $knowledge-stack-width + 1px) {
-  .knowledge-list {
-    padding-top: 28px;
-    &__heading { @include knowledge.desktop-header; gap: 14px; }
-    &__description { font-size: 14px; }
-    &__boundary { border: 0; border-top: 1px solid $knowledge-divider; padding: 12px 0 0; }
-    &__primary { min-height: 44px; }
-    &__card { @include knowledge.desktop-surface; }
-    &__toolbar { padding: 15px 20px; }
-    &__catalog-title h2 { font-size: 18px; }
-    &__table {
-      @include knowledge.desktop-table;
-      th:first-child, td:first-child { padding-left: 20px; }
-      th:nth-child(4), th:nth-child(5), td:nth-child(4), td:nth-child(5) { text-align: right; }
-      th:nth-child(6), td:nth-child(6) { padding-left: 18px; }
-    }
-    &__item { position: relative; min-height: 38px; padding-left: 49px; }
-    &__folder {
-      @include knowledge.desktop-mark;
-      &::before { width: 18px; height: 12px; border-radius: 2px; transform: translateY(2px); }
-      &::after { content: ''; position: absolute; top: 11px; left: 10px; width: 8px; height: 4px; border: 1.5px solid currentColor; border-bottom: 0; border-radius: 2px 2px 0 0; }
-    }
-    &__name { text-decoration: none; &:hover, &:focus-visible { text-decoration: underline; } }
-    &__updated { color: $log-muted; }
-  }
-}
-@media (max-width: $knowledge-stack-width) {
-  .knowledge-list {
-    padding: 20px 16px 32px;
-    &__table { @include knowledge.stacked-table; }
-    &__table tbody tr { padding-top: 8px; }
-    &__row-title, &__updated, &__row-actions { grid-column: 1 / -1; }
-    &__name { display: flex; align-items: center; min-height: 44px; }
-    &__row-title small { margin-top: 0; }
-    &__row-actions--empty { display: none !important; }
-    &__mobile-label { display: inline; margin-right: 6px; color: $log-muted; }
-    &__fields { grid-template-columns: minmax(0, 1fr); }
-    &__heading { align-items: flex-start; flex-wrap: wrap; }
-    &__primary, &__toolbar button { min-height: 44px; }
-    &__toolbar { padding: 10px 14px; border-bottom: 1px solid $line; }
-  }
-}
+@media (max-width: 600px) { .knowledge-list__fields { grid-template-columns: 1fr; } }
 </style>

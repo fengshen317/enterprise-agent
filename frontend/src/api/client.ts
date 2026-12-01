@@ -1,9 +1,26 @@
+import { getSessionSlot } from './sessionSlot'
+
 const REQUEST_TIMEOUT_MS = 5000
 const HTTP_TIMEOUT_STATUS = 408
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
 let currentCsrf = ''
 let currentWorkspace = ''
+function securityHeaders(): Record<string, string> {
+  return {
+    'X-Session-Slot': getSessionSlot(),
+    ...(currentCsrf ? { 'X-CSRF-Token': currentCsrf } : {}),
+    ...(currentWorkspace ? { 'X-Workspace-ID': currentWorkspace } : {}),
+  }
+}
+
+export function scopedApiUrl(path: string, query = new URLSearchParams()): string {
+  // EventSource 和文件链接无法设置请求头，由后端按查询参数选择同一个 Cookie。
+  query.set('workspace_id', getWorkspaceId())
+  query.set('session_slot', getSessionSlot())
+  return `${API_BASE_URL}${path}?${query}`
+}
+
 export function setSecurityContext(csrf: string, workspace: string): void { currentCsrf = csrf; currentWorkspace = workspace }
 export function getWorkspaceId(): string { return currentWorkspace }
 export function notifyUnauthorized(): void { window.dispatchEvent(new Event('auth-expired')) }
@@ -19,7 +36,12 @@ export async function requestJson(path: string, init: RequestInit = {}, timeoutM
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const response = await fetch(API_BASE_URL + path, { ...init, credentials: 'include', signal: controller.signal, headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...(currentCsrf ? { 'X-CSRF-Token': currentCsrf } : {}), ...(currentWorkspace ? { 'X-Workspace-ID': currentWorkspace } : {}), ...init.headers } })
+    const response = await fetch(API_BASE_URL + path, {
+      ...init,
+      credentials: 'include',
+      signal: controller.signal,
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...securityHeaders(), ...init.headers },
+    })
     if (!response.ok) {
       if (response.status === 401 && !path.startsWith('/api/auth/')) notifyUnauthorized()
       // 只展示后端定义的公开错误，不直接回显代理页或服务器异常文本。
@@ -62,8 +84,7 @@ export async function requestForm(path: string, form: FormData): Promise<unknown
       signal: controller.signal,
       headers: {
         Accept: 'application/json',
-        ...(currentCsrf ? { 'X-CSRF-Token': currentCsrf } : {}),
-        ...(currentWorkspace ? { 'X-Workspace-ID': currentWorkspace } : {}),
+        ...securityHeaders(),
       },
     })
     if (!response.ok) {

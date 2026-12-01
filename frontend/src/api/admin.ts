@@ -13,8 +13,10 @@ function member(value: unknown): Member {
   if (!record(value) || !['user_id', 'username', 'display_name', 'user_status', 'joined_at', 'updated_at'].every(key => typeof value[key] === 'string') || !['admin', 'member'].includes(String(value.role)) || !['active', 'revoked'].includes(String(value.status))) return invalid()
   return value as unknown as Member
 }
-export async function listMembers(offset = 0, query = ''): Promise<MemberPage> {
-  const body = await requestJson('/api/admin/members?limit=20&offset=' + offset + '&q=' + encodeURIComponent(query))
+export async function listMembers(offset = 0, query = '', activeOnly = false, limit = 20): Promise<MemberPage> {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset), q: query })
+  if (activeOnly) params.set('active_only', 'true')
+  const body = await requestJson('/api/admin/members?' + params)
   if (!record(body) || !Array.isArray(body.items) || typeof body.total !== 'number' || typeof body.offset !== 'number' || typeof body.limit !== 'number') return invalid()
   return { items: body.items.map(member), total: body.total, offset: body.offset, limit: body.limit }
 }

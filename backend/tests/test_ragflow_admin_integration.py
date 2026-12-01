@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -10,6 +11,7 @@ from fastapi import FastAPI
 from app.api.ragflow_admin import BRIDGE_COOKIE, PROXY_PREFIX, portal_origin
 from app.core.config import Settings
 from app.core.errors import ApplicationError
+from tests.auth_helpers import TEST_PASSWORD
 from tests.test_chat_integration import ControlledProvider
 from tests.test_chat_integration import chat as chat
 
@@ -17,8 +19,9 @@ pytestmark = pytest.mark.integration
 NATIVE = "http://test:9443"
 
 
+@pytest.mark.parametrize("isolated_tab", [False, True])
 async def test_admin_gate_origin_csrf_and_logout(
-    chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider],
+    chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], isolated_tab: bool,
 ) -> None:
     """普通空间管理员不可进入，系统管理员仍须满足 CSRF、独立源和会话有效性。"""
     app, client, _ = chat
@@ -27,6 +30,13 @@ async def test_admin_gate_origin_csrf_and_logout(
     app.state.settings.ragflow_admin_public_url = NATIVE
     assert (await client.post("/api/admin/ragflow/open")).status_code == 403
     app.state.settings.system_admin_username = (await client.get("/api/auth/me")).json()["user"]["username"]
+    if isolated_tab:
+        client.headers["X-Session-Slot"] = uuid4().hex
+        signed_in = await client.post("/api/auth/login", json={
+            "username": app.state.settings.system_admin_username, "password": TEST_PASSWORD,
+        })
+        assert signed_in.status_code == 200
+        client.headers["X-CSRF-Token"] = signed_in.json()["csrf_token"]
     csrf = client.headers.pop("X-CSRF-Token")
     assert (await client.post("/api/admin/ragflow/open")).status_code == 403
     client.headers["X-CSRF-Token"] = csrf

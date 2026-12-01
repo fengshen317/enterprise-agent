@@ -19,7 +19,7 @@ from app.core.errors import ApplicationError
 from app.core.secret_files import cipher_for
 from app.models.config import IntegrationConfig
 from app.models.conversation import Run
-from app.schemas.model_profiles import ModelProfileDraft, ModelProfileFields, ModelProfileView
+from app.schemas.model_profiles import ModelProfileDraft, ModelProfileEdit, ModelProfileFields, ModelProfileView
 from app.services.accounts import MAX_MEMBER_PASSWORD_LENGTH, MIN_MEMBER_PASSWORD_LENGTH
 
 logger = logging.getLogger(__name__)
@@ -326,6 +326,61 @@ class ConfigService:
                 await self._write(session, stored, user_id)
         return self._profile_view(draft, profile_id, active=personal and make_default)
 
+    async def _edited_profile(
+        self, session: AsyncSession, profile_id: UUID, user_id: UUID, edit: ModelProfileEdit, *, personal: bool,
+    ) -> ModelProfileDraft:
+        """校验归属并仅在地址匹配时复用原凭据，避免将密钥发往其他供应商。"""
+        prefix = PERSONAL_PROFILE_PREFIX if personal else PROFILE_PREFIX
+        row = await session.get(IntegrationConfig, f"{prefix}{profile_id}", with_for_update=True)
+        if row is None or (personal and row.updated_by != user_id):
+            raise ApplicationError("MODEL_PROFILE_NOT_FOUND", "找不到这个模型配置", 404)
+        secret = edit.api_key
+        if secret is None:
+            previous = self._decode_profile(row, await self._cipher(create=False))
+            if previous.provider != edit.provider or previous.base_url.rstrip("/") != edit.base_url.rstrip("/"):
+                raise ApplicationError("MODEL_PROFILE_KEY_REQUIRED", "更换供应商或地址后请重新填写凭据", 422)
+            secret = previous.api_key
+        try:
+            return ModelProfileDraft.model_validate({**edit.model_dump(exclude={"make_default"}), "api_key": secret})
+        except ValidationError as exc:
+            raise ApplicationError("MODEL_PROFILE_INVALID", "请检查供应商、模型和凭据", 422) from exc
+
+    async def model_edit_preview(
+        self, profile_id: UUID, user_id: UUID, edit: ModelProfileEdit, *, personal: bool = False,
+    ) -> ModelProfileDraft:
+        """取得连接测试所需的配置，凭据仅在服务端使用。"""
+        async with self._lock, self._factory() as session:
+            return await self._edited_profile(session, profile_id, user_id, edit, personal=personal)
+
+    async def edit_model_profile(
+        self, profile_id: UUID, user_id: UUID, edit: ModelProfileEdit, *, personal: bool = False,
+        make_default: bool = False,
+    ) -> ModelProfileView:
+        """原地更新档案，已启用的部署配置与密文在同一事务中更新。"""
+        async with self._lock:
+            await self._ensure_loaded()
+            async with self._factory.begin() as session:
+                draft = await self._edited_profile(session, profile_id, user_id, edit, personal=personal)
+                values = self._normalize(draft.config_values(), set(MODEL_CONNECTION_KEYS))
+                candidate = self._validate(values, enforce_profile=True)
+                prefix = PERSONAL_PROFILE_PREFIX if personal else PROFILE_PREFIX
+                active_key = PERSONAL_ACTIVE_PREFIX + user_id.hex if personal else ACTIVE_PROFILE_KEY
+                selected = await session.get(IntegrationConfig, active_key, with_for_update=True)
+                active = selected is not None and selected.value == str(profile_id)
+                payload = {**draft.model_dump(exclude={"api_key"}), "api_key": draft.api_key.get_secret_value()}
+                cipher = await self._cipher(create=False)
+                encrypted = ENCRYPTED_PREFIX + cipher.encrypt(json.dumps(payload).encode()).decode()
+                stored = {f"{prefix}{profile_id}": encrypted}
+                if personal and make_default:
+                    stored[active_key] = str(profile_id)
+                    active = True
+                elif not personal and active:
+                    stored.update(await self._stored_config(values))
+                await self._write(session, stored, user_id)
+            if not personal and active:
+                self._apply(candidate, values)
+        return self._profile_view(draft, profile_id, active)
+
     async def activate_model_profile(self, profile_id: UUID, user_id: UUID, *, personal: bool = False) -> None:
         """原子更新默认模型及其凭据，事务提交后切换后续调用。"""
         async with self._lock:
@@ -357,25 +412,39 @@ class ConfigService:
         async with self._lock:
             await self._ensure_loaded()
             settings = self._settings
-            # 展示使用统一字段模型，避免成员接口读取部署凭据。
+            name = settings.active_llm_model
+            async with self._factory() as session:
+                active = await session.get(IntegrationConfig, ACTIVE_PROFILE_KEY)
+                if active is not None:
+                    row = await session.get(IntegrationConfig, PROFILE_PREFIX + active.value)
+                    if row is not None:
+                        name = self._decode_profile(row, await self._cipher(create=False)).name
+            # 仅对成员展示名称和模型标识，部署端点及凭据留在服务端。
             return ModelProfileFields(
-                name=settings.active_llm_model,
+                name=name,
                 provider=settings.llm_provider,
                 model_id=settings.active_llm_model,
                 vision_model_id=settings.llm_vision_model if settings.llm_provider == "openai_compatible" else "",
             )
 
-    async def settings_for_user(self, user_id: UUID, *, base: Settings | None = None) -> Settings:
+    async def settings_for_user(
+        self, user_id: UUID, *, base: Settings | None = None, model: UUID | Literal["shared"] | None = None,
+    ) -> Settings:
         """返回当前账号的独立配置快照，个人配置读取失败直接报错。"""
         async with self._lock:
             await self._ensure_loaded()
             async with self._factory() as session:
-                active = await session.get(IntegrationConfig, PERSONAL_ACTIVE_PREFIX + user_id.hex)
-                if active is None:
+                if model == "shared":
                     return (base or self._settings).model_copy(deep=True)
-                row = await session.get(IntegrationConfig, PERSONAL_PROFILE_PREFIX + active.value)
+                selected = str(model) if model else None
+                if selected is None:
+                    active = await session.get(IntegrationConfig, PERSONAL_ACTIVE_PREFIX + user_id.hex)
+                    if active is None:
+                        return (base or self._settings).model_copy(deep=True)
+                    selected = active.value
+                row = await session.get(IntegrationConfig, PERSONAL_PROFILE_PREFIX + selected)
                 if row is None or row.updated_by != user_id:
-                    raise ApplicationError("MODEL_PROFILE_UNAVAILABLE", "个人默认模型不可用，请重新选择", 503)
+                    raise ApplicationError("MODEL_PROFILE_UNAVAILABLE", "个人模型不可用，请重新选择", 503)
             draft = self._decode_profile(row, await self._cipher(create=False))
             return self._validate(draft.config_values(), enforce_profile=True, base=base)
 

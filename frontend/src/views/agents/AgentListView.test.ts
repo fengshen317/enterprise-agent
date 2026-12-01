@@ -30,6 +30,7 @@ function setup() {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
+      { path: '/chat', component: { template: '<div />' } },
       { path: '/agents', component: AgentListView },
       { path: '/agents/new', component: { template: '<div>新建</div>' } },
       { path: '/agents/:agentId', component: { template: '<div>编辑</div>' } },

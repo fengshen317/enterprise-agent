@@ -74,7 +74,7 @@ it('会话过期与网络故障分别处理', async () => {
   vi.mocked(api.getSession).mockRejectedValue(new ApiError('服务不可用', 503))
   await expect(auth.restore()).rejects.toThrow('服务不可用')
 })
-it('改密校验失败时保留会话，成功后清理会话并通知其他标签页', async () => {
+it('改密校验失败时保留会话，成功后清理当前标签页的会话', async () => {
   const auth = useAuthStore()
   vi.mocked(api.getSession).mockResolvedValue({ ...session, must_change_password: true })
   vi.mocked(api.changePassword).mockRejectedValueOnce(new ApiError('当前密码不正确', 422)).mockResolvedValueOnce()
@@ -84,6 +84,6 @@ it('改密校验失败时保留会话，成功后清理会话并通知其他标�
   await auth.changePassword('initial-password', 'private-password')
   expect(auth.session).toBeNull()
   expect(getWorkspaceId()).toBe('')
-  expect(localStorage.getItem('ea-auth-event')).toBeTruthy()
+  expect(localStorage.getItem('ea-auth-event')).toBeNull()
   expect(JSON.stringify(localStorage)).not.toContain('private-password')
 })

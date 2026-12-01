@@ -8,9 +8,8 @@ from uuid import UUID
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 
-from app.api.auth import ScopeDependency, auth_service
+from app.api.auth import ScopeDependency, auth_service, request_session_token
 from app.core.errors import ApplicationError
-from app.core.security import COOKIE_NAME
 from app.schemas.task import (
     PlanConfirm,
     PlanDraft,
@@ -195,7 +194,7 @@ async def events(
         previous, cursor, polls = "", after_sequence, 0
         while not await request.is_disconnected():
             try:
-                identity = await auth_service(request).authenticate(request.cookies.get(COOKIE_NAME, ""))
+                identity = await auth_service(request).authenticate(request_session_token(request))
                 fresh = await auth_service(request).scope(identity, scope.workspace_id)
                 value = await executor.store.get(fresh, task_id)
             except ApplicationError:

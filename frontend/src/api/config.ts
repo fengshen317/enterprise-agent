@@ -35,6 +35,8 @@ export interface ModelProfileDraft extends ModelProfileFields {
   api_key: string
 }
 
+export type ModelProfileEdit = ModelProfileFields & { api_key?: string }
+
 export interface ModelProfile extends ModelProfileFields {
   id: string
   active: boolean
@@ -132,6 +134,18 @@ export async function addModelProfile(profile: ModelProfileDraft): Promise<Model
   return parseProfile(await requestJson('/api/admin/model-profiles', {
     method: 'POST', body: JSON.stringify(profile),
   }))
+}
+
+export async function editModelProfile(id: string, profile: ModelProfileEdit): Promise<ModelProfile> {
+  return parseProfile(await requestJson('/api/admin/model-profiles/' + encodeURIComponent(id), {
+    method: 'PUT', body: JSON.stringify(profile),
+  }))
+}
+
+export async function testEditedModelProfile(id: string, profile: ModelProfileEdit): Promise<ConfigCheck[]> {
+  return parseChecks(await requestJson('/api/admin/model-profiles/' + encodeURIComponent(id) + '/test', {
+    method: 'POST', body: JSON.stringify(profile),
+  }, CONFIG_TEST_TIMEOUT_MS))
 }
 
 export async function testModelProfile(profile: ModelProfileDraft): Promise<ConfigCheck[]> {

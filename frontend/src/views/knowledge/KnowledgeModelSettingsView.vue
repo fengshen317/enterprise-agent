@@ -106,7 +106,7 @@ onMounted(() => { void refresh(); void refreshText() })
         <h1 id="knowledge-model-title">
           知识库模型
         </h1>
-        <p>管理向量检索模型和解析时用于关键词、问题提取的文本模型。</p>
+        <p>为新建知识库选择用于索引和检索的向量模型。</p>
       </div>
       <RouterLink
         to="/knowledge"
@@ -114,53 +114,6 @@ onMounted(() => { void refresh(); void refreshText() })
       >进入知识库 <span aria-hidden="true">↗</span></RouterLink>
     </header>
 
-    <section
-      class="knowledge-model__text"
-      aria-labelledby="text-model-title"
-    >
-      <h2 id="text-model-title">
-        解析辅助文本模型
-      </h2>
-      <p>自动提取关键词、生成问题需要文本模型。验证后使用工作台当前默认模型及已保存的凭据。</p>
-      <p
-        v-if="textLoading"
-        role="status"
-      >
-        正在读取解析辅助模型…
-      </p>
-      <p v-else-if="textStatus?.model">
-        已启用：{{ textStatus.model.name }}（{{ textStatus.model.provider }}）
-      </p>
-      <p v-else>
-        尚未启用解析辅助文本模型。
-      </p>
-      <p
-        v-if="textError"
-        class="knowledge-model__error"
-        role="alert"
-      >
-        {{ textError }}
-      </p>
-      <p
-        v-if="textNotice"
-        class="knowledge-model__success"
-        role="status"
-      >
-        {{ textNotice }}
-      </p>
-      <button
-        class="knowledge-model__submit"
-        type="button"
-        :disabled="textSaving || textLoading || textStatus?.state === 'not_connected'"
-        @click="configureText"
-      >
-        {{ textSaving ? '正在验证文本模型…' : '验证并使用工作台默认模型' }}
-      </button>
-      <RouterLink
-        to="/admin/ragflow"
-        class="knowledge-model__link"
-      >RAGFlow 管理后台与访问说明 ↗</RouterLink>
-    </section>
     <div class="knowledge-model__layout">
       <aside
         class="knowledge-model__current"
@@ -316,6 +269,53 @@ onMounted(() => { void refresh(); void refreshText() })
         </button>
       </form>
     </div>
+    <section
+      class="knowledge-model__text"
+      aria-labelledby="text-model-title"
+    >
+      <h2 id="text-model-title">
+        解析辅助文本模型
+      </h2>
+      <p>自动提取关键词、生成问题需要文本模型。验证后使用工作台当前默认模型及已保存的凭据。</p>
+      <p
+        v-if="textLoading"
+        role="status"
+      >
+        正在读取解析辅助模型…
+      </p>
+      <p v-else-if="textStatus?.model">
+        已启用：{{ textStatus.model.name }}（{{ textStatus.model.provider }}）
+      </p>
+      <p v-else>
+        尚未启用解析辅助文本模型。
+      </p>
+      <p
+        v-if="textError"
+        class="knowledge-model__error"
+        role="alert"
+      >
+        {{ textError }}
+      </p>
+      <p
+        v-if="textNotice"
+        class="knowledge-model__success"
+        role="status"
+      >
+        {{ textNotice }}
+      </p>
+      <button
+        class="knowledge-model__submit"
+        type="button"
+        :disabled="textSaving || textLoading || textStatus?.state === 'not_connected'"
+        @click="configureText"
+      >
+        {{ textSaving ? '正在验证文本模型…' : '验证并使用工作台默认模型' }}
+      </button>
+      <RouterLink
+        to="/admin/ragflow"
+        class="knowledge-model__link"
+      >RAGFlow 管理后台与访问说明 ↗</RouterLink>
+    </section>
   </section>
 </template>
 
@@ -350,7 +350,7 @@ onMounted(() => { void refresh(); void refreshText() })
   }
   &__text {
     padding: 1.4rem;
-    margin-bottom: 1rem;
+    margin-top: 1rem;
     border: 1px solid $line;
     border-radius: $panel-radius;
     background: $surface;

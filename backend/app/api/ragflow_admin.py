@@ -11,10 +11,9 @@ import httpx
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import HTMLResponse, StreamingResponse
 
-from app.api.auth import SystemAdminDependency, auth_service
+from app.api.auth import SystemAdminDependency, auth_service, request_session_token
 from app.core.config import MANAGED_RAGFLOW_URL, Settings
 from app.core.errors import ApplicationError
-from app.core.security import COOKIE_NAME
 
 router = APIRouter(prefix="/api/admin/ragflow", tags=["RAGFlow 后台"])
 PROXY_PREFIX = b"/api/admin/ragflow/proxy"
@@ -56,7 +55,7 @@ async def open_admin(request: Request, response: Response, identity: SystemAdmin
     settings = request.app.state.settings
     origin = portal_origin(settings)
     response.set_cookie(
-        bridge_cookie(settings), request.cookies[COOKIE_NAME], path="/", httponly=True, samesite="strict",
+        bridge_cookie(settings), request_session_token(request), path="/", httponly=True, samesite="strict",
         secure=settings.auth_cookie_secure or settings.environment == "production",
         max_age=max(1, int((identity.expires_at - datetime.now(UTC)).total_seconds())),
     )

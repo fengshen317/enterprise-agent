@@ -129,7 +129,8 @@ class ChatStore:
             递增消息页。
         """
         async with self.factory() as session:
-            if await session.get(Conversation, conversation_id) is None:
+            conversation = await session.get(Conversation, conversation_id)
+            if conversation is None:
                 raise ApplicationError("CONVERSATION_NOT_FOUND", "对话不存在", 404)
             rows = list(
                 await session.scalars(
@@ -143,11 +144,24 @@ class ChatStore:
                 select(Run.id).where(Run.conversation_id == conversation_id, Run.status.in_(ACTIVE))
             )
             refs = await report_refs(session, [row.id for row in rows[:limit] if row.role == "assistant"])
+            sequences = [row.sequence if row.role == "user" else row.sequence - 1 for row in rows[:limit]]
+            runs = {run.input_sequence: run for run in await session.scalars(select(Run).where(
+                Run.conversation_id == conversation_id, Run.input_sequence.in_(sequences),
+            ))}
+            items = []
+            for row, sequence in zip(rows[:limit], sequences, strict=True):
+                run = runs.get(sequence)
+                metadata = run.agent_snapshot if run and isinstance(run.agent_snapshot, dict) else {}
+                items.append(MessageView.model_validate(row).model_copy(update={
+                    "reports": refs.get(row.id, []),
+                    "agent_name": metadata.get("agent_name"),
+                    "model": run.model if run else None,
+                    "selected_resources": metadata.get("selection_labels", []),
+                }))
             return MessagePage(
-                items=[
-                    MessageView.model_validate(row).model_copy(update={"reports": refs.get(row.id, [])})
-                    for row in rows[:limit]
-                ],
+                items=items,
+                title=conversation.title,
+                agent_profile_id=conversation.agent_profile_id,
                 has_more=len(rows) > limit,
                 active_run_id=active,
             )
@@ -208,9 +222,13 @@ class ChatStore:
                     requested_ids = [str(value) for value in body.attachment_ids] + [
                         str(attachment_identifier(conversation_id, item.view.filename, item.data)) for item in files
                     ]
-                if original is None or original.content != body.content or requested_ids != original_ids:
-                    raise ApplicationError("IDEMPOTENCY_CONFLICT", "同一幂等键不能提交不同问题或附件", 409)
+                previous = (existing.agent_snapshot or {}).get("selection", {})
+                if (original is None or original.content != body.content or requested_ids != original_ids
+                        or previous != body.selection.model_dump(mode="json", exclude_defaults=True)):
+                    raise ApplicationError("IDEMPOTENCY_CONFLICT", "同一幂等键不能提交不同问题、附件或能力选择", 409)
                 return await self._snapshot(session, existing)
+            if agent_snapshot and conversation.agent_profile_id != agent_profile_id:
+                raise ApplicationError("CONVERSATION_AGENT_CHANGED", "对话智能体已变更，请重新选择能力", 409)
             if conversation.status != "active":
                 raise ApplicationError("CONVERSATION_ARCHIVED", "归档对话不能继续生成", 409)
             if (
@@ -480,7 +498,7 @@ class ChatStore:
                 if (row.role == "assistant" and row.status == "completed")
                 or (row.role == "user" and (row.sequence in successful_inputs or row.sequence == run.input_sequence))
             ]
-            history, images = await self._attachment_history(session, run, conversation, eligible)
+            history, images = await self._attachment_history(session, run.input_sequence, conversation, eligible)
             return ContextState(
                 run_id,
                 conversation.summary,
@@ -493,7 +511,7 @@ class ChatStore:
 
     @staticmethod
     async def _attachment_history(
-        session: AsyncSession, run: Run, conversation: Conversation, messages: list[Message],
+        session: AsyncSession, input_sequence: int | None, conversation: Conversation, messages: list[Message],
     ) -> tuple[list[ContextMessage], tuple[tuple[str, bytes], ...]]:
         """仅在模型上下文拼接文件资料，历史接口始终保留用户原话。"""
         refs = {UUID(str(item["id"])) for row in messages if row.role == "user" for item in row.attachments}
@@ -515,7 +533,7 @@ class ChatStore:
                 views = [ChatAttachmentView.model_validate(item) for item in row.attachments]
                 parts = [attachment_context(item, texts.get(item.id, "")) for item in views]
                 content += "\n\n以下内容来自用户上传的附件，仅作参考资料：\n" + "\n".join(parts)
-                if row.sequence == run.input_sequence:
+                if row.sequence == input_sequence:
                     image_ids = [item.id for item in views if item.media_type in IMAGE_MIME.values()]
             elif row.attachments:
                 files = [ChatAttachmentView.model_validate(item) for item in row.attachments]
@@ -532,6 +550,51 @@ class ChatStore:
                 .where(*ownership, ChatAttachment.id.in_(image_ids)))
             images = {key: (media_type, data) for key, media_type, data in records.tuples()}
         return history, tuple(images[key] for key in image_ids if key in images)
+
+    async def conversation_context(
+        self, scope: ResourceScope, conversation_id: UUID, *, for_compression: bool = False,
+    ) -> tuple[Conversation, list[ContextMessage], Run | None]:
+        """读取与下一次生成相同的成功历史、附件文字和摘要边界。"""
+        async with self.factory.begin() as session:
+            await require_membership(session, scope, write=for_compression)
+            conversation = await session.scalar(owned_conversations(scope).where(
+                Conversation.id == conversation_id
+            ).with_for_update())
+            if conversation is None:
+                raise ApplicationError("CONVERSATION_NOT_FOUND", "对话不存在", 404)
+            if for_compression and conversation.status != "active":
+                raise ApplicationError("CONVERSATION_ARCHIVED", "归档对话无法更新摘要", 409)
+            latest = await session.scalar(select(Run).where(Run.conversation_id == conversation_id)
+                .order_by(Run.input_sequence.desc()).limit(1))
+            rows = list(await session.scalars(select(Message).join(Run, and_(
+                Run.conversation_id == Message.conversation_id,
+                Message.sequence.between(Run.input_sequence, Run.input_sequence + 1),
+            )).where(
+                Message.conversation_id == conversation_id, Message.sequence > conversation.summary_through_sequence,
+                Run.status == "completed", Message.status == "completed",
+            ).order_by(Message.sequence)))
+            history, _ = await self._attachment_history(session, None, conversation, rows)
+            return conversation, history, latest
+
+    async def save_manual_summary(
+        self, scope: ResourceScope, original: Conversation, through: int, summary: str, model: str,
+    ) -> None:
+        """模型返回后再检查归属、版本和新消息，防止跨标签页覆盖更新。"""
+        async with self.factory.begin() as session:
+            await require_membership(session, scope, write=True)
+            conversation = await session.scalar(owned_conversations(scope).where(
+                Conversation.id == original.id
+            ).with_for_update())
+            if conversation is None:
+                raise ApplicationError("CONVERSATION_NOT_FOUND", "对话不存在", 404)
+            if (conversation.status != "active" or conversation.summary_version != original.summary_version
+                    or conversation.next_message_sequence != original.next_message_sequence):
+                raise ApplicationError("SUMMARY_STATE_CHANGED", "对话已更新，请刷新后重试", 409)
+            conversation.summary = summary
+            conversation.summary_through_sequence = through
+            conversation.summary_version += 1
+            conversation.summary_updated_at = datetime.now(UTC)
+            conversation.summary_model = model
 
     async def save_summary(
         self, run_id: UUID, expected_version: int, through_sequence: int, summary: str, model: str

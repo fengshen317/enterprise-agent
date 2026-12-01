@@ -69,6 +69,35 @@ def summary_batches(history: ChatHistory, budget: int) -> Iterator[ChatHistory]:
         yield batch
 
 
+async def summarize_history(
+    provider: StreamProvider, settings: Settings, previous: str, messages: ChatHistory,
+) -> str:
+    """分批完整归并历史，仅在所有批次成功后返回可持久化的摘要。
+
+    Args:
+        provider: 已按本轮身份配置的模型。
+        settings: 批次大小与输出预算。
+        previous: 之前的累积摘要。
+        messages: 此次新增的完整历史。
+
+    Returns:
+        合并后的摘要正文。
+    """
+    maximum = min(settings.context_summary_characters, settings.model_context_characters // 5)
+    summary = previous
+    try:
+        for batch in summary_batches(messages, settings.context_summary_batch_characters):
+            summary = (await provider.summarize(summary, batch, maximum)).strip()
+            if not summary or len(summary) > maximum:
+                raise ApplicationError("INVALID_SUMMARY", "摘要为空或超过长度限制", 502)
+    except TimeoutError:
+        raise
+    except Exception as exc:
+        logger.warning("context_compression_failed", extra={"error_type": type(exc).__name__})
+        raise ApplicationError("CONTEXT_COMPRESSION_FAILED", "对话摘要生成失败，请重试", 502) from exc
+    return summary
+
+
 class ContextBuilder:
     """复用旧摘要，仅压缩游标之后的已完成问答。"""
 
@@ -130,19 +159,7 @@ class ContextBuilder:
             cut += 2
         if cut == 0:
             return assemble_history(state.summary, messages)
-        summary = state.summary
-        try:
-            for batch in summary_batches(messages[:cut], self.settings.context_summary_batch_characters):
-                summary = (await self.provider.summarize(summary, batch, maximum)).strip()
-                if not summary or len(summary) > maximum:
-                    raise ApplicationError("INVALID_SUMMARY", "摘要为空或超过长度限制", 502)
-        except TimeoutError as exc:
-            raise exc
-        except Exception as exc:
-            logger.warning(
-                "context_compression_failed", extra={"run_id": str(state.run_id), "error_type": type(exc).__name__}
-            )
-            raise ApplicationError("CONTEXT_COMPRESSION_FAILED", "对话摘要生成失败，请重试", 502) from exc
+        summary = await summarize_history(self.provider, self.settings, state.summary, messages[:cut])
         result = assemble_history(summary, messages[cut:])
         if sum(len(text) for _, text in result) > self.settings.model_context_characters:
             raise ApplicationError("CONTEXT_TOO_LONG", "摘要与当前问题仍超过上下文限制，请缩短问题或新建对话", 422)

@@ -21,15 +21,10 @@ MAX_TERMS = 6
 
 
 def owned_attachments(scope: ResourceScope) -> Select[tuple[ChatAttachment]]:
-    """聊天读取与分析仍可访问本人附件，不受个人材料来源筛选影响。"""
+    """所有材料入口使用相同的空间与本人归属条件。"""
     return select(ChatAttachment).where(
         ChatAttachment.workspace_id == scope.workspace_id, ChatAttachment.owner_user_id == scope.user_id,
     )
-
-
-def personal_materials(scope: ResourceScope) -> Select[tuple[ChatAttachment]]:
-    """个人材料只接受序列生成的文件，统一约束列表、检索与直接读取。"""
-    return owned_attachments(scope).where(ChatAttachment.origin == "generated")
 
 
 def material_namespace(scope: ResourceScope) -> UUID:
@@ -55,7 +50,7 @@ def material_view(row: ChatAttachment, keywords: tuple[str, ...] = ()) -> Materi
         excerpt = row.extracted_text[start:start + EXCERPT_LENGTH].strip()
     return MaterialView(
         **attachment_view(row).model_dump(), created_at=row.created_at,
-        source_conversation_id=row.conversation_id, excerpt=excerpt,
+        source_conversation_id=row.conversation_id, excerpt=excerpt, origin=row.origin,
     )
 
 
@@ -90,12 +85,19 @@ class MaterialStore:
             raise ApplicationError("CHAT_ATTACHMENTS_TOO_LARGE", "本次附件合计最多 16 MB", 413)
         return [rows[key] for key in ids]
 
+    async def upload(self, scope: ResourceScope, files: list[PreparedAttachment]) -> list[MaterialView]:
+        """直接归档材料，归档不需要创建对话或运行。"""
+        async with self.factory.begin() as session:
+            await require_membership(session, scope, write=True)
+            rows = await self.persist(session, scope, [item.view.id for item in files], files)
+            return [material_view(row) for row in rows]
+
     async def listing(self, scope: ResourceScope, query: str, offset: int, limit: int) -> MaterialPage:
         """以文件名和提取的文字做关键词匹配；空查询返回最近材料。"""
         if "\x00" in query:
             raise ApplicationError("INVALID_MATERIAL_QUERY", "检索词包含无效字符", 422)
         words = tuple(dict.fromkeys(query.lower().split()[:MAX_TERMS]))
-        statement = personal_materials(scope).options(defer(ChatAttachment.data))
+        statement = owned_attachments(scope).options(defer(ChatAttachment.data))
         if words:
             filename = func.lower(ChatAttachment.filename)
             body = func.lower(ChatAttachment.extracted_text)
@@ -115,7 +117,7 @@ class MaterialStore:
         """按标识读取本人材料，缺失和越权均返回不存在。"""
         async with self.factory() as session:
             await require_membership(session, scope)
-            query = personal_materials(scope).where(ChatAttachment.id == material_id)
+            query = owned_attachments(scope).where(ChatAttachment.id == material_id)
             row = await session.scalar(query if original else query.options(defer(ChatAttachment.data)))
             if row is None:
                 raise ApplicationError("MATERIAL_NOT_FOUND", "未找到个人材料", 404)

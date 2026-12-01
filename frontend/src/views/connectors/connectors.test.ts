@@ -132,7 +132,8 @@ it('管理员勾选预置信源并保留自定义订阅', async () => {
 it('连接器页通过提醒参数打开对应抽屉并显示健康时间', async () => {
   const router = createRouter({
     history: createMemoryHistory(),
-    routes: [{ path: '/connectors', component: ConnectorsView }, { path: '/capabilities', component: { template: '<div />' } }],
+    routes: [{ path: '/connectors', component: ConnectorsView }, { path: '/capabilities', component: { template: '<div />' } },
+      { path: '/admin/plugins', component: { template: '<div />' } }],
   })
   await router.push('/connectors?connector=test')
   const wrapper = mount(ConnectorsView, { global: { plugins: [router] } })
@@ -149,7 +150,7 @@ it('连接器页通过提醒参数打开对应抽屉并显示健康时间', asyn
   wrapper.unmount()
 })
 
-it('已开放的 QQ 邮箱允许成员绑定、去问答和从我的插件解绑', async () => {
+it('已开放的 QQ 邮箱允许成员绑定、去问答和从详情解绑', async () => {
   signIn('member')
   const candidate: api.BuiltinConnector = {
     key: 'qq_mail', kind: 'api', name: 'QQ 邮箱', description: '阅读收件箱', icon: '✉',
@@ -161,7 +162,7 @@ it('已开放的 QQ 邮箱允许成员绑定、去问答和从我的插件解绑
     fields: [{ key: 'email', label: 'QQ 邮箱地址', secret: false }, { key: 'auth_code', label: 'IMAP 授权码', secret: true }],
   }
   vi.mocked(api.listBuiltinConnectors).mockResolvedValue([candidate])
-  vi.mocked(api.listConnectors).mockResolvedValue([connector, mail])
+  vi.mocked(api.listConnectors).mockResolvedValue([connector, mail, { ...mail, key: 'disabled', enabled: false }])
   vi.mocked(api.getConnector).mockResolvedValue({ ...detail, ...mail, personal_account: account })
   vi.mocked(api.savePersonalAccount).mockResolvedValue({ ...account, bound: true })
   vi.mocked(api.removePersonalAccount).mockResolvedValue(account)
@@ -176,6 +177,8 @@ it('已开放的 QQ 邮箱允许成员绑定、去问答和从我的插件解绑
   await router.push('/plugins')
   const wrapper = mount(ConnectorsView, { global: { plugins: [router] } })
   await flushPromises()
+  expect(api.listBuiltinConnectors).not.toHaveBeenCalled()
+  expect(wrapper.find('[data-connector="disabled"]').exists()).toBe(false)
   expect(wrapper.findAll('.connectors__card')).toHaveLength(2)
   await wrapper.get('input[type="search"]').setValue('邮箱')
   expect(wrapper.findAll('.connectors__card')).toHaveLength(1)
@@ -188,20 +191,46 @@ it('已开放的 QQ 邮箱允许成员绑定、去问答和从我的插件解绑
   expect(api.savePersonalAccount).toHaveBeenCalledExactlyOnceWith('qq_mail', { email: 'sample@example.com', auth_code: 'sample-code' })
   expect(api.installConnector).not.toHaveBeenCalled()
   expect(api.setConnectorEnabled).not.toHaveBeenCalled()
-  expect(wrapper.get('.connector-dialog__footer a').attributes('href')).toBe('/chat?plugin=qq_mail')
+  expect(wrapper.get('.connector-dialog__overview a').attributes('href')).toContain('/chat?plugin=qq_mail&prompt=')
   await wrapper.get('.connector-dialog__close').trigger('click')
-  await wrapper.findAll('.connectors__filters button')[1]!.trigger('click')
-  expect(wrapper.get('[data-connector="qq_mail"]').text()).toContain('已绑定')
+  expect(wrapper.text()).not.toContain('我的连接器')
+  expect(wrapper.find('[data-connector="qq_mail"] .connectors__action').exists()).toBe(false)
+  expect(wrapper.get('[data-connector="qq_mail"] .connectors__dot').attributes('aria-label')).toContain('已连接')
   vi.mocked(api.getConnector).mockResolvedValue({ ...detail, ...mail, personal_account: { ...account, bound: true } })
-  await wrapper.get('[aria-label="查看QQ 邮箱"]').trigger('click')
+  await wrapper.get('[aria-label="QQ 邮箱已连接，查看详情"]').trigger('click')
   await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '管理我的账号')!.trigger('click')
   const unbind = wrapper.findAll('.personal-account__actions button').find(button => button.text() === '解除绑定')
   await unbind!.trigger('click')
   expect(api.removePersonalAccount).not.toHaveBeenCalled()
   await wrapper.get('.personal-account__button--danger').trigger('click')
   await flushPromises()
   expect(api.removePersonalAccount).toHaveBeenCalledWith('qq_mail')
-  expect(wrapper.find('[data-connector="qq_mail"]').exists()).toBe(false)
+  expect(wrapper.get('[data-connector="qq_mail"] .connectors__action').text()).toBe('＋')
+  expect(wrapper.find('[data-connector="qq_mail"] .connectors__dot').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('共享连接器须健康检查确认，绿点打开详情，示例跳转只携带草稿', async () => {
+  signIn('member')
+  const ready = { ...connector, name: '研发检索', status: 'connected' as const, auth_status: 'not_required' as const,
+    auth_action: null, last_error_code: null, last_error: null }
+  vi.mocked(api.listConnectors).mockResolvedValue([ready, { ...ready, key: 'unknown', last_checked_at: null }])
+  vi.mocked(api.getConnector).mockResolvedValue({ ...detail, ...ready })
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/connectors', component: ConnectorsView }, { path: '/capabilities', component: { template: '<div />' } },
+    { path: '/chat', component: { template: '<div />' } },
+  ] })
+  await router.push('/connectors')
+  const wrapper = mount(ConnectorsView, { global: { plugins: [router] } })
+  await flushPromises()
+  expect(wrapper.findAll('.connectors__dot')).toHaveLength(1)
+  expect(wrapper.get('[data-connector="unknown"]').find('.connectors__ask').exists()).toBe(false)
+  await wrapper.get('.connectors__dot').trigger('click')
+  await flushPromises()
+  await wrapper.get('.connector-dialog__question a').trigger('click')
+  await flushPromises()
+  expect(router.currentRoute.value.query).toEqual({ plugin: 'test', prompt: '请介绍研发检索提供的工具及其用法' })
   wrapper.unmount()
 })
 
@@ -427,7 +456,7 @@ it.each(['tmeet', 'yangjibao'])('普通成员可以为 %s 扫码，完成后只�
   const personal = { ...detail, key, name: key, personal_account: account, auth_action: null, auth_status: 'unknown' as const }
   vi.mocked(api.getConnector).mockResolvedValue(personal)
   vi.mocked(api.authenticateConnector).mockResolvedValue(pending)
-  const wrapper = mount(ConnectorConfigDialog, { props: { connectorKey: key, memberMode: true } })
+  const wrapper = mount(ConnectorConfigDialog, { props: { connectorKey: key, memberMode: true }, global: { stubs: { RouterLink: true } } })
   await flushPromises()
   expect(wrapper.text()).toContain('我的账号')
   expect(wrapper.text()).toContain('账号和数据仅供本人')

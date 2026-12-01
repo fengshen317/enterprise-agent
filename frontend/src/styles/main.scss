@@ -11,46 +11,60 @@ button:disabled { opacity: .65; cursor: not-allowed; }
 a { color: $green; }
 h1, h2, h3, p { margin: 0; }
 
+
 .workspace {
   display: grid;
   grid-template-columns: $sidebar-width minmax(0, 1fr);
   min-height: 100dvh;
 
   &__sidebar {
-    display: flex;
-    flex-direction: column;
-    padding: 21px 14px 15px;
-    border-right: 1px solid $line;
-    background: $sidebar;
+    position: sticky; top: 0; display: flex; flex-direction: column;
+    height: 100dvh; overflow-y: auto; padding: 30px 17px 16px;
+    background: $rail; color: $rail-text;
+    :focus-visible { outline-color: $rail-focus; }
   }
-  &__top { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-inline: 4px; }
-  &__navigation, &__links { display: flex; flex-direction: column; }
-  &__navigation { flex: 1; }
-  &__links { gap: 3px; }
-  &__menu-toggle { display: none; }
-  &__skip {
-    position: fixed; z-index: 20; top: 12px; left: 12px; padding: 12px; border-radius: $control-radius;
-    background: $surface; color: $ink; transform: translateY(-160%);
-    &:focus { transform: none; }
-  }
-  &__brand { display: flex; align-items: center; gap: 9px; font-size: 17px; font-weight: 750; white-space: nowrap; }
-  &__mark {
-    display: grid; place-items: center; flex: none; width: 32px; height: 32px;
-    border-radius: 8px; color: $on-green; background: $green; line-height: 1;
-  }
-  &__space { margin: 17px 0 14px; padding: 10px 4px; border-block: 1px solid $line; font-size: 12px; }
-  &__label { padding: 6px 10px 5px; color: $muted; font-size: 11px; }
+  &__brand { display: flex; align-items: center; gap: 12px; padding-inline: 12px; color: white; text-decoration: none; font-weight: 700; font-size: 25px; letter-spacing: .08em; }
+  &__mark { color: $rail-focus; font-size: 34px; line-height: 1; }
+  &__space { display: grid; gap: 5px; margin: 24px 2px 16px; font-size: 12px; color: $rail-muted; }
+  &__space > span { margin-left: 8px; }
+  &__space select { width: 100%; padding: 9px; border: 1px solid $rail-line; border-radius: $control-radius; color: $rail-text; background: $rail; }
+  &__links { display: grid; gap: 3px; }
+  &__nav, &__account { display: flex; align-items: center; gap: 12px; color: $rail-text; text-decoration: none; }
   &__nav {
-    display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 7px 10px;
-    border-radius: $control-radius; color: $ink; font-size: 13px; text-decoration: none;
-    &:hover, &[aria-current='page'], &--current { background: $selection; color: $green; }
-    &[aria-current='page'], &--current { font-weight: 700; }
+    min-height: 42px; padding: 9px 12px; border-radius: $control-radius;
+    &:hover, &[aria-current='page'], &--current { background: $rail-selected; color: white; }
+    &[aria-current='page'], &--current { font-weight: 650; }
+    &[aria-current='page']::after, &--current::after { content: ''; width: 5px; height: 5px; margin-left: auto; border-radius: 50%; background: $rail-focus; }
+    &--management { margin-top: 12px; }
   }
+  &__personal { margin-top: auto; padding-top: 22px; }
+  &__account { border-top: 1px solid $rail-line; margin-top: 8px; padding: 14px 6px 2px; }
+  &__account small { display: block; color: $rail-muted; }
+  &__account > span:last-child { margin-left: auto; }
+  &__avatar { width: 33px; height: 33px; display: grid; place-items: center; background: $avatar-bg; color: $avatar-ink; border-radius: 50%; }
   &__main { min-width: 0; }
-  &__header {
-    display: flex; align-items: center; gap: 9px; height: $header-height; padding-inline: clamp(16px, 4vw, 52px);
-    border-bottom: 1px solid $line; background: $paper; color: $muted; font-size: 12px;
-    strong { color: $ink; font-weight: 600; }
+  &__header { display: flex; align-items: center; gap: .65rem; min-height: $header-height; padding: 8px clamp(16px, 3.4vw, 42px); border-bottom: 1px solid $line; color: $ink; font-size: 13px; }
+  &__breadcrumb { color: $muted; }
+  &__breadcrumb a, &__actions a { text-decoration: none; color: inherit; }
+  &__breadcrumb span { margin-left: .45rem; color: $line; }
+  &__actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: .8rem; margin-left: auto; color: $muted; }
+  &__actions a:hover, &__breadcrumb a:hover { text-decoration: underline; }
+  &__mobile-account, &__menu-toggle, &__shade { display: none; }
+  &__skip { position: fixed; top: 10px; left: 10px; z-index: 50; transform: translateY(-180%); background: $surface; padding: 10px; &:focus { transform: none; } }
+}
+
+@media (max-width: 1000px) { .workspace { grid-template-columns: 195px minmax(0, 1fr); } }
+@media (max-width: 760px) {
+  .workspace {
+    display: block;
+    &__sidebar { display: none; }
+    &--menu-open &__sidebar { display: flex; position: fixed; inset: 0 auto 0 0; width: min(260px, 84vw); z-index: 40; }
+    &__shade { display: block; position: fixed; inset: 0; border: 0; background: #10221855; z-index: 39; }
+    &__menu-toggle { display: inline-grid; place-items: center; width: 36px; height: 38px; padding: 0; background: transparent; border: 0; border-radius: $control-radius; }
+    &__header { min-height: $header-mobile-height; padding: 6px 14px; }
+    &__mobile-account { display: inline; }
+    &__breadcrumb { display: none; }
+    &__actions { gap: .6rem; }
   }
 }
 .overview {
@@ -85,26 +99,4 @@ h1, h2, h3, p { margin: 0; }
   p { color: $muted; font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
   code { display: block; font-size: 11px; margin-top: 8px; color: $log-error; overflow-wrap: anywhere; }
 }
-@media (max-width: 1000px) { .workspace { grid-template-columns: 185px minmax(0, 1fr); } }
-@media (max-width: 650px) {
-  .workspace {
-    display: block;
-    &__sidebar { padding: 8px 16px; border-right: 0; border-bottom: 1px solid $line; }
-    &__top { padding: 0; }
-    &__menu-toggle {
-      display: inline-flex; align-items: center; min-height: 44px; padding: 0 14px;
-      border: 1px solid $line; border-radius: $control-radius; background: $surface; color: $ink;
-      white-space: nowrap;
-      &:hover, &[aria-expanded='true'] { border-color: $green; color: $green; }
-    }
-    &__navigation {
-      display: none; max-height: 70vh; overflow-y: auto; padding: 4px;
-      &--open { display: flex; }
-    }
-    &__space { margin: 10px 0 16px; }
-    &__label { display: none; }
-    &__nav { min-height: 44px; }
-    &__header { height: $header-mobile-height; }
-  }
-  .overview { padding-block: 24px; &__checks { grid-template-columns: 1fr; } }
-}
+@media (max-width: 650px) { .overview { padding-block: 24px; &__checks { grid-template-columns: 1fr; } } }

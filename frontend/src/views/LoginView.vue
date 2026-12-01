@@ -93,19 +93,9 @@ async function signIn(): Promise<void> {
 
 <template>
   <main class="login">
-    <section class="login__story">
-      <div class="login__brand">
-        <span aria-hidden="true">≋</span>序列
-      </div>
-      <div>
-        <p class="login__story-title">
-          企业 Agent 工作台
-        </p>
-        <p class="login__description">
-          在工作空间里提问、查找知识，并交给智能体完成任务。
-        </p>
-      </div>
-    </section>
+    <div class="login__brand">
+      <span aria-hidden="true">≋</span>序列
+    </div>
     <section class="login__panel">
       <form
         v-if="setup"
@@ -202,7 +192,7 @@ async function signIn(): Promise<void> {
         class="login__form"
         @submit.prevent="signIn"
       >
-        <h1>登录工作台</h1><p class="login__hint">
+        <h1>登录序列</h1><p class="login__hint">
           使用管理员为你创建的账号继续。
         </p><p
           v-if="notice"
@@ -249,25 +239,16 @@ async function signIn(): Promise<void> {
 .login {
   min-height: 100dvh;
   display: grid;
-  grid-template-columns: minmax(0, 43fr) minmax(0, 57fr);
-
-  &__story {
-    display: grid;
-    grid-template-rows: auto 1fr;
-    align-items: center;
-    gap: 24px;
-    padding: clamp(28px, 6vw, 88px);
-    background: linear-gradient(135deg, $hero-glow, $hero 78%);
-    border-inline-end: 1px solid $line;
-  }
+  align-content: center;
+  justify-items: center;
+  padding: 32px 18px;
+  gap: 20px;
   &__brand {
     display: flex; align-items: center; gap: 9px; font-size: 18px; font-weight: 750;
     span { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 8px; background: $green; color: $on-green; }
   }
-  &__story-title { @include page-title; }
-  &__description { max-width: 24em; margin-top: 12px; color: $muted; font-size: 15px; line-height: 1.8; }
   &__setup-label { color: $green; font-size: 12px; margin-bottom: 5px; }
-  &__panel { display: grid; place-items: center; padding: 36px clamp(18px, 5vw, 64px); }
+  &__panel { width: min(100%, 460px); display: grid; justify-items: center; }
   &__form {
     width: min(100%, 420px);
     padding: clamp(18px, 4vw, 32px);
@@ -291,15 +272,6 @@ async function signIn(): Promise<void> {
   &__form--setup { width: min(100%, 480px); fieldset { margin: 0; padding: 0; border: 0; min-width: 0; } }
   &__setup-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
   &__setup-help { color: $muted; margin-top: 10px; font-size: 12px; line-height: 1.7; summary { color: $green; cursor: pointer; } code { display: block; padding: 8px 10px; background: $paper; color: $ink; overflow-wrap: anywhere; } }
-}
-@media (max-width: 760px) {
-  .login {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto 1fr;
-    &__story { display: block; padding: 18px; border-inline-end: 0; border-bottom: 1px solid $line; }
-    &__story > :last-child { display: none; }
-    &__panel { place-items: start center; padding-block: 24px; }
-  }
 }
 @media (max-width: 430px) { .login__setup-fields { grid-template-columns: 1fr; } }
 </style>
