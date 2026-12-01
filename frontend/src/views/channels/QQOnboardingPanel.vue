@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue'
 import { toDataURL } from 'qrcode'
+import { ApiError } from '../../api/client'
 import {
   cancelQQOnboarding, confirmQQOnboarding, pollQQOnboarding, startQQOnboarding,
   type EnterpriseApp, type QQOnboarding,
@@ -13,6 +14,7 @@ const QR_WIDTH_PX = 220
 
 const session = ref<QQOnboarding | null>(null)
 const qrImage = ref('')
+const retryingPoll = ref(false)
 const error = ref('')
 const busy = ref(false)
 const sandbox = ref(props.app?.sandbox ?? false)
@@ -27,6 +29,7 @@ function cancelCurrent(): void {
   clearTimeout(timer)
   const current = session.value
   session.value = null
+  retryingPoll.value = false
   qrImage.value = ''
   if (current) void cancelQQOnboarding(current.id).catch(() => {
     // 页面离开后无法重试，后端也会自动清理过期授权。
@@ -41,10 +44,17 @@ async function poll(id: string): Promise<void> {
   try {
     const next = await pollQQOnboarding(id)
     if (!mounted || session.value?.id !== id) return
+    retryingPoll.value = false
     session.value = next
     if (next.status === 'waiting') schedulePoll(id)
   } catch (value) {
     if (!mounted || session.value?.id !== id) return
+    if (value instanceof ApiError && value.isTimeout) {
+      // 查询超时后，手机端仍可完成授权，需要继续查询同一会话。
+      retryingPoll.value = true
+      schedulePoll(id)
+      return
+    }
     cancelCurrent()
     report(value)
   }
@@ -124,6 +134,12 @@ onBeforeUnmount(() => {
       />
       <div class="qq-onboarding__details">
         <p>用手机 QQ 扫码，选择要接入的机器人并确认授权。</p>
+        <p
+          v-if="retryingPoll"
+          role="status"
+        >
+          状态查询超时，正在自动重试。仍可使用此二维码。
+        </p>
         <a
           :href="session.qr_url"
           target="_blank"

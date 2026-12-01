@@ -2,6 +2,7 @@ import { getSessionSlot } from './sessionSlot'
 
 const REQUEST_TIMEOUT_MS = 5000
 const HTTP_TIMEOUT_STATUS = 408
+const HTTP_GATEWAY_TIMEOUT_STATUS = 504
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
 let currentCsrf = ''
@@ -29,6 +30,10 @@ export class ApiError extends Error {
   constructor(message: string, public readonly status: number, public readonly requestId: string | null = null) {
     super(message)
     this.name = 'ApiError'
+  }
+
+  get isTimeout(): boolean {
+    return this.status === HTTP_TIMEOUT_STATUS || this.status === HTTP_GATEWAY_TIMEOUT_STATUS
   }
 }
 
