@@ -22,9 +22,11 @@ from app.models.identity import Workspace, WorkspaceMembership
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.schemas.chat import RunCreate
 from app.schemas.knowledge import CHUNKER_COMPONENT, KNOWLEDGE_TOOL, KnowledgeSearchArgs
+from app.services.chat_agent import ChatAgentExecutor
 from app.services.ragflow import ChunkInfo, ChunkPage, DatasetInfo, DocumentFile, DocumentInfo, RetrievedChunk
 from app.services.tools import ToolExecutor
 from tests.auth_helpers import add_identity, cleanup_identities
+from tests.test_chat_integration import settled
 
 pytestmark = pytest.mark.integration
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -517,6 +519,23 @@ async def test_knowledge_permissions_and_private_visibility(
         ).status_code == 403
 
 
+async def test_direct_answer_does_not_query_available_library(
+    knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow],
+) -> None:
+    """即使有可检索的资料，直接答复也不应触及检索服务。"""
+    _, client, fake = knowledge_app
+    kb = await create_kb(client)
+    await upload_document(client, str(kb["id"]))
+    conversation = (await client.post("/api/conversations", json={"title": "改写"})).json()["id"]
+    run = await client.post(f"/api/conversations/{conversation}/runs", json={
+        "content": "请把「请查收」改得更客气", "idempotency_key": "polish",
+    })
+    assert run.status_code == 202
+    final = await settled(client, run.json()["run"]["id"])
+    assert final["run"]["status"] == "completed"
+    assert not fake.retrieval_calls
+
+
 async def test_upload_parse_and_tool_retrieval(knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow]) -> None:
     """上传后 PATCH 配置并解析，工具只返回应用侧来源。"""
     app, client, _ = knowledge_app
@@ -543,6 +562,13 @@ async def test_upload_parse_and_tool_retrieval(knowledge_app: tuple[FastAPI, Asy
     assert records[0]["days"] is None
     assert "年假制度" in records[0]["result"]
     assert "知识库内容" not in records[0]["result"]
+    first = records[0]["source_chunks"][0]
+    assert first["index"] == result["data"]["chunks"][0]["index"] == 1
+    assert first["content"] == "知识库内容：年假制度"
+    repeated = json.loads(await executor.invoke(KNOWLEDGE_TOOL, {"query": "年假制度", "top_k": 5}))
+    assert repeated["data"]["chunks"][0]["index"] == 1
+    more = json.loads(await executor.invoke(KNOWLEDGE_TOOL, {"query": "其他制度", "top_k": 5}))
+    assert more["data"]["chunks"][0]["index"] == 2
 
 
 async def test_reparse_uses_current_kb_parser_settings(knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow]) -> None:
@@ -798,10 +824,17 @@ async def test_restricted_documents_in_shared_library(
         assert {c["document_name"] for c in result["data"]["chunks"]} == {"共享制度.txt", "底价.txt"}
         assert fake.retrieval_calls == [([shared_id], None), ([restricted_id], [remote_id])]
 
+        agent = ChatAgentExecutor(executor.factory, executor.settings, executor.run_id)
+        progress = {"source_call_id": result["audit_id"], "message": "查询命中共享资料及一份受限资料。"}
+        assert json.loads(await agent.invoke("report_progress", progress))["ok"]
         grant = await admin.post(path + "/readers", json={"user_ids": [str(owner.user_id)]})
         assert grant.status_code == 200
         assert (await reader.get(path + "/file")).status_code == 404
         fake.retrieval_calls.clear()
+        calls = (await reader.get(f"/api/runs/{executor.run_id}/tool-calls")).json()
+        assert [chunk["document_name"] for chunk in calls[0]["source_chunks"]] == ["共享制度.txt"]
+        assert [chunk["document_name"] for chunk in json.loads(calls[0]["result"])["chunks"]] == ["共享制度.txt"]
+        assert next(call for call in calls if call["tool_name"] == "report_progress")["result"] is None
         retry = await reader.post(base + "/retrieval-test", json={"query": "底价"})
         assert [c["document_name"] for c in retry.json()["chunks"]] == ["共享制度.txt"]
         assert fake.retrieval_calls == [([shared_id], None)]

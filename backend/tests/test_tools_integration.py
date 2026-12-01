@@ -240,6 +240,7 @@ async def test_real_sdk_tool_roundtrip_and_builtin_denial(
         captured.append(body)
         expected_tools = {
             TOOL_NAME,
+            "ask_user",
             "read_web_page",
             "github_list_files",
             "github_read_file",
@@ -254,6 +255,8 @@ async def test_real_sdk_tool_roundtrip_and_builtin_denial(
         }
         if len(captured) > 1 and (total_limit == 1 or model_limit == 2):
             expected_tools.clear()
+        elif len(captured) > 1:
+            expected_tools.add("report_progress")
         if len(captured) > 1 and call_limit == 1:
             expected_tools.remove(TOOL_NAME)
             assert "配额已耗尽" in body["messages"][0]["content"]

@@ -17,7 +17,8 @@ import ChatFileCard from '../components/chat/ChatFileCard.vue'
 import type { SourceChunk } from '../components/chat/ChunkSourceCard.vue'
 import SourceDrawer from '../components/chat/SourceDrawer.vue'
 import MarkdownBody from '../components/MarkdownBody.vue'
-import { bindConversationAgent, cancelRun, createConversation, createRun, createRunWithFiles, getMessages, getRun, isActive, listConversations, watchRun, type Conversation, type Message, type Run, type Snapshot } from '../api/chat'
+import { buildReplyEntries } from '../utils/replyThreads'
+import { bindConversationAgent, cancelRun, clarificationTextLimit, createConversation, createRun, createRunWithFiles, getMessages, getRun, isActive, listConversations, watchRun, type ClarificationAnswer, type Conversation, type Message, type Run, type Snapshot } from '../api/chat'
 import { attachmentAccept, attachmentOnlyQuestion, chatAttachmentUrl, isAttachmentImage, maxAttachmentBytes, maxAttachmentCount, maxTotalAttachmentBytes, type ChatAttachment } from '../api/chatAttachments'
 import { getMaterial, materialFileUrl } from '../api/materials'
 import { useAuthStore } from '../stores/auth'
@@ -28,6 +29,7 @@ const auth = useAuthStore()
 const conversations = ref<Conversation[]>([])
 const agents = ref<Agent[]>([])
 const messages = ref<Message[]>([])
+const replyEntries = computed(() => buildReplyEntries(messages.value))
 const input = ref('')
 interface DraftFile { key: string; filename: string; size: number; preview?: string; file?: File; savedId?: string }
 const fileDraft = shallowRef<DraftFile[]>([])
@@ -70,6 +72,12 @@ const draftFallback = new Map<string, string>()
 const active = computed(() => run.value !== null && isActive(run.value))
 const loadedTitle = ref('')
 const title = computed(() => conversations.value.find(item => item.id === currentId.value)?.title || loadedTitle.value || '新对话')
+const pendingQuestion = computed(() => {
+  const latest = messages.value.at(-1)?.clarification
+  return latest?.status === 'pending' ? latest : null
+})
+const newTopic = ref(false)
+watch(() => pendingQuestion.value?.id, () => { newTopic.value = false })
 const currentAgent = computed(() => agents.value.find(item => item.id === selectedAgentId.value) ?? null)
 const retryable = computed(() => run.value?.status === 'failed' || run.value?.status === 'cancelled')
 const prompts = computed(() => currentAgent.value?.starter_prompts.length
@@ -79,7 +87,7 @@ const statuses: Record<string, string> = { pending: '等待生成', running: '�
 let dispose: (() => void) | null = null
 let revision = 0
 let reconnectAttempt = 0
-let pending: { conversationId: string; content: string; fileKeys: string; key: string } | null = null
+let pending: { conversationId: string; content: string; fileKeys: string; answerKey: string; key: string } | null = null
 let alive = true
 
 function promptDraft(prompt: string): void {
@@ -361,14 +369,25 @@ async function loadConversation(): Promise<void> {
   } catch (value) { if (token === revision && alive) showError(value) }
   finally { if (token === revision && alive) loading.value = false }
 }
-async function send(): Promise<void> {
+async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
+  if (cardAnswer && cardAnswer.question_id !== pendingQuestion.value?.id) return
   if (submitting.value || loading.value || stopping.value || switchingAgent.value || active.value
-    || (!input.value.trim() && !fileDraft.value.length) || input.value === '/') return
-  submitting.value = true; error.value = ''; connection.value = ''
+    || (!cardAnswer && ((!input.value.trim() && !fileDraft.value.length) || input.value === '/'))) return
   const original = input.value
-  const content = original.trim() ? original : attachmentOnlyQuestion
-  const attachments = fileDraft.value
-  const choices = controls.payload()
+  const content = cardAnswer ? [...cardAnswer.selected_options, cardAnswer.text].filter(Boolean).join('\n')
+    : original.trim() ? original : attachmentOnlyQuestion
+  const answer = cardAnswer ?? (pendingQuestion.value && !newTopic.value
+    ? { question_id: pendingQuestion.value.id, selected_options: [], text: content.trim() } : undefined)
+  if (answer && answer.text.length > clarificationTextLimit) {
+    error.value = '补充回答最多 ' + clarificationTextLimit + ' 字'
+    return
+  }
+  submitting.value = true; error.value = ''; connection.value = ''
+  // 卡片有自己的输入区，同时存在的聊天草稿和待发附件应当保留。
+  const attachments = cardAnswer ? [] : fileDraft.value
+  const answerKey = JSON.stringify(answer ?? null)
+  const selection = controls.payload()
+  const choices = cardAnswer ? (selection.model ? { model: selection.model } : {}) : selection
   const hasChoices = Object.keys(choices).length > 0
   const fileKeys = JSON.stringify([attachments.map(item => item.key), choices])
   let submissionKey = draftKey.value
@@ -398,18 +417,21 @@ async function send(): Promise<void> {
       }
     }
     if (!alive || currentId.value !== id || draftKey.value !== submissionKey) return
-    if (!pending || pending.conversationId !== id || pending.content !== content || pending.fileKeys !== fileKeys) {
-      pending = { conversationId: id, content, fileKeys, key: crypto.randomUUID() }
+    if (!pending || pending.conversationId !== id || pending.content !== content || pending.fileKeys !== fileKeys || pending.answerKey !== answerKey) {
+      pending = { conversationId: id, content, fileKeys, answerKey, key: crypto.randomUUID() }
     }
     const attempt = pending
     const files = attachments.flatMap(item => item.file ? [item.file] : [])
     const refs = attachments.flatMap(item => item.savedId ? [item.savedId] : [])
-    const chosenArgs: [typeof choices] | [] = hasChoices ? [choices] : []
-    const snapshot = files.length ? await createRunWithFiles(id, content, attempt.key, files, refs, ...chosenArgs)
-      : refs.length || hasChoices ? await createRun(id, content, attempt.key, refs, ...chosenArgs) : await createRun(id, content, attempt.key)
-    if (alive && currentId.value === id && draftKey.value === submissionKey) controls.save(choices.model ? { model: choices.model } : {})
+    const runOptions: [selection?: typeof choices, clarification?: ClarificationAnswer] =
+      answer ? [hasChoices ? choices : undefined, answer] : hasChoices ? [choices] : []
+    const snapshot = files.length ? await createRunWithFiles(id, content, attempt.key, files, refs, ...runOptions)
+      : refs.length || runOptions.length ? await createRun(id, content, attempt.key, refs, ...runOptions) : await createRun(id, content, attempt.key)
+    if (!cardAnswer && alive && currentId.value === id && draftKey.value === submissionKey) {
+      controls.save(choices.model ? { model: choices.model } : {})
+    }
     if (pending === attempt) pending = null
-    if (submissionKey ? getDraft(submissionKey) === original : currentId.value === id && input.value === original) writeDraft('', submissionKey)
+    if (!cardAnswer && (submissionKey ? getDraft(submissionKey) === original : currentId.value === id && input.value === original)) writeDraft('', submissionKey)
     if (alive && fileDrafts.get(uploadKey) === attachments) {
       attachments.forEach(releaseFile)
       writeFileDraft([], uploadKey)
@@ -425,7 +447,13 @@ async function send(): Promise<void> {
       }
       await refreshList()
     }
-  } catch (value) { if (alive && currentId.value === id && draftKey.value === submissionKey) showError(value) }
+  } catch (value) {
+    if (alive && currentId.value === id && draftKey.value === submissionKey) {
+      // 另一标签页可能已消费该询问，重新读取服务端状态后再允许继续操作。
+      if (answer && value instanceof ApiError && value.status === 409) await loadConversation()
+      if (alive && currentId.value === id && draftKey.value === submissionKey) showError(value)
+    }
+  }
   finally { submitting.value = false }
 }
 async function stop(): Promise<boolean> {
@@ -580,7 +608,7 @@ onBeforeUnmount(() => {
             <h1>今天，先处理哪件事？</h1>
           </div>
           <article
-            v-for="message in messages"
+            v-for="{ message, priorRuns, inputAttachments, activityContinues } in replyEntries"
             :key="message.id"
             class="chat__message"
             :class="'chat__message--' + message.role"
@@ -598,13 +626,18 @@ onBeforeUnmount(() => {
             <AnswerMessage
               v-else
               :message="message"
+              :prior-runs="priorRuns"
+              :input-attachments="inputAttachments"
+              :activity-continues="activityContinues"
               :run="run && run.id === message.run_id ? run : undefined"
               :progress-target="run && run.id === message.run_id ? progressTarget : null"
               :status-label="run && run.id === message.run_id ? statuses[run.status] : undefined"
               :follow-up-disabled="loading || submitting || switchingAgent || Boolean(input.trim())"
+              :clarification-disabled="loading || submitting || switchingAgent || active || message.clarification?.id !== pendingQuestion?.id"
               :reuse-files-disabled="submitting || loading"
               :draft-file-ids="draftFileIds"
               @sources="openSources"
+              @answer="send"
               @follow-up="followUp(message)"
               @reuse-file="reuseFile($event, message.conversation_id); composer?.focus()"
             >
@@ -692,6 +725,19 @@ onBeforeUnmount(() => {
             @click="reconnect"
           >
             重新连接
+          </button>
+        </div>
+        <div
+          v-if="pendingQuestion"
+          class="chat__reply-mode"
+        >
+          <span>{{ newTopic ? '发送新话题' : '回复序列的询问' }}</span>
+          <button
+            type="button"
+            :disabled="submitting || loading"
+            @click="newTopic = !newTopic; composer?.focus()"
+          >
+            {{ newTopic ? '返回询问' : '另起话题' }}
           </button>
         </div>
         <ChatComposer
@@ -1067,6 +1113,10 @@ onBeforeUnmount(() => {
     background: conic-gradient(var(--meter-color) var(--fill), $line 0); }
   &__usage-ring b { display: grid; place-items: center; width: 53px; height: 53px; border-radius: 50%; background: $surface; font-size: 14px; }
   &__stats div { display: flex; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid $line; font-size: 13px; }
+  &__reply-mode {
+    display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; color: $muted; font-size: 12px;
+    button { border: 0; background: transparent; color: $green; padding: 4px; text-decoration: underline; }
+  }
   &__error { color: $log-error; background: $log-error-bg; padding: 10px 12px; border-radius: $control-radius; font-size: 12px; margin-bottom: 10px; overflow-wrap: anywhere; }
   &__run { color: $log-error; font-size: 12px; margin-bottom: 8px; overflow-wrap: anywhere; }
   &__connection, &__hint { font-size: 12px; color: $muted; line-height: 1.9; margin: 8px 0; }

@@ -124,7 +124,7 @@ class ChatGateway:
             run_id: 运行标识。
             request_id: 日志关联标识。
         """
-        self.runtime.schedule(run_id, request_id)
+        self.runtime.schedule(run_id, request_id, text_channel=True)
 
     async def snapshot(self, run_id: UUID) -> RunSnapshot:
         """读取运行快照。

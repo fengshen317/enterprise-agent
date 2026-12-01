@@ -2,10 +2,40 @@ import DOMPurify from 'dompurify'
 import type { highlightCode } from './codeHighlight'
 
 const LANGUAGE_CLASS = /^language-([a-z\d.+#_-]{1,32})$/i
+const DRAFT_HEADINGS = new Set(['可直接替换的文案', '可直接使用的文案'])
 
 export function decorateMarkdownBlocks(sanitizedHtml: string, canCopy: boolean, highlight?: typeof highlightCode): string {
   const template = document.createElement('template')
   template.innerHTML = sanitizedHtml
+
+  for (const heading of Array.from(template.content.children)) {
+    const quote = heading.nextElementSibling
+    if (heading.tagName !== 'H3' || !DRAFT_HEADINGS.has(heading.textContent?.trim() ?? '')
+      || quote?.tagName !== 'BLOCKQUOTE' || !quote.textContent?.trim()) continue
+    // 只包装约定标题和紧邻的引用块，让稿件以外的说明、出处留在正常正文里。
+    const draft = document.createElement('section')
+    draft.className = 'markdown-body__draft'
+    const header = document.createElement('div')
+    header.className = 'markdown-body__draft-header'
+    heading.before(draft)
+    header.append(heading)
+    if (canCopy) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'markdown-body__copy-draft'
+      button.textContent = '复制文案'
+      header.append(button)
+    }
+    draft.append(header, quote)
+  }
+
+  const first = template.content.firstElementChild
+  const emphasis = first?.firstElementChild
+  if (first?.tagName === 'P' && emphasis?.tagName === 'STRONG' && template.content.querySelector('button[data-cite], .markdown-body__draft')) {
+    const wholeConclusion = Array.from(first.childNodes).every(node => node === emphasis
+      || !node.textContent?.trim() || (node instanceof Element && node.matches('button[data-cite]')))
+    if (wholeConclusion) first.classList.add('markdown-body__lead')
+  }
 
   for (const pre of template.content.querySelectorAll('pre')) {
     const code = pre.querySelector<HTMLElement>(':scope > code')

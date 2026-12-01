@@ -4,7 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -13,7 +13,7 @@ from pydantic import SecretStr
 
 from app.agents.provider import DeepSeekProvider
 from app.schemas.chat import RunCreate
-from app.schemas.chat_agent import DelegateArgs, PlanArgs
+from app.schemas.chat_agent import DelegateArgs, PlanArgs, ProgressArgs
 from app.services.chat_agent import ChatAgentExecutor
 from tests.test_chat_integration import ControlledProvider, new_conversation, settled, submit
 from tests.test_chat_integration import chat as chat
@@ -23,6 +23,73 @@ pytestmark = pytest.mark.integration
 
 # 覆盖率跟踪和首次 SDK 加载在 Windows 上较慢，行为验证不以冷启动耗时作为失败条件。
 STREAM_TEST_TIMEOUT_SECONDS = 30
+
+
+async def test_question_card_roundtrip_through_sdk_and_history(
+    chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真实 PostgreSQL 及 SDK 图贯通模型追问、刷新、组合答复与后续交付。
+
+    Args:
+        chat: 使用独立数据库和已登录用户的 HTTP 应用。
+        monkeypatch: 替换模型 HTTP 传输以验证发出的工具和消息。
+    """
+    from langchain_deepseek import ChatDeepSeek
+
+    app, client, _ = chat
+    runtime = app.state.chat_runtime
+    runtime.settings = runtime.settings.model_copy(update={"deepseek_api_key": SecretStr("test-only")})
+    runtime.provider = DeepSeekProvider(runtime.settings)
+    goal = "帮我改写这份内部会议通知。"
+    question = "通知的收件人有哪些？"
+    selected = ["总部", "分公司"]
+    note = "限销售部"
+    calls = 0
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        """第一轮主动询问，第二轮仅在请求真正包含原任务和用户答复时成功。"""
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content)
+        if calls == 1:
+            assert "ask_user" in {item["function"]["name"] for item in body["tools"]}
+            return response(name="ask_user", arguments={
+                "question": question, "mode": "multiple", "options": [*selected, "外部客户"],
+                "reason": "受众决定通知称呼。",
+            })
+        latest = body["messages"][-1]["content"]
+        assert calls == 2 and goal in latest and question in latest
+        assert all(answer in latest for answer in [*selected, note])
+        return response("请总部及各分公司销售部同事参加会议。")
+
+    def model(**kwargs: Any) -> ChatDeepSeek:
+        """保留模型适配器和工具执行图，注入可复现的供应商响应。"""
+        return ChatDeepSeek(**kwargs, http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)))
+
+    monkeypatch.setattr("langchain_deepseek.ChatDeepSeek", model)
+    conversation = await new_conversation(client)
+    initial = await submit(client, conversation, goal)
+    initial_id = initial["run"]["id"]
+    waiting = await settled(client, initial_id)
+    assert waiting["run"]["status"] == "completed" and calls == 1
+    card = waiting["clarification"]
+    assert card["mode"] == "multiple" and card["status"] == "pending" and card["question"] == question
+    history_url = f"/api/conversations/{conversation}/messages"
+    assert (await client.get(history_url)).json()["items"][-1]["clarification"] == card
+    audit = (await client.get(f"/api/runs/{initial_id}/tool-calls")).json()
+    assert [row["tool_name"] for row in audit].count("ask_user") == 1
+    body = {"content": note, "idempotency_key": "answer", "clarification_answer": {
+        "question_id": card["id"], "selected_options": selected, "text": note,
+    }}
+    resumed = await client.post(f"/api/conversations/{conversation}/runs", json=body)
+    assert resumed.status_code == 202, resumed.text
+    final = await settled(client, resumed.json()["run"]["id"])
+    assert final["run"]["status"] == "completed"
+    assert final["message"]["content"] == "请总部及各分公司销售部同事参加会议。"
+    assert final["clarification"] is None and calls == 2
+    answered = (await client.get(history_url)).json()["items"][1]["clarification"]
+    assert answered["status"] == "answered"
+    assert answered["selected_options"] == selected and answered["answer_text"] == note
 
 
 def response(content: str = "", name: str | None = None, arguments: dict[str, Any] | None = None) -> httpx.Response:
@@ -199,7 +266,8 @@ async def test_chat_plan_parallel_agents_retry_and_private_history(
             result = json.loads(tool_messages[-1]["content"])
             assert result["ok"] and result["data"]["total"] == 1
             return response("子任务真实图结果")
-        assert names == {
+        expected_tools = {
+            "ask_user",
             "get_my_run_stats",
             "read_web_page",
             "github_list_files",
@@ -213,6 +281,9 @@ async def test_chat_plan_parallel_agents_retry_and_private_history(
             "publish_private_skill",
             "create_private_agent",
         }
+        if child_started:
+            expected_tools.add("report_progress")
+        assert names == expected_tools
         main_requests += 1
         if main_requests == 1:
             return response(name="update_plan", arguments=plan)
@@ -327,6 +398,10 @@ async def test_cancel_delegation_settles_all_children(
         (PlanArgs, {"steps": [{"title": "步骤", "status": "unknown"}]}),
         (DelegateArgs, {"tasks": [{"role": "admin", "title": "越权", "instruction": "执行"}]}),
         (DelegateArgs, {"tasks": [], "user_id": "spoof"}),
+        (ProgressArgs, {"message": "没有对应业务结果"}),
+        (ProgressArgs, {"source_call_id": str(uuid4()), "message": "   "}),
+        (ProgressArgs, {"source_call_id": str(uuid4()), "message": "首行\n续行"}),
+        (ProgressArgs, {"source_call_id": str(uuid4()), "message": "长" * 181}),
     ],
 )
 def test_agent_inputs_are_bounded(schema: Any, body: dict[str, Any]) -> None:
@@ -436,3 +511,40 @@ async def test_plan_validation_and_delegation_quota(
     audits = (await client.get(f"/api/runs/{base.run_id}/tool-calls")).json()
     assert any(row["error_code"] == "DELEGATION_LIMIT" for row in audits)
     assert "spoof" not in json.dumps(audits)
+
+
+async def test_public_progress_bound_to_completed_action(
+    chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider],
+) -> None:
+    """并发汇报同一依据只成功一次，摘要留在运行审计中，不消耗业务工具额度。
+
+    Args:
+        chat: 已登录的独立测试数据库应用。
+    """
+    app, client, _ = chat
+    base = await executor_for(app, client)
+    executor = ChatAgentExecutor(base.factory, base.settings, base.run_id)
+    assert "report_progress" not in executor.assembly.for_child().tool_keys
+    assert "report_progress" not in ChatAgentExecutor(
+        base.factory, base.settings, base.run_id, interactive=False
+    ).assembly.tool_keys
+    stats = json.loads(await executor.invoke("get_my_run_stats", {"days": 7}))
+    before = await executor.budget_snapshot()
+    payload = {"source_call_id": stats["audit_id"], "message": "已取得最近七天的运行次数，接下来核对失败记录。"}
+    results = await asyncio.gather(*(executor.invoke("report_progress", payload) for _ in range(2)))
+    reports = [json.loads(result) for result in results]
+    assert [row["data"] for row in reports if row["ok"]] == [payload]
+    assert [row["error_code"] for row in reports if not row["ok"]] == ["PROGRESS_ALREADY_REPORTED"]
+    invalid = await executor.invoke("report_progress", {**payload, "source_call_id": str(uuid4())})
+    assert json.loads(invalid)["error_code"] == "PROGRESS_SOURCE_INVALID"
+    budget = await executor.budget_snapshot()
+    assert budget.business_calls == before.business_calls
+    assert "report_progress" in budget.exhausted
+    calls = (await client.get(f"/api/runs/{base.run_id}/tool-calls")).json()
+    assert [json.loads(call["result"]) for call in calls if call["tool_name"] == "report_progress"
+            and call["status"] == "completed"] == [payload]
+
+    after = await executor_for(app, client)
+    another = ChatAgentExecutor(after.factory, after.settings, after.run_id)
+    foreign = json.loads(await another.invoke("report_progress", payload))
+    assert foreign["error_code"] == "PROGRESS_SOURCE_INVALID"

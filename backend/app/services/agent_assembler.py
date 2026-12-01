@@ -194,12 +194,15 @@ class AgentAssembler:
 
     async def snapshot_for_conversation(
         self, scope: ResourceScope, conversation_id: UUID, selection: ComposerSelection | None = None,
+        *, question_id: UUID | None = None,
     ) -> tuple[dict[str, object], UUID | None]:
         """在创建运行前生成能力快照，保证提交和执行使用同一配置。
 
         Args:
             scope: 可信用户和空间。
             conversation_id: 目标对话。
+            selection: 本轮显式选择，可覆盖原任务中的同名选项。
+            question_id: 接续询问的运行标识。
 
         Returns:
             (快照, Agent 标识)。
@@ -217,6 +220,14 @@ class AgentAssembler:
             )
             if conversation is None:
                 raise ApplicationError("CONVERSATION_NOT_FOUND", "对话不存在", 404)
+            if question_id is not None:
+                # 原选择只用于恢复用户意图；资源可用性和授权仍按本轮重新检查。
+                previous = await session.scalar(select(Run.agent_snapshot["selection"]).where(
+                    Run.id == question_id, Run.conversation_id == conversation.id,
+                ))
+                if isinstance(previous, dict):
+                    overrides = selection.model_dump(mode="json", exclude_unset=True) if selection else {}
+                    selection = ComposerSelection.model_validate({**previous, **overrides})
             assembly = await self.assemble(scope, conversation.agent_profile_id)
             if selection and (selection.skills or selection.connectors):
                 resources = await available_resources(session, scope, assembly, self.settings)

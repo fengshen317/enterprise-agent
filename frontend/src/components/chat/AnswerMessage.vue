@@ -1,18 +1,24 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { Message, Run } from '../../api/chat'
+import type { ClarificationAnswer, Message, Run } from '../../api/chat'
 import { chatAttachmentUrl, isAttachmentImage, type ChatAttachment } from '../../api/chatAttachments'
 import MarkdownBody from '../MarkdownBody.vue'
 import ToolCallList from '../ToolCallList.vue'
 import ChatFileCard from './ChatFileCard.vue'
 import ChatReportCard from './ChatReportCard.vue'
+import ClarificationCard from './ClarificationCard.vue'
 import type { SourceChunk } from './ChunkSourceCard.vue'
+import type { PreviousReply } from '../../utils/replyThreads'
 
 const props = defineProps<{
   message: Message
+  priorRuns?: PreviousReply[]
+  inputAttachments?: ChatAttachment[]
+  activityContinues?: boolean
   run?: Run
   statusLabel?: string
   followUpDisabled: boolean
+  clarificationDisabled?: boolean
   progressTarget?: HTMLElement | null
   reuseFilesDisabled: boolean
   draftFileIds: ReadonlySet<string>
@@ -20,21 +26,30 @@ const props = defineProps<{
 const emit = defineEmits<{
   sources: [chunks: SourceChunk[], index: number | null, trigger: HTMLElement]
   followUp: []
+  answer: [value: ClarificationAnswer]
   reuseFile: [file: ChatAttachment]
 }>()
 const chunks = ref<SourceChunk[]>([])
+const hasInlineCitation = computed(() => /\[[1-9]\d*\]/.test(props.message.content))
 const indices = computed(() => chunks.value.map(chunk => chunk.index))
 const copyStatus = ref('')
 const terminal = computed(() => props.message.status !== 'streaming')
+const answerContent = computed(() => props.message.content.trim() === props.message.clarification?.question
+  ? '' : props.message.content)
 const timestamp = computed(() => Date.parse(props.message.created_at ?? ''))
 const time = computed(() => Number.isFinite(timestamp.value)
   ? new Date(timestamp.value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '')
 const status = computed(() => {
-  const label = props.statusLabel || (props.message.status === 'completed' ? '已完成'
+  const label = props.message.clarification?.status === 'pending' ? '等待补充' : props.statusLabel || (props.message.status === 'completed' ? '已完成'
     : props.message.status === 'interrupted' ? '未完成' : '正在处理')
-  const start = Date.parse(props.run?.started_at ?? '')
-  const end = Date.parse(props.run?.finished_at ?? '')
-  return Number.isFinite(start) && end >= start ? label + ' · ' + Math.round((end - start) / 1000) + ' 秒' : label
+  const elapsed = [...(props.priorRuns ?? []), {
+    startedAt: props.message.execution?.started_at ?? props.run?.started_at,
+    finishedAt: props.message.execution?.finished_at ?? props.run?.finished_at,
+  }].map(run => Date.parse(run.finishedAt ?? '') - Date.parse(run.startedAt ?? ''))
+  // 连续询问只累计各轮实际执行耗时，用户考虑答案的时间不计入。
+  if (!elapsed.every(value => Number.isFinite(value) && value >= 0) || label !== '已完成') return label
+  const seconds = Math.round(elapsed.reduce((sum, value) => sum + value, 0) / 1000)
+  return seconds < 60 ? '用时 ' + seconds + ' 秒' : '用时 ' + Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒'
 })
 
 function openSources(cited: number[], index: number | null, trigger: HTMLElement): void {
@@ -60,46 +75,73 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
     <span
       class="answer-message__avatar"
       aria-hidden="true"
-    >≋</span>
+    ><i /><i /><i /></span>
     <strong>{{ message.agent_name || '序列助手' }}</strong>
-    <span v-if="message.model || run?.model">{{ message.model || run?.model }}</span>
+    <span
+      v-if="message.model || run?.model"
+      class="answer-message__model"
+    >{{ message.model || run?.model }}</span>
   </header>
-  <ToolCallList
-    v-if="message.run_id"
-    :key="message.run_id"
-    :run-id="message.run_id"
-    :message-status="message.status"
-    :summary="status"
-    :progress-target="progressTarget"
-    :preload="Boolean(run) || /\[[1-9]\d*\]/.test(message.content)"
-    @auto-chunks="chunks = $event"
-  />
+  <div
+    v-if="message.run_id && (!activityContinues || hasInlineCitation)"
+    :hidden="activityContinues"
+  >
+    <ToolCallList
+      :key="message.run_id"
+      :run-id="message.run_id"
+      :message-status="message.status"
+      :has-activity="message.execution?.has_activity"
+      :prior-runs="priorRuns"
+      :input-attachments="inputAttachments"
+      :clarification="message.clarification"
+      :summary="status"
+      :progress-target="progressTarget"
+      :preload="Boolean(run) || hasInlineCitation"
+      @auto-chunks="chunks = $event"
+    />
+  </div>
   <p
-    v-if="message.status === 'interrupted' && message.content"
+    v-if="message.status === 'interrupted'"
     class="answer-message__notice"
   >
-    部分回答 · 未完成
+    {{ message.content ? (status === '未完成' ? '' : status + ' · ') + '部分回答 · 未完成' : status }}
   </p>
   <MarkdownBody
-    v-if="message.content || !terminal || (!message.attachments?.length && !message.reports?.length)"
+    v-if="answerContent || !terminal || (!message.clarification && !message.attachments?.length && !message.reports?.length)"
     class="chat__body answer-message__body"
-    :content="message.content || (terminal ? '本次未生成正文' : '正在处理…')"
+    :content="answerContent || (terminal ? '本次未生成正文' : '正在处理…')"
     :citation-indices="indices"
     :can-copy-code="terminal"
     enhance-blocks
     @cite="(index, trigger, cited) => openSources(cited, index, trigger)"
   >
     <template #after="{ cited }">
-      <button
+      <ul
         v-if="cited.length"
-        type="button"
         class="answer-message__sources"
-        @click="openSources(cited, null, $event.currentTarget as HTMLElement)"
+        :aria-label="'查看 ' + cited.length + ' 条引用'"
       >
-        查看 {{ cited.length }} 条引用 ›
-      </button>
+        <li
+          v-for="chunk in chunks.filter(source => cited.includes(source.index))"
+          :key="chunk.index"
+        >
+          <button
+            type="button"
+            @click="openSources(cited, chunk.index, $event.currentTarget as HTMLElement)"
+          >
+            [{{ chunk.index }}] {{ chunk.document_name }}
+          </button>
+        </li>
+      </ul>
     </template>
   </MarkdownBody>
+  <ClarificationCard
+    v-if="message.clarification && !activityContinues"
+    :key="message.clarification.id"
+    :question="message.clarification"
+    :disabled="clarificationDisabled"
+    @answer="emit('answer', $event)"
+  />
   <ChatReportCard
     v-for="report in message.reports"
     :key="report.id"
@@ -140,14 +182,14 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
     class="answer-message__footer"
   >
     <button
-      v-if="message.content"
+      v-if="answerContent"
       type="button"
       @click="copy"
     >
       复制
     </button>
     <button
-      v-if="message.content || message.reports?.length"
+      v-if="answerContent || message.reports?.length"
       type="button"
       :disabled="followUpDisabled"
       @click="emit('followUp')"
@@ -162,7 +204,6 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
       </div>
     </details>
     <span class="answer-message__meta">
-
       <time
         v-if="time"
         :datetime="message.created_at"
@@ -179,11 +220,17 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
 <style scoped lang="scss">
 @use '../../styles/variables' as *;
 .answer-message {
-  &__heading { display: flex; align-items: center; gap: 9px; color: $ink; font-size: 14px; }
-  &__avatar { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: $selection; color: $green; font-size: 18px; }
+  &__heading { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; color: $ink; font-size: 15px; }
+  &__model { color: $muted; font-size: 12px; overflow-wrap: anywhere; }
+  &__avatar { display: grid; align-content: center; gap: 2px; width: 24px; height: 24px; }
+  &__avatar i { width: 12px; height: 4px; background: $green; }
+  &__avatar i:first-child { margin-left: 9px; }
+  &__avatar i:nth-child(2) { margin-left: 5px; }
   &__body { font-size: 15px; }
   &__notice { margin: 0 0 8px; color: $log-warning; font-size: 12px; }
-  &__sources { margin-top: 14px; border: 1px solid $line; border-radius: 7px; background: $sidebar; color: $ink; padding: 6px 10px; font-size: 12px; }
+  &__sources { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 0; margin: 8px 0 0; list-style: none; }
+  &__sources button { border: 0; padding: 4px 0; background: transparent; color: $green; font-size: 13px; text-align: start; overflow-wrap: anywhere; }
+  &__sources button:hover { text-decoration: underline; }
   &__files { display: grid; gap: 6px; min-width: 0; margin-top: 14px; }
   &__files h3 { margin: 0; color: $ink; font-size: 13px; font-weight: 600; }
   &__footer { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin-top: 14px; color: $muted; font-size: 12px; }

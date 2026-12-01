@@ -103,8 +103,6 @@ class Settings(BaseSettings):
     knowledge_max_context_characters: int = Field(default=8000, ge=1000, le=50000)
     knowledge_max_calls_per_run: int = Field(default=8, ge=1, le=100)
     knowledge_max_file_bytes: int = Field(default=20_000_000, ge=1_000_000, le=100_000_000)
-    # 自动知识库检索注入：每次提问自动检索并注入参考资料。
-    auto_retrieve_max_characters: int = Field(default=4000, ge=500, le=20000)
     # 联网搜索：Tavily API，密钥只在后端。
     tavily_api_key: SecretStr = SecretStr("")
     web_search_timeout_seconds: float = Field(default=10, gt=0, le=60)

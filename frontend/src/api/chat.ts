@@ -5,15 +5,64 @@ import { parseChatAttachment, type ChatAttachment } from './chatAttachments'
 import { parseChatReportRef, type ChatReportRef } from './chatReports'
 
 export interface Conversation { id: string; title: string; status: string; agent_profile_id?: string | null; updated_at: string }
-export interface Message { id: string; conversation_id: string; run_id: string | null; sequence: number; role: 'user' | 'assistant'; content: string; status: string; created_at?: string; agent_name?: string | null; model?: string | null; selected_resources?: string[]; attachments?: ChatAttachment[]; reports?: ChatReportRef[] }
+export interface Clarification {
+  id: string
+  question: string
+  reason?: string | null
+  mode: 'single' | 'multiple' | 'text'
+  options: string[]
+  exclusive_options?: string[]
+  status: 'pending' | 'answered' | 'dismissed'
+  selected_options: string[]
+  answer_text: string | null
+}
+export interface ClarificationAnswer { question_id: string; selected_options: string[]; text: string }
+export const clarificationTextLimit = 4000
+export interface MessageExecution {
+  continued_from: string | null
+  input_sequence: number
+  started_at: string | null
+  finished_at: string | null
+  has_activity: boolean
+}
+export interface Message {
+  id: string
+  conversation_id: string
+  run_id: string | null
+  sequence: number
+  role: 'user' | 'assistant'
+  content: string
+  status: string
+  created_at?: string
+  agent_name?: string | null
+  model?: string | null
+  selected_resources?: string[]
+  attachments?: ChatAttachment[]
+  reports?: ChatReportRef[]
+  clarification?: Clarification | null
+  execution?: MessageExecution | null
+}
 export type RunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
 export interface Run { id: string; conversation_id: string; status: RunStatus; model: string; error_code: string | null; error_message: string | null; started_at?: string | null; finished_at?: string | null }
-export interface Snapshot { run: Run; message: Message; approval?: Approval | null }
+export interface Snapshot { run: Run; message: Message; approval?: Approval | null; clarification?: Clarification | null }
 export interface MessagePage { title?: string | null; agent_profile_id?: string | null; items: Message[]; has_more: boolean; active_run_id: string | null }
 const RUN_STATUSES = ['pending', 'running', 'completed', 'failed', 'cancelled']
 
 function record(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null }
 function invalid(): never { throw new ApiError('服务返回的数据格式不正确', 502) }
+function stringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string')
+}
+function parseClarification(value: unknown): Clarification {
+  if (!record(value) || typeof value.id !== 'string' || typeof value.question !== 'string'
+    || !['single', 'multiple', 'text'].includes(String(value.mode))
+    || !['pending', 'answered', 'dismissed'].includes(String(value.status))
+    || !stringList(value.options) || !stringList(value.selected_options)
+    || !(value.exclusive_options === undefined || stringList(value.exclusive_options))
+    || !(value.reason == null || typeof value.reason === 'string')
+    || !(value.answer_text === null || typeof value.answer_text === 'string')) return invalid()
+  return value as unknown as Clarification
+}
 function parseConversation(value: unknown): Conversation {
   if (!record(value) || typeof value.id !== 'string' || typeof value.title !== 'string' || typeof value.status !== 'string' || typeof value.updated_at !== 'string') return invalid()
   const agent = value.agent_profile_id
@@ -23,6 +72,15 @@ function parseConversation(value: unknown): Conversation {
 function parseMessage(value: unknown): Message {
   if (!record(value) || typeof value.id !== 'string' || typeof value.conversation_id !== 'string' || !(value.run_id === null || typeof value.run_id === 'string') || typeof value.sequence !== 'number' || !['user', 'assistant'].includes(String(value.role)) || typeof value.content !== 'string' || !['streaming', 'completed', 'interrupted'].includes(String(value.status))) return invalid()
   const message = { ...value } as unknown as Message
+  if (value.execution != null) {
+    const entry = value.execution
+    if (!record(entry) || !(entry.continued_from === null || typeof entry.continued_from === 'string')
+      || typeof entry.input_sequence !== 'number' || !Number.isSafeInteger(entry.input_sequence) || entry.input_sequence < 1
+      || !(entry.started_at === null || typeof entry.started_at === 'string')
+      || !(entry.finished_at === null || typeof entry.finished_at === 'string')
+      || typeof entry.has_activity !== 'boolean') return invalid()
+  }
+  if (value.clarification != null) message.clarification = parseClarification(value.clarification)
   if (value.attachments !== undefined) {
     if (!Array.isArray(value.attachments)) return invalid()
     message.attachments = value.attachments.map(parseChatAttachment)
@@ -40,7 +98,13 @@ export function parseSnapshot(value: unknown): Snapshot {
   const message = parseMessage(value.message)
   if (message.run_id !== run.id || message.conversation_id !== run.conversation_id) return invalid()
   const approval = value.approval === undefined || value.approval === null ? null : parseApproval(value.approval)
-  return approval ? { run: run as unknown as Run, message, approval } : { run: run as unknown as Run, message }
+  const snapshot: Snapshot = { run: run as unknown as Run, message }
+  if (approval) snapshot.approval = approval
+  if (value.clarification != null) {
+    snapshot.clarification = parseClarification(value.clarification)
+    message.clarification = snapshot.clarification
+  }
+  return snapshot
 }
 export function isActive(run: Run): boolean { return run.status === 'pending' || run.status === 'running' }
 export async function listConversations(offset = 0): Promise<Conversation[]> {
@@ -67,14 +131,21 @@ export async function getMessages(id: string, afterSequence = 0): Promise<Messag
   if (!(agent === null || agent === undefined || typeof agent === 'string')) return invalid()
   return { title: typeof body.title === 'string' ? body.title : undefined, agent_profile_id: agent, items: body.items.map(parseMessage), has_more: body.has_more, active_run_id: body.active_run_id }
 }
-export async function createRun(id: string, content: string, key: string, attachmentIds: string[] = [], selection?: ComposerSelection): Promise<Snapshot> {
-  const body = attachmentIds.length ? { content, idempotency_key: key, attachment_ids: attachmentIds } : { content, idempotency_key: key }
-  return parseSnapshot(await requestJson('/api/conversations/' + encodeURIComponent(id) + '/runs', { method: 'POST', body: JSON.stringify({ ...body, selection }) }))
+export async function createRun(
+  id: string, content: string, key: string, attachmentIds: string[] = [], selection?: ComposerSelection,
+  answer?: ClarificationAnswer,
+): Promise<Snapshot> {
+  const body = { content, idempotency_key: key, attachment_ids: attachmentIds.length ? attachmentIds : undefined, selection, clarification_answer: answer }
+  return parseSnapshot(await requestJson('/api/conversations/' + encodeURIComponent(id) + '/runs', { method: 'POST', body: JSON.stringify(body) }))
 }
-export async function createRunWithFiles(id: string, content: string, key: string, files: File[], attachmentIds: string[], selection?: ComposerSelection): Promise<Snapshot> {
+export async function createRunWithFiles(
+  id: string, content: string, key: string, files: File[], attachmentIds: string[], selection?: ComposerSelection,
+  answer?: ClarificationAnswer,
+): Promise<Snapshot> {
   const form = new FormData()
   form.set('content', content)
   form.set('idempotency_key', key)
+  if (answer) form.set('clarification_answer', JSON.stringify(answer))
   if (attachmentIds.length) form.set('attachment_ids', JSON.stringify(attachmentIds))
   if (selection) form.set('selection', JSON.stringify(selection))
   for (const file of files) form.append('files', file, file.name)

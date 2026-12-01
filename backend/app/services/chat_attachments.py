@@ -32,6 +32,7 @@ MIB = 1024 * 1024
 MAX_FILE_BYTES = 8 * MIB
 MAX_MESSAGE_FILE_BYTES = 16 * MIB
 MAX_MULTIPART_BYTES = MAX_MESSAGE_FILE_BYTES + 256 * 1024
+RUN_FORM_FIELDS = ("content", "idempotency_key", "attachment_ids", "selection", "clarification_answer")
 MAX_TEXT = 12_000
 MAX_IMAGE_SIDE = 8192
 MAX_IMAGE_PIXELS = 25_000_000
@@ -209,7 +210,8 @@ async def attachment_form(request: Request) -> AsyncGenerator[FormData]:
 
     try:
         form = await MultiPartParser(
-            request.headers, bounded_stream(), max_files=MAX_CHAT_ATTACHMENTS, max_fields=4, max_part_size=100_000,
+            request.headers, bounded_stream(), max_files=MAX_CHAT_ATTACHMENTS,
+            max_fields=len(RUN_FORM_FIELDS), max_part_size=100_000,
         ).parse()
     except MultiPartException as exc:
         raise ApplicationError("CHAT_ATTACHMENT_FORM_INVALID", "附件表单无效，每条消息最多 4 个附件", 422) from exc
@@ -248,7 +250,9 @@ async def parse_attachment_run(request: Request, namespace: UUID) -> tuple[RunCr
         content = form.get("content", "")
         refs = form.get("attachment_ids", "[]")
         selection = form.get("selection", "{}")
-        if not isinstance(content, str) or not isinstance(refs, str) or not isinstance(selection, str):
+        answer = form.get("clarification_answer", "null")
+        if not (isinstance(content, str) and isinstance(refs, str) and isinstance(selection, str)
+                and isinstance(answer, str)):
             raise ApplicationError("CHAT_ATTACHMENT_FORM_INVALID", "问题格式不正确", 422)
         try:
             payload = RunCreate.model_validate({
@@ -256,11 +260,11 @@ async def parse_attachment_run(request: Request, namespace: UUID) -> tuple[RunCr
                 "idempotency_key": form.get("idempotency_key"),
                 "attachment_ids": json.loads(refs),
                 "selection": json.loads(selection),
+                "clarification_answer": json.loads(answer),
             })
         except (ValidationError, json.JSONDecodeError) as exc:
             raise ApplicationError("CHAT_ATTACHMENT_FORM_INVALID", "问题内容或提交标识格式不正确", 422) from exc
-        fields = ("content", "idempotency_key", "attachment_ids", "selection")
-        return payload, await read_attachments(form, namespace, fields=fields)
+        return payload, await read_attachments(form, namespace, fields=RUN_FORM_FIELDS)
 
 
 def attachment_context(view: ChatAttachmentView, text: str) -> str:

@@ -1,24 +1,55 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { authoringAction, createdObjectLink } from './chat/authoringTools'
+import { createdObjectLink } from './chat/authoringTools'
 import ExecutionProgress from './chat/ExecutionProgress.vue'
 import { getToolCalls, type ToolCall } from '../api/tools'
 import { copyDiagnosticId } from '../utils/diagnosticClipboard'
 import type { SourceChunk } from './chat/ChunkSourceCard.vue'
 
-const props = defineProps<{
+import type { Clarification } from '../api/chat'
+import type { ChatAttachment } from '../api/chatAttachments'
+import { activityLabel, timelineRows, type ActivityIcon, type TimelineRun } from './chat/executionTimeline'
+
+const props = withDefaults(defineProps<{
   runId: string
   messageStatus: string
   preload?: boolean
   summary?: string
+  hasActivity?: boolean
+  priorRuns?: TimelineRun[]
+  inputAttachments?: ChatAttachment[]
+  clarification?: Clarification | null
   progressTarget?: HTMLElement | null
-}>()
+}>(), {
+  hasActivity: undefined, summary: '', priorRuns: () => [], inputAttachments: () => [], clarification: null, progressTarget: null,
+})
 const emit = defineEmits<{ 'auto-chunks': [chunks: SourceChunk[]] }>()
 const calls = ref<ToolCall[]>([])
 const opened = ref(props.messageStatus === 'streaming')
 const loading = ref(false)
 const error = ref('')
+const previousCalls = ref<Record<string, ToolCall[]>>({})
+const historyError = ref('')
+const hasLoaded = ref(false)
+let historyGeneration = 0
+const runs = computed(() => [
+  ...(props.priorRuns ?? []),
+  { runId: props.runId, clarification: props.clarification, attachments: props.inputAttachments },
+])
+const callsByRun = computed(() => ({ ...previousCalls.value, [props.runId]: calls.value }))
+const orderedCalls = computed(() => runs.value.flatMap(run => callsByRun.value[run.runId] ?? []))
+const timeline = computed(() => timelineRows(runs.value, callsByRun.value))
+const showProcess = computed(() => Boolean(timeline.value.length || props.priorRuns.length ||
+  error.value || historyError.value || (!hasLoaded.value && props.hasActivity !== false)))
+const icons: Record<ActivityIcon, string> = {
+  attachment: 'M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h5',
+  search: 'M16 16l5 5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
+  question: 'M4 4h16v12H9l-5 4z', notice: 'M5 6h14M5 11h14M5 16h8',
+  check: 'm4 12 5 5L20 6', work: 'M5 7h14M5 12h10M5 17h7',
+  warning: 'm12 3 9 17H3zM12 9v5m0 3v.1',
+}
+
 const copyFeedback = ref<{ id: string; message: string } | null>(null)
 const POLL_MS = 1000
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -29,8 +60,9 @@ const statuses: Record<ToolCall['status'], string> = {
   cancelled: '已停止', denied: '已拒绝', expired: '已过期',
 }
 const errors: Record<string, string> = {
-  TOOL_TIMEOUT: '查询超时', TOOL_INVALID_ARGUMENTS: '查询条件无效', TOOL_CALL_LIMIT: '本次回答的查询次数已达上限',
+  TOOL_TIMEOUT: '查询超时', TOOL_INVALID_ARGUMENTS: '工具参数无效', TOOL_CALL_LIMIT: '本次回答可用的工具调用次数已达上限',
   TOOL_NO_PROGRESS: '重复查询没有新信息，已停止该查询路径',
+  PROGRESS_SOURCE_INVALID: '进展缺少本轮已完成的工作记录', PROGRESS_ALREADY_REPORTED: '这项进展已记录',
   TOOL_EXECUTION_FAILED: '查询服务暂时不可用', PROCESS_RESTARTED: '服务重启中断了查询',
   WORKSPACE_ACCESS_DENIED: '空间权限已失效', WORKSPACE_ARCHIVED: '空间已归档', ACCESS_REVOKED: '执行权限已失效',
   KNOWLEDGE_ACCESS_DENIED: '没有可访问的知识库', KNOWLEDGE_DISABLED: '知识库未启用',
@@ -47,7 +79,7 @@ const errors: Record<string, string> = {
   APPROVAL_UNAVAILABLE: '当前环境未启用写操作审批', SCHEDULE_DISABLED: '定时任务未启用',
 }
 function statusText(call: ToolCall): string {
-  if (call.status === 'completed') return call.approval_required ? '执行成功' : '查询成功'
+  if (call.tool_name === 'ask_user' && call.status === 'completed') return '已询问'
   return statuses[call.status]
 }
 async function copyId(id: string, event: MouseEvent): Promise<void> {
@@ -56,69 +88,26 @@ async function copyId(id: string, event: MouseEvent): Promise<void> {
   const message = await copyDiagnosticId(id, field)
   if (alive && props.runId === runId) copyFeedback.value = { id, message }
 }
-function resultText(call: ToolCall): string {
-  if (!call.result) return ''
-  try {
-    if (call.tool_name === 'search_knowledge_base' || call.tool_name === 'auto_knowledge_retrieval') {
-      const data = JSON.parse(call.result) as { chunks?: { document_name?: unknown }[] }
-      const chunks = Array.isArray(data.chunks) ? data.chunks : []
-      if (!chunks.length) return '知识库检索完成，未命中可引用来源。'
-      const names = [...new Set(chunks.map(chunk => typeof chunk.document_name === 'string' ? chunk.document_name : '未命名文档'))].slice(0, 3)
-      return '知识库检索完成，命中 ' + chunks.length + ' 条来源：' + names.join('、')
-    }
-    if (call.tool_name === 'list_knowledge_bases') {
-      const data = JSON.parse(call.result) as { count?: unknown; names?: unknown }
-      const names = Array.isArray(data.names) ? data.names.filter((item): item is string => typeof item === 'string') : []
-      return '知识库目录：' + (typeof data.count === 'number' ? data.count : names.length) + ' 个' + (names.length ? '（' + names.slice(0, 3).join('、') + '）' : '')
-    }
-    if (call.tool_name === 'create_scheduled_task') {
-      const data = JSON.parse(call.result) as { name?: unknown; cron?: unknown; cron_expression?: unknown; schedule_deleted?: boolean }
-      if (data.schedule_deleted) return '已创建的定时任务后来已删除'
-      return '已创建定时任务：' + (typeof data.name === 'string' ? data.name : '未命名') + (typeof (data.cron ?? data.cron_expression) === 'string' ? ' · ' + (data.cron ?? data.cron_expression) : '')
-    }
-    if (authoringAction(call.tool_name)) return '执行成功'
-    if (call.tool_name === 'load_skill') {
-      const data = JSON.parse(call.result) as { key?: unknown; version?: unknown }
-      return '已加载技能：' + (typeof data.key === 'string' ? data.key : '未知') + (typeof data.version === 'number' ? ' · v' + data.version : '')
-    }
-    const data = JSON.parse(call.result) as { days?: unknown; total?: unknown; counts?: Record<string, unknown> }
-    if (typeof data.days !== 'number' || typeof data.total !== 'number' || !data.counts) return '查询已完成'
-    const labels: Record<string, string> = { pending: '等待生成', running: '正在生成', completed: '已完成', failed: '失败', cancelled: '已停止' }
-    const parts = Object.entries(labels).filter(([key]) => typeof data.counts?.[key] === 'number' && Number(data.counts[key]) > 0)
-      .map(([key, label]) => label + ' ' + String(data.counts?.[key]))
-    return '最近 ' + data.days + ' 天，共 ' + data.total + ' 次运行（包含本次）。' + parts.join(' · ')
-  } catch { return '查询结果暂时无法展示' }
-}
 interface Progress { title?: string; role?: string; output?: string; steps?: { title: string; status: string }[]; attempt?: number; max_attempts?: number; next_retry_at?: string }
 function data(call: ToolCall): Progress {
   try { return call.result ? (JSON.parse(call.result) as Progress | null) ?? {} : {} } catch { return {} }
 }
 const steps = computed(() => {
-  const plan = [...calls.value].reverse().find(call => call.tool_name === 'update_plan' && call.status === 'completed')
+  const plan = [...orderedCalls.value].reverse().find(call => call.tool_name === 'update_plan' && call.status === 'completed')
   const items = plan ? data(plan).steps : undefined
   return Array.isArray(items) ? items.filter(step => typeof step?.title === 'string' && typeof step.status === 'string') : []
 })
-const agents = computed(() => calls.value.filter(call => call.tool_name === 'delegate_agent').map(call => {
+const agents = computed(() => orderedCalls.value.filter(call => call.tool_name === 'delegate_agent').map(call => {
   const { title, role, output } = data(call)
   return {
     id: call.id, status: call.status, title, role, output,
     error: call.error_code && (errors[call.error_code] ?? '子任务未完成，请参考主 Agent 的说明'),
   }
 }))
-const tools = computed(() => calls.value.filter(call => !['update_plan', 'delegate_tasks', 'delegate_agent', 'model_request'].includes(call.tool_name)))
-const objectLinks = computed(() => calls.value.flatMap(call => {
+const objectLinks = computed(() => orderedCalls.value.flatMap(call => {
   const link = createdObjectLink(call)
   return link ? [{ ...link, callId: call.id }] : []
 }))
-function toolLabel(call: ToolCall): string {
-  const names: Record<string, string> = {
-    get_my_run_stats: '我的运行统计', search_knowledge_base: '知识库检索',
-    inspect_analysis_data: '检查报表数据', run_python_analysis: '运行 Python 生成报表',
-    auto_knowledge_retrieval: '自动检索知识库', list_knowledge_bases: '知识库目录',
-    load_skill: '加载技能',
-  }
-  return authoringAction(call.tool_name) ?? names[call.tool_name] ?? '工具调用'
-}
 const activeStage = computed(() => {
   if (props.messageStatus !== 'streaming') return ''
   const call = [...calls.value].reverse().find(item => item.status === 'running' || item.status === 'awaiting_approval')
@@ -126,12 +115,10 @@ const activeStage = computed(() => {
   if (call.status === 'awaiting_approval') return '等待审批'
   if (call.tool_name === 'delegate_agent') return '子 Agent 协作中'
   if (call.tool_name === 'model_request') return data(call).next_retry_at ? '等待重试' : '正在生成'
-  return toolLabel(call) + '中'
+  return activityLabel(call) + '中'
 })
-const retries = computed(() => calls.value.filter(call => call.tool_name === 'model_request' && (call.status === 'failed' || (call.status === 'running' && data(call).next_retry_at))))
-const autoRetrieve = computed(() => {
-  const call = [...calls.value].reverse().find(c => c.tool_name === 'auto_knowledge_retrieval' && c.status === 'completed' && c.result)
-  if (!call?.result) return []
+function legacySources(call: ToolCall): SourceChunk[] {
+  if (!call.result) return []
   try {
     const parsed = JSON.parse(call.result) as { chunks?: unknown }
     const unique = new Map<number, SourceChunk>()
@@ -149,10 +136,27 @@ const autoRetrieve = computed(() => {
     }
     return [...unique.values()]
   } catch { return [] }
+}
+const sourceChunks = computed(() => {
+  const unique = new Map<number, SourceChunk>()
+  for (const call of calls.value) {
+    if (call.status !== 'completed') continue
+    const sources = call.tool_name === 'auto_knowledge_retrieval' ? legacySources(call) : call.source_chunks ?? []
+    for (const chunk of sources) {
+      if (!unique.has(chunk.index)) unique.set(chunk.index, chunk)
+    }
+  }
+  return [...unique.values()].sort((first, second) => first.index - second.index)
 })
-watch(autoRetrieve, chunks => emit('auto-chunks', chunks), { immediate: true })
+watch(sourceChunks, chunks => emit('auto-chunks', chunks), { immediate: true })
 const now = ref(Date.now())
-const clock = setInterval(() => { now.value = Date.now() }, 1000)
+const waitingRetry = computed(() => calls.value.some(call => call.tool_name === 'model_request' && call.status === 'running' && data(call).next_retry_at))
+watch(waitingRetry, (waiting, _, onCleanup) => {
+  if (!waiting) return
+  now.value = Date.now()
+  const clock = setInterval(() => { now.value = Date.now() }, POLL_MS)
+  onCleanup(() => clearInterval(clock))
+})
 function remaining(call: ToolCall): number {
   return Math.max(0, Math.ceil((Date.parse(data(call).next_retry_at ?? '') - now.value) / 1000)) || 0
 }
@@ -165,68 +169,185 @@ async function load(): Promise<void> {
     const rows = await getToolCalls(props.runId)
     if (!alive || token !== generation) return
     calls.value = rows
+    hasLoaded.value = true
   } catch (value) {
-    if (alive && token === generation) error.value = value instanceof Error ? value.message : '暂时无法读取工具记录'
+    if (alive && token === generation) {
+      calls.value = []
+      error.value = value instanceof Error ? value.message : '暂时无法读取工具记录'
+    }
   } finally {
     if (alive && token === generation) {
       loading.value = false
-      // 当前轮的进度入口位于标题栏，收起消息里的工具记录也要继续更新。
-      if ((opened.value || props.progressTarget) && props.messageStatus === 'streaming' && !error.value) {
+      // 仅轮询活动消息，收起或没有业务事件时也能发现新的进展。
+      if (props.messageStatus === 'streaming' && !error.value) {
         timer = setTimeout(() => { void load() }, POLL_MS)
       }
     }
   }
+}
+const priorIds = computed(() => (props.priorRuns ?? []).map(run => run.runId).join(','))
+async function loadHistory(): Promise<void> {
+  const token = ++historyGeneration
+  historyError.value = ''
+  previousCalls.value = {}
+  if (!opened.value || !props.priorRuns?.length) return
+  const ids = props.priorRuns.map(run => run.runId)
+  const results = await Promise.allSettled(ids.map(id => getToolCalls(id)))
+  if (!alive || historyGeneration !== token) return
+  const records: Record<string, ToolCall[]> = {}
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') records[ids[index]] = result.value
+    else historyError.value = '部分前序执行记录未能读取'
+  })
+  previousCalls.value = records
+}
+function retry(): void {
+  if (error.value) void load()
+  if (historyError.value) void loadHistory()
 }
 function toggle(event: Event): void {
   if (event.target !== event.currentTarget) return
   const open = (event.target as HTMLDetailsElement).open
   if (open === opened.value) return
   opened.value = open
-  if (opened.value) void load()
-  else if (!props.preload && !props.progressTarget) { generation++; clearTimeout(timer); loading.value = false }
+  if (open && props.hasActivity !== false && !loading.value) void load()
 }
-onMounted(() => { if (opened.value || props.preload || props.progressTarget) void load() })
-watch(() => [props.messageStatus, props.preload, props.progressTarget] as const, ([status], [previous]) => {
+watch([opened, priorIds], () => { void loadHistory() }, { immediate: true })
+function shouldLoad(): boolean {
+  return props.messageStatus === 'streaming' ||
+    (props.hasActivity !== false && Boolean(opened.value || props.preload || props.progressTarget))
+}
+onMounted(() => { if (shouldLoad()) void load() })
+watch(() => [props.messageStatus, props.preload, props.progressTarget, props.hasActivity] as const, ([status], [previous]) => {
   if (previous === 'streaming' && status !== 'streaming') opened.value = false
-  if (opened.value || props.preload || props.progressTarget || previous === 'streaming') void load()
+  if (shouldLoad() || previous === 'streaming') void load()
 })
-onBeforeUnmount(() => { alive = false; generation++; clearTimeout(timer); clearInterval(clock) })
+onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearTimeout(timer) })
 </script>
 
 <template>
   <details
+    v-if="showProcess"
     class="tool-calls"
     :open="opened"
     @toggle="toggle"
   >
     <summary class="tool-calls__heading">
-      {{ activeStage || summary || (messageStatus === 'streaming' ? '正在处理' : '执行记录') }}
-      <span>· {{ opened ? '收起执行过程' : '查看执行过程' }}</span>
+      <span v-if="activeStage || summary">{{ activeStage || summary }} · </span>
+      {{ opened ? '收起执行过程' : '查看执行过程' }}
+      <i
+        aria-hidden="true"
+        class="tool-calls__chevron"
+      />
     </summary>
     <p
-      v-if="error"
+      v-if="error || historyError"
       class="tool-calls__error"
       role="alert"
     >
-      {{ error }} <button
+      {{ error || historyError }}
+      <button
         type="button"
-        @click="load"
+        @click="retry"
       >
         重新读取
       </button>
     </p>
     <p
-      v-else-if="loading && !calls.length"
+      v-if="loading && !timeline.length"
       class="tool-calls__hint"
     >
       正在读取执行记录…
     </p>
     <p
-      v-else-if="!calls.length"
+      v-else-if="!timeline.length && !error && !historyError"
       class="tool-calls__hint"
     >
       本次回答尚无工具调用记录。
     </p>
+    <ol
+      v-if="timeline.length"
+      class="tool-calls__list"
+      aria-label="执行时间线"
+    >
+      <li
+        v-for="item in timeline"
+        :key="item.id"
+        class="tool-calls__item"
+        :data-icon="item.icon"
+      >
+        <span
+          class="tool-calls__icon"
+          aria-hidden="true"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+          ><path :d="icons[item.icon]" /></svg>
+        </span>
+        <div class="tool-calls__entry">
+          <div class="tool-calls__line">
+            <strong>{{ item.title }}</strong>
+            <small v-if="item.call && (item.call.status !== 'completed' || item.call.approval_required || item.title === activityLabel(item.call))">
+              {{ statusText(item.call) }}<template v-if="item.call.approval_required"> · 需审批</template>
+            </small>
+          </div>
+          <p
+            v-if="item.detail"
+            class="tool-calls__result"
+          >
+            {{ item.detail }}
+          </p>
+          <div
+            v-if="item.choices?.length || item.note"
+            class="tool-calls__confirmation"
+          >
+            <span
+              v-for="choice in item.choices"
+              :key="choice"
+              class="tool-calls__choice"
+            ><span aria-hidden="true">✓ </span>{{ choice }}</span>
+            <span v-if="item.note">补充：{{ item.note }}</span>
+          </div>
+          <p
+            v-if="item.call?.tool_name === 'model_request' && item.call.status === 'running'"
+            class="tool-calls__hint"
+            role="status"
+          >
+            网络异常，{{ remaining(item.call) }} 秒后重试 · 已请求 {{ data(item.call).attempt }}/{{ data(item.call).max_attempts }} 次
+          </p>
+          <p
+            v-else-if="item.call?.error_code && item.call.status !== 'cancelled'"
+            class="tool-calls__hint"
+          >
+            {{ errors[item.call.error_code] ?? (item.call.tool_name === 'model_request' ? '模型请求失败，可在当前对话重试。' : '操作未完成') }}
+          </p>
+          <details
+            v-if="item.call?.status === 'failed'"
+            class="tool-calls__diagnostic"
+          >
+            <summary>诊断信息</summary>
+            <div>
+              <span>诊断编号 <code>{{ item.id }}</code></span>
+              <button
+                type="button"
+                @click="copyId(item.id, $event)"
+              >
+                复制诊断编号
+              </button>
+              <span
+                v-if="copyFeedback?.id === item.id"
+                role="status"
+              >{{ copyFeedback.message }}</span>
+            </div>
+          </details>
+        </div>
+      </li>
+    </ol>
     <Teleport
       :to="progressTarget ?? 'body'"
       :disabled="!progressTarget"
@@ -241,63 +362,14 @@ onBeforeUnmount(() => { alive = false; generation++; clearTimeout(timer); clearI
         @retry="load"
       />
     </Teleport>
-    <p
-      v-for="retry in retries"
-      :key="retry.id"
-      class="tool-calls__hint"
-      role="status"
-    >
-      <template v-if="retry.status === 'running'">
-        网络异常，{{ remaining(retry) }} 秒后重试 · 已请求 {{ data(retry).attempt }}/{{ data(retry).max_attempts }} 次
-      </template>
-      <template v-else>
-        模型请求失败 · {{ retry.error_code }}，可在当前对话重试。
-      </template>
-    </p>
-    <ol
-      v-if="tools.length"
-      class="tool-calls__list"
-    >
-      <li
-        v-for="call in tools"
-        :key="call.id"
-        class="tool-calls__item"
-      >
-        <div class="tool-calls__line">
-          <span>{{ toolLabel(call) }}<em v-if="call.approval_required"> · 需审批</em></span>
-          <span :class="{ 'tool-calls__status--failed': call.status === 'failed' || call.status === 'denied' || call.status === 'expired' }">{{ statusText(call) }}</span>
-        </div>
-        <p
-          v-if="call.status === 'completed'"
-          class="tool-calls__result"
-        >
-          {{ resultText(call) }}
-        </p>
-        <p
-          v-else-if="call.error_code && call.status !== 'cancelled'"
-          class="tool-calls__hint"
-        >
-          {{ errors[call.error_code] ?? '查询未完成' }}
-        </p>
-        <div
-          v-if="call.status === 'failed'"
-          class="tool-calls__diagnostic"
-        >
-          <span>诊断编号 <code>{{ call.id }}</code></span>
-          <button
-            type="button"
-            @click="copyId(call.id, $event)"
-          >
-            复制诊断编号
-          </button>
-          <span
-            v-if="copyFeedback?.id === call.id"
-            role="status"
-          >{{ copyFeedback.message }}</span>
-        </div>
-      </li>
-    </ol>
   </details>
+  <p
+    v-else-if="messageStatus === 'interrupted'"
+    class="tool-calls__hint"
+    role="status"
+  >
+    {{ summary || '本轮生成已中断' }}
+  </p>
   <div
     v-if="objectLinks.length"
     class="tool-calls__objects"
@@ -316,21 +388,31 @@ onBeforeUnmount(() => { alive = false; generation++; clearTimeout(timer); clearI
 <style scoped lang="scss">
 @use '../styles/variables' as *;
 .tool-calls {
-  margin: 8px 0 16px; font-size: 12px;
-  &[open] { padding: 8px 12px; border-left: 2px solid $line; background: $sidebar; }
-  &__objects { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 8px 0 12px; font-size: 13px; a { color: $green; } }
-  &__heading { color: $muted; cursor: pointer; padding: 3px 0; span { color: $green; } }
-  &__list { padding: 0; margin: 12px 0 0; list-style: none; }
-  &__item + &__item { margin-top: 14px; padding-top: 12px; border-top: 1px solid $line; }
-  &__line { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; color: $green; em { color: $log-warning; font-style: normal; font-size: 10px; } }
-  &__status--failed, &__error { color: $log-error; }
-  &__result, &__hint, &__error { line-height: 1.9; margin: 8px 0 0; overflow-wrap: anywhere; }
-  &__hint { color: $muted; }
-  &__diagnostic {
-    display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin-top: 6px;
-    color: $muted; font-size: 11px; overflow-wrap: anywhere;
-    button { padding: 0; }
+  margin: 10px 0 16px; min-width: 0; font-size: 13px;
+  &[open] { padding: 12px clamp(12px, 2vw, 20px) 15px; border: 1px solid $line; border-radius: $panel-radius; background: $paper; }
+  &__heading {
+    display: flex; align-items: center; gap: 4px; min-height: 24px; width: fit-content;
+    color: $muted; cursor: pointer; list-style: none;
+    &::-webkit-details-marker { display: none; }
+    &:focus-visible { outline: 2px solid $green; outline-offset: 3px; }
   }
+  &__chevron { width: 7px; height: 7px; margin: 0 3px 3px 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+  &[open] > &__heading &__chevron { margin-bottom: -3px; transform: rotate(225deg); }
+  &__list { padding: 0; margin: 12px 0 0; list-style: none; }
+  &__item { position: relative; display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 12px; }
+  &__item:not(:last-child) { padding-bottom: 18px; }
+  &__item:not(:last-child)::after { position: absolute; inset: 24px auto 0 12px; width: 2px; content: ''; background: $line; }
+  &__icon { display: grid; place-items: center; align-self: start; width: 26px; height: 26px; color: $green; background: $sidebar; border-radius: 50%; }
+  &__icon svg { width: 16px; height: 16px; }
+  &__item[data-icon="warning"] &__icon { color: $log-warning; background: $log-warning-bg; }
+  &__entry { align-self: center; min-width: 0; overflow-wrap: anywhere; }
+  &__line { display: flex; flex-wrap: wrap; gap: 3px 9px; align-items: baseline; color: $ink; line-height: 1.75; strong { font-size: 14px; } small { color: $muted; } }
+  &__result, &__hint, &__error { margin: 3px 0 0; color: $muted; line-height: 1.65; overflow-wrap: anywhere; }
+  &__error { color: $log-error; }
+  &__confirmation { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; margin-top: 3px; color: $muted; white-space: pre-wrap; }
+  &__choice { padding: 2px 7px; border-radius: 4px; background: $selection; color: $green; }
+  &__diagnostic { font-size: 12px; color: $muted; margin: 3px 0 0; summary { cursor: pointer; } div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; } }
+  &__objects { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 8px 0 12px; font-size: 13px; a { color: $green; } }
   button { color: $green; background: transparent; border: 0; text-decoration: underline; }
 }
 </style>
