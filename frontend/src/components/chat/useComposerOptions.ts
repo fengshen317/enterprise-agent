@@ -102,9 +102,11 @@ export function useComposerOptions(id: ComputedRef<string>, scope: ComputedRef<s
   }
   const chosen = computed(() => (['skills', 'connectors'] as const).flatMap(kind =>
     (options.value?.[kind] ?? []).filter(item => selection.value[kind]?.includes(item.key)).map(item => ({ ...item, kind }))))
+  const enterpriseModelKey = (id: string): string => 'enterprise:' + id
   const modelOptions = computed<ComposerOption[]>(() => models.value ? [
     ...models.value.profiles.map(profile => ({ key: profile.id, name: profile.model_id })),
     { key: 'shared', name: models.value.shared_default.model_id },
+    ...(models.value.enterprise_models ?? []).map(profile => ({ key: enterpriseModelKey(profile.id), name: profile.model_id })),
   ] : [])
   const defaultModel = computed(() => models.value?.profiles.find(item => item.active)?.id ?? 'shared')
   const modelKey = computed(() => selection.value.model ?? defaultModel.value)
@@ -131,5 +133,5 @@ export function useComposerOptions(id: ComputedRef<string>, scope: ComputedRef<s
   onScopeDispose(() => { alive = false })
   return { models, options, usage, selection, modelName, modelKey, modelOptions, defaultModel, optionError, modelError,
     usageError, compressing, notice, chosen, capacity, inputCharacters, used, percent, refreshUsage, refreshOptions,
-    refreshModels, compress, save, toggle, payload }
+    refreshModels, compress, save, toggle, payload, enterpriseModelKey }
 }

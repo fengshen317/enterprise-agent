@@ -437,14 +437,20 @@ class RssConnector:
             return await self.call("recent", arguments.model_dump())
 
         def audit(arguments: BaseModel, result: object) -> dict[str, object]:
+            """记录查询范围、篇数和部分失败情况，避免持久化订阅地址。"""
             data = result if isinstance(result, dict) else {}
-            feeds = data.get("feeds", [])
-            return {
+            feeds = data.get("feeds")
+            summary = {
                 "hours": arguments.model_dump().get("hours"),
                 "status": data.get("status"),
                 "returned_count": data.get("returned_count"),
-                "recovered_fake_ip_feeds": sum(row.get("recovered_fake_ip") is True for row in feeds),
+                "truncated": data.get("truncated"),
             }
+            if isinstance(feeds, list):
+                rows = [row for row in feeds if isinstance(row, dict)]
+                summary["failed_feed_count"] = sum(row.get("status") == "failed" for row in rows)
+                summary["recovered_fake_ip_feeds"] = sum(row.get("recovered_fake_ip") is True for row in rows)
+            return summary
 
         return [
             ToolSpec(

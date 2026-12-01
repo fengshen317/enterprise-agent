@@ -110,6 +110,12 @@ async def test_rss_install_configure_call_and_restart(
         executor = ToolExecutor(factory, runtime.settings, snapshot.run.id, registry=app.state.tool_registry)
         invoked = json.loads(await executor.invoke("rss__recent", {"hours": 24}))
         assert invoked["ok"] and invoked["data"]["status"] == "partial"
+        calls = (await client.get(f"/api/runs/{snapshot.run.id}/tool-calls")).json()
+        partial_audit = next(record["result"] for record in calls if '"partial"' in (record["result"] or ""))
+        assert json.loads(partial_audit) == {
+            "hours": 24, "status": "partial", "returned_count": 1, "truncated": False,
+            "failed_feed_count": 1, "recovered_fake_ip_feeds": 0,
+        }
         assert (await client.get("/api/connectors/rss")).json()["status"] == "degraded"
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as member:
             async with factory() as session:

@@ -118,6 +118,71 @@ it('展示旧腾讯会议调用的具体动作、新审计的本页结果和失�
   wrapper.unmount()
 })
 
+it('Tavily 时间线显示检索词、结果和来源，旧记录保留实际可用的信息', async () => {
+  const personalSearch = { ...row, tool_name: 'tavily_search__search' }
+  vi.mocked(getToolCalls).mockResolvedValue([
+    { ...personalSearch, id: 'new', result: JSON.stringify({
+      query: '腾讯会议 Webhook', result_count: 3,
+      sources: [
+        { title: '官方说明', url: 'https://example.org/events' },
+        { title: '不安全链接', url: 'javascript:alert(1)' },
+      ],
+    }) },
+    { ...personalSearch, id: 'old', result: '{"action":"search"}' },
+    { ...row, id: 'builtin', tool_name: 'web_search',
+      result: JSON.stringify({ query: '事件订阅', result_count: 1, urls: ['https://example.org/help'] }) },
+    { ...personalSearch, id: 'empty', result: '{"query":"空查询","result_count":0,"sources":[]}' },
+  ])
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
+  await flushPromises()
+  const [recent, old, builtin, empty] = wrapper.findAll('.tool-calls__item')
+  expect(recent.text()).toContain('Tavily · 联网搜索')
+  expect(recent.text()).toContain('检索词「腾讯会议 Webhook」')
+  expect(recent.text()).toContain('返回 3 条结果')
+  expect(recent.findAll('a')).toHaveLength(1)
+  expect(recent.get('a').text()).toBe('官方说明')
+  expect(recent.get('a').attributes('href')).toBe('https://example.org/events')
+  expect(old.text()).toContain('历史记录未保存搜索详情')
+  expect(old.text()).not.toContain('未返回结果')
+  expect(builtin.text()).toContain('检索词「事件订阅」')
+  expect(builtin.get('a').attributes('href')).toBe('https://example.org/help')
+  expect(empty.text()).toContain('未返回结果')
+  wrapper.unmount()
+})
+
+it('内置插件显示本次查询结果，扩展插件显示结构摘要，旧记录不冒充零条', async () => {
+  const examples = [
+    ['rss__recent', { hours: 24, returned_count: 5, status: 'partial', failed_feed_count: 2, truncated: true },
+      'RSS 订阅 · 查询近期文章', '最近 24 小时 · 返回 5 篇文章 · 2 个订阅源读取失败 · 仅返回部分匹配文章'],
+    ['qq_mail__search_messages', { unread_only: true, returned_count: 2, matched_count: 8, subject: 'private' },
+      'QQ 邮箱 · 搜索邮件', '仅搜索未读邮件 · 匹配 8 封邮件 · 返回 2 封邮件'],
+    ['qq_mail__read_message', { attachment_count: 0, truncated: true, body: 'private' },
+      'QQ 邮箱 · 读取邮件', '附件 0 个 · 仅返回部分正文'],
+    ['ima__search_note', { by_title: true, returned_count: 0 }, 'ima · 搜索笔记', '按标题搜索 · 未返回笔记'],
+    ['tencent_news__hot', { channel: '要闻', returned_count: 3 }, '腾讯新闻 · 查看热点', '频道「要闻」 · 返回 3 条新闻'],
+    ['tencent_news__search', { query: '科技', result_kind: 'text' }, '腾讯新闻 · 搜索新闻', '检索词「科技」 · 收到文本结果'],
+    ['fund_market__fund_nav', { status: 'available', as_of: '2026-12-01', nav: 'private' },
+      '基金行情 · 查询基金净值', '已返回数据 · 数据时间 2026-12-01'],
+    ['fund_market__fund_estimate', { status: 'unavailable' }, '基金行情 · 查询盘中估值', '本次暂无数据'],
+    ['yangjibao__list_holdings', { fund_count: 4, holdings: ['private'] }, '养基宝 · 查询持仓', '返回 4 只基金'],
+    ['example__list', { result_kind: 'list', returned_count: 0 }, 'example · list', '本次返回空列表'],
+    ['ima__search_knowledge', { action: 'search_knowledge' }, 'ima · 搜索知识库条目', '未保存结果摘要'],
+  ] as const
+  vi.mocked(getToolCalls).mockResolvedValue(examples.map(([tool_name, result], index) => ({
+    ...row, id: `connector-${index}`, tool_name, result: JSON.stringify(result),
+  })))
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
+  await flushPromises()
+  const items = wrapper.findAll('.tool-calls__item')
+  expect(items).toHaveLength(examples.length)
+  examples.forEach(([, , title, detail], index) => {
+    expect(items[index].text()).toContain(title)
+    expect(items[index].get('.tool-calls__result').text()).toBe(detail)
+  })
+  expect(wrapper.text()).not.toContain('private')
+  wrapper.unmount()
+})
+
 it('同一制度的多次检索显示各自可见的查询词和命中数，长词单行节选', async () => {
   const source = { index: 1, document_name: '差旅制度', content: '制度依据', similarity: null }
   const search = { ...row, tool_name: 'search_knowledge_base', source_chunks: [source] }

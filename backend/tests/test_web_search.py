@@ -54,9 +54,15 @@ def test_web_search_audit_no_content() -> None:
     spec = web_search_spec(settings)
     result = {
         "query": "test",
-        "results": [{"title": "Page", "url": "https://example.com", "content": "secret content", "score": 0.9}],
+        "results": [
+            {"title": "Page", "url": "https://example.com", "content": "secret content", "score": 0.9},
+            {"title": "Unsafe", "url": "javascript:alert(1)"},
+            {"title": "Private", "url": "https://example.com/?api_key=secret-key"},
+        ],
     }
     audit = spec.audit(WebSearchArgs(query="test"), result)
-    assert audit["result_count"] == 1
+    assert audit["result_count"] == 3
     assert "secret content" not in str(audit)
     assert audit["urls"] == ["https://example.com"]
+    assert audit["sources"] == [{"title": "Page", "url": "https://example.com"}]
+    assert "secret-key" not in str(audit)

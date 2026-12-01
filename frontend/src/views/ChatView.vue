@@ -187,6 +187,12 @@ function showError(value: unknown): void {
   error.value = value instanceof Error ? value.message : '操作失败，请重试'
   if (value instanceof ApiError && value.requestId) error.value += ' · 请求标识：' + value.requestId
 }
+function selectModel(key: string): void {
+  // 接续询问时，显式选择默认模型要覆盖原运行中的选择。
+  const model = key === controls.defaultModel && !pendingQuestion.value ? undefined : key
+  controls.save({ ...controls.selection, model })
+  dialog.value = null
+}
 async function refreshList(append = false): Promise<void> {
   const key = draftScope.value?.join(':')
   const items = await listConversations(append ? conversations.value.length : 0)
@@ -983,7 +989,7 @@ onBeforeUnmount(() => {
           class="chat__choice"
           type="button"
           :aria-pressed="controls.modelKey === profile.id"
-          @click="controls.save({ ...controls.selection, model: profile.id === controls.defaultModel ? undefined : profile.id }); dialog = null"
+          @click="selectModel(profile.id)"
         >
           {{ profile.model_id }} · {{ profile.name }} <span v-if="controls.modelKey === profile.id">✓</span>
         </button>
@@ -992,10 +998,26 @@ onBeforeUnmount(() => {
           class="chat__choice"
           type="button"
           :aria-pressed="controls.modelKey === 'shared'"
-          @click="controls.save({ ...controls.selection, model: controls.defaultModel === 'shared' ? undefined : 'shared' }); dialog = null"
+          @click="selectModel('shared')"
         >
           {{ controls.models.shared_default.model_id }} <span v-if="controls.modelKey === 'shared'">✓</span>
         </button>
+        <template v-if="controls.models.enterprise_models?.length">
+          <small>企业模型池</small>
+          <button
+            v-for="profile in controls.models.enterprise_models"
+            :key="profile.id"
+            class="chat__choice"
+            type="button"
+            :aria-pressed="controls.modelKey === controls.enterpriseModelKey(profile.id)"
+            @click="selectModel(controls.enterpriseModelKey(profile.id))"
+          >
+            {{ profile.name }}<template v-if="profile.name !== profile.model_id">
+              · {{ profile.model_id }}
+            </template>
+            <span v-if="controls.modelKey === controls.enterpriseModelKey(profile.id)">✓</span>
+          </button>
+        </template>
       </template>
       <RouterLink
         to="/account/models"

@@ -11,7 +11,7 @@ from app.capabilities.registry import ToolRegistry
 from app.core.errors import ApplicationError
 from app.schemas.admin import AdminAuditView, MemberCreate, MemberPage, MemberUpdate, MemberView
 from app.schemas.auth import ResourceScope
-from app.schemas.model_profiles import ModelProfileDraft, ModelProfileEdit, ModelProfileView
+from app.schemas.model_profiles import ModelAvailability, ModelProfileDraft, ModelProfileEdit, ModelProfileView
 from app.services.admin import AdminService
 from app.services.config_probe import ConfigCheck, probe_connections
 from app.services.config_service import ConfigGroup, ConfigItem, ConfigService
@@ -270,6 +270,18 @@ async def test_model_profile_edit(
     config: ConfigService = request.app.state.config_service
     draft = await config.model_edit_preview(profile_id, identity.user_id, body)
     return await probe_connections(await config.settings_for_test("llm", draft.config_values()), "llm")
+
+
+@router.patch("/model-profiles/{profile_id}/availability", response_model=ModelAvailability)
+async def set_model_availability(
+    profile_id: UUID, body: ModelAvailability, request: Request, response: Response,
+    identity: SystemAdminDependency,
+) -> ModelAvailability:
+    """独立控制成员能否选用该企业模型。"""
+    response.headers["Cache-Control"] = "no-store"
+    config: ConfigService = request.app.state.config_service
+    await config.set_model_availability(profile_id, body.available_to_members, identity.user_id)
+    return body
 
 
 @router.post("/model-profiles/{profile_id}/activate", response_model=list[ConfigItem])

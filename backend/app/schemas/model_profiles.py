@@ -1,9 +1,15 @@
 """可保存并切换的语言模型配置。"""
 
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool, StringConstraints, model_validator
+
+ENTERPRISE_SELECTION_PREFIX = "enterprise:"
+EnterpriseModelSelection = Annotated[str, StringConstraints(
+    pattern=rf"^{ENTERPRISE_SELECTION_PREFIX}[0-9a-fA-F]{{8}}(?:-[0-9a-fA-F]{{4}}){{3}}-[0-9a-fA-F]{{12}}$",
+)]
+ModelSelection = UUID | Literal["shared"] | EnterpriseModelSelection
 
 
 class ModelProfileFields(BaseModel):
@@ -54,6 +60,22 @@ class ModelProfileView(ModelProfileFields):
     id: UUID
     active: bool
     has_api_key: bool
+    available_to_members: bool = False
+
+
+class ModelAvailability(BaseModel):
+    """管理员发布或收回企业模型的按次选择权限。"""
+
+    model_config = ConfigDict(extra="forbid")
+    available_to_members: StrictBool
+
+
+class EnterpriseModelOption(BaseModel):
+    """问答选择器只需要公开标识和显示名称。"""
+
+    id: UUID
+    name: str
+    model_id: str
 
 
 class PersonalModelDraft(ModelProfileDraft):
@@ -79,7 +101,8 @@ class PersonalModelEdit(ModelProfileEdit):
 
 
 class PersonalModelsView(BaseModel):
-    """个人模型与空间提供的公共默认项。"""
+    """个人模型、公共默认项和企业开放的问答选项。"""
 
     profiles: list[ModelProfileView]
     shared_default: ModelProfileFields
+    enterprise_models: list[EnterpriseModelOption]

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from app.capabilities.spec import ToolSpec
+from app.connectors.activity import connector_result_audit
 from app.connectors.base import (
     ConfigField,
     ConnectorError,
@@ -312,7 +313,7 @@ class CliConnector:
                 return await self.call(_name, raw_args)
 
             def audit(arguments: Any, result: object, _name: str = defn.name) -> dict[str, object]:
-                """记录工具和参数名，腾讯会议追加允许展示的结果摘要。
+                """记录结果摘要，腾讯会议追加业务字段。
 
                 Args:
                     arguments: 调用参数。
@@ -323,7 +324,9 @@ class CliConnector:
                     脱敏审计摘要。
                 """
                 raw_args = arguments.model_dump() if hasattr(arguments, "model_dump") else {}
-                summary = meeting_activity(_name, raw_args, result) if self.key == "tmeet" else {}
+                summary = (
+                    meeting_activity(_name, raw_args, result) if self.key == "tmeet" else connector_result_audit(result)
+                )
                 return {"tool": _name, "args_keys": list(raw_args.keys()), **summary}
 
             specs.append(

@@ -152,6 +152,10 @@ def test_tool_specs_mapping(settings: Settings, api_config: dict[str, Any]) -> N
     assert spec.risk == "read"
     assert spec.source == "connector"
     assert spec.connector_key == "test_api"
+    arguments = spec.args_model.model_validate({"query": "private-query"})
+    assert spec.audit(arguments, [{"body": "private-body"}]) == {
+        "tool": "search", "args_keys": ["query"], "result_kind": "list", "returned_count": 1,
+    }
 
 
 def test_tool_specs_with_policy_override(settings: Settings, api_config: dict[str, Any]) -> None:

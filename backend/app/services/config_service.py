@@ -10,16 +10,25 @@ from uuid import UUID, uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import BaseModel, SecretStr, ValidationError
-from sqlalchemy import delete, exists, or_, select, true
+from sqlalchemy import Select, delete, exists, func, or_, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.core.secret_files import cipher_for
 from app.models.config import IntegrationConfig
 from app.models.conversation import Run
-from app.schemas.model_profiles import ModelProfileDraft, ModelProfileEdit, ModelProfileFields, ModelProfileView
+from app.schemas.model_profiles import (
+    ENTERPRISE_SELECTION_PREFIX,
+    EnterpriseModelOption,
+    ModelProfileDraft,
+    ModelProfileEdit,
+    ModelProfileFields,
+    ModelProfileView,
+    ModelSelection,
+)
 from app.services.accounts import MAX_MEMBER_PASSWORD_LENGTH, MIN_MEMBER_PASSWORD_LENGTH
 
 logger = logging.getLogger(__name__)
@@ -49,6 +58,7 @@ MANAGED_KEYS: dict[str, tuple[bool, str]] = {
 ConfigGroup = Literal["llm", "search"]
 SEARCH_KEYS = frozenset({"tavily_api_key", "web_search_timeout_seconds", "web_search_max_results"})
 PROFILE_PREFIX = "llm-profile:"
+ENTERPRISE_POOL_PREFIX = "llm-pool:"
 ACTIVE_PROFILE_KEY = "llm-active-profile"
 PERSONAL_PROFILE_PREFIX = "personal-model:"
 PERSONAL_ACTIVE_PREFIX = "personal-active:"
@@ -264,12 +274,15 @@ class ConfigService:
             logger.info("config_updated", extra={"keys": list(values)})
 
     @staticmethod
-    def _profile_view(profile: ModelProfileDraft, profile_id: UUID, active: bool) -> ModelProfileView:
+    def _profile_view(
+        profile: ModelProfileDraft, profile_id: UUID, active: bool, available_to_members: bool = False,
+    ) -> ModelProfileView:
         """转换为可公开给管理页面的模型选项。"""
         return ModelProfileView(
             **profile.model_dump(exclude={"api_key"}),
             id=profile_id,
             active=active,
+            available_to_members=available_to_members,
             has_api_key=bool(profile.api_key.get_secret_value().strip()),
         )
 
@@ -299,12 +312,66 @@ class ConfigService:
             )).all()
             if not rows:
                 return []
+            opened = set() if user_id else set(await session.scalars(
+                self._open_enterprise_profiles().with_only_columns(IntegrationConfig.key),
+            ))
             cipher = await self._cipher(create=False)
             return [self._profile_view(
                 self._decode_profile(row, cipher),
                 UUID(row.key.removeprefix(prefix)),
                 active is not None and active.value == row.key.removeprefix(prefix),
+                row.key in opened,
             ) for row in rows]
+
+    @staticmethod
+    def _open_enterprise_profiles() -> Select[tuple[IntegrationConfig]]:
+        """只返回已获准供成员使用的企业档案。
+
+        Returns:
+            在一次查询里核对开放状态和档案存在性的语句。
+        """
+        availability = aliased(IntegrationConfig)
+        flag_key = func.replace(IntegrationConfig.key, PROFILE_PREFIX, ENTERPRISE_POOL_PREFIX)
+        return select(IntegrationConfig).join(availability, availability.key == flag_key).where(
+            IntegrationConfig.key.startswith(PROFILE_PREFIX), availability.value == "true",
+        )
+
+    async def list_open_enterprise_models(self) -> list[EnterpriseModelOption]:
+        """列出独立于企业默认的开放模型。
+
+        Returns:
+            仅含模型 ID 和名称的成员选项。
+        """
+        async with self._lock, self._factory() as session:
+            rows = (await session.scalars(self._open_enterprise_profiles().order_by(
+                IntegrationConfig.updated_at.desc(), IntegrationConfig.key,
+            ))).all()
+            if not rows:
+                return []
+            cipher = await self._cipher(create=False)
+            options = []
+            for row in rows:
+                draft = self._decode_profile(row, cipher)
+                options.append(EnterpriseModelOption(
+                    id=UUID(row.key.removeprefix(PROFILE_PREFIX)), name=draft.name, model_id=draft.model_id,
+                ))
+            return options
+
+    async def set_model_availability(self, profile_id: UUID, available: bool, user_id: UUID) -> None:
+        """单独保存开放标记，以兼容已有档案及旧版本的密文结构。
+
+        Args:
+            profile_id: 企业档案标识。
+            available: 是否供成员选择。
+            user_id: 已授权系统管理员标识。
+        """
+        async with self._lock, self._factory.begin() as session:
+            profile = await session.get(IntegrationConfig, f"{PROFILE_PREFIX}{profile_id}", with_for_update=True)
+            if profile is None:
+                raise ApplicationError("MODEL_PROFILE_NOT_FOUND", "找不到这个企业模型", 404)
+            await self._write(
+                session, {f"{ENTERPRISE_POOL_PREFIX}{profile_id}": "true" if available else "false"}, user_id,
+            )
 
     async def add_model_profile(
         self, draft: ModelProfileDraft, user_id: UUID, *, personal: bool = False, make_default: bool = False,
@@ -377,9 +444,13 @@ class ConfigService:
                 elif not personal and active:
                     stored.update(await self._stored_config(values))
                 await self._write(session, stored, user_id)
+                available = False
+                if not personal:
+                    availability = await session.get(IntegrationConfig, f"{ENTERPRISE_POOL_PREFIX}{profile_id}")
+                    available = availability is not None and availability.value == "true"
             if not personal and active:
                 self._apply(candidate, values)
-        return self._profile_view(draft, profile_id, active)
+        return self._profile_view(draft, profile_id, active, available)
 
     async def activate_model_profile(self, profile_id: UUID, user_id: UUID, *, personal: bool = False) -> None:
         """原子更新默认模型及其凭据，事务提交后切换后续调用。"""
@@ -428,7 +499,7 @@ class ConfigService:
             )
 
     async def settings_for_user(
-        self, user_id: UUID, *, base: Settings | None = None, model: UUID | Literal["shared"] | None = None,
+        self, user_id: UUID, *, base: Settings | None = None, model: ModelSelection | None = None,
     ) -> Settings:
         """返回当前账号的独立配置快照，个人配置读取失败直接报错。"""
         async with self._lock:
@@ -436,6 +507,17 @@ class ConfigService:
             async with self._factory() as session:
                 if model == "shared":
                     return (base or self._settings).model_copy(deep=True)
+                if isinstance(model, str):
+                    profile_id = UUID(model.removeprefix(ENTERPRISE_SELECTION_PREFIX))
+                    enterprise = await session.scalar(self._open_enterprise_profiles().where(
+                        IntegrationConfig.key == f"{PROFILE_PREFIX}{profile_id}",
+                    ))
+                    if enterprise is None:
+                        raise ApplicationError(
+                            "ENTERPRISE_MODEL_UNAVAILABLE", "该企业模型已不可选，请重新选择模型", 409,
+                        )
+                    draft = self._decode_profile(enterprise, await self._cipher(create=False))
+                    return self._validate(draft.config_values(), enforce_profile=True, base=base)
                 selected = str(model) if model else None
                 if selected is None:
                     active = await session.get(IntegrationConfig, PERSONAL_ACTIVE_PREFIX + user_id.hex)

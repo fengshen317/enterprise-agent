@@ -260,6 +260,46 @@ it('切换本对话模型和技能进入实际提交参数，上下文使用服�
   wrapper.unmount()
 })
 
+it('用户选择已开放的企业模型时提交企业档案标识', async () => {
+  vi.mocked(listPersonalModels).mockResolvedValue({
+    profiles: [],
+    shared_default: { name: '企业默认', model_id: 'MiMo', provider: 'deepseek', vision_model_id: '', base_url: '' },
+    enterprise_models: [{ id: 'enterprise-1', name: '工作模型', model_id: 'DeepSeek' }],
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat/c1')
+  const view = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  expect(view.get('.chat__model-pick').text()).toContain('MiMo')
+  await view.get('.chat__model-pick').trigger('click')
+  await view.findAll('dialog button').find(button => button.text().includes('工作模型'))!.trigger('click')
+  expect(view.get('.chat__model-pick').text()).toBe('DeepSeek')
+  vi.mocked(api.createRun).mockResolvedValue(current)
+  await view.get('textarea').setValue('整理要点')
+  await view.get('form').trigger('submit')
+  await flushPromises()
+  expect(api.createRun).toHaveBeenCalledWith('c1', '整理要点', expect.any(String), [], { model: 'enterprise:enterprise-1' })
+  view.unmount()
+})
+
+it('询问接续时可用企业默认覆盖已关闭的企业模型', async () => {
+  vi.mocked(composerApi.getContextUsage).mockResolvedValue({
+    characters: 100, capacity: 1000, can_compress: true, summary_version: 0,
+    model: 'enterprise:closed', agent_profile_id: null,
+  })
+  const view = await openQuestion()
+  expect(view.get('.chat__model-pick').text()).toBe('所选模型不可用')
+  await view.get('.chat__model-pick').trigger('click')
+  await view.findAll('dialog button').find(button => button.text().includes('模型 A'))!.trigger('click')
+  vi.mocked(api.createRun).mockResolvedValue(current)
+  const card = view.get('.clarification')
+  await card.get('input').setValue(true)
+  await card.get('form').trigger('submit')
+  await flushPromises()
+  expect(vi.mocked(api.createRun).mock.calls.at(-1)?.[4]).toEqual({ model: 'shared' })
+  view.unmount()
+})
+
 it('对话内绑定邮箱支持重试，返回时保留当前问题与附件', async () => {
   vi.mocked(getConnector).mockResolvedValue(mailDetail)
   vi.mocked(savePersonalAccount).mockRejectedValueOnce(new Error('保存失败')).mockResolvedValue({ ...mailAccount, bound: true })

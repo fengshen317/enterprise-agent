@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from app.capabilities.spec import ToolSpec
+from app.connectors.activity import connector_result_audit
 from app.connectors.base import (
     ConfigField,
     ConnectorError,
@@ -142,7 +143,7 @@ class McpConnector:
                 return await self.call(_name, raw_args)
 
             def audit(arguments: Any, result: object, _name: str = defn.name) -> dict[str, object]:
-                """审计只保存工具名和参数摘要。
+                """记录工具名、参数名和返回值形态。
 
                 Args:
                     arguments: 调用参数。
@@ -153,7 +154,7 @@ class McpConnector:
                     脱敏审计摘要。
                 """
                 raw_args = arguments.model_dump() if hasattr(arguments, "model_dump") else {}
-                return {"tool": _name, "args_keys": list(raw_args.keys())}
+                return {"tool": _name, "args_keys": list(raw_args.keys()), **connector_result_audit(result)}
 
             specs.append(
                 ToolSpec(

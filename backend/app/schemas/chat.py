@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from app.schemas.approval import ApprovalView
+from app.schemas.model_profiles import ModelSelection
 from app.schemas.report import ReportRef
 
 RunStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
@@ -93,7 +94,7 @@ class ComposerSelection(BaseModel):
     """本次提交显式选择的模型与能力，省略时沿用账号和智能体默认配置。"""
 
     model_config = ConfigDict(extra="forbid")
-    model: UUID | Literal["shared"] | None = None
+    model: ModelSelection | None = None
     skills: list[UUID] = Field(default_factory=list, max_length=20)
     connectors: list[str] = Field(default_factory=list, max_length=20)
 
@@ -120,7 +121,7 @@ class ContextUsage(BaseModel):
     capacity: int
     can_compress: bool
     summary_version: int
-    model: UUID | Literal["shared"] | None = None
+    model: ModelSelection | None = None
     agent_profile_id: UUID | None = None
 
 

@@ -46,6 +46,7 @@ async def overview(config: ConfigService, user_id: UUID) -> PersonalModelsView:
     """列表只读取该账号的配置，公共项仅返回展示信息。"""
     return PersonalModelsView(
         profiles=await config.list_model_profiles(user_id), shared_default=await config.shared_model_summary(),
+        enterprise_models=await config.list_open_enterprise_models(),
     )
 
 

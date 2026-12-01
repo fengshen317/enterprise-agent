@@ -47,7 +47,25 @@ async def test_member_binding_lifecycle(
     owner = app.state.test_scope
     settings = app.state.settings
     monkeypatch.setattr(settings, "connector_credential_key", SecretStr(Fernet.generate_key().decode()))
-    adapter = AsyncMock(return_value={"private": "test-content"})
+    adapter_results: dict[str, dict[str, object]] = {
+        "qq_mail": {"messages": [{"subject": "test-content"}], "matched_count": 3},
+        "ima": {"items": [{"title": "test-content"}], "is_end": False, "next_cursor": "test-content"},
+        "tencent_news": {"source": "腾讯新闻", "data": "test-content https://news.qq.com/example"},
+        "tavily_search": {
+            "results": [{"title": "官方说明", "url": "https://example.org/events", "content": "test-content"}],
+        },
+    }
+    summary_fields: dict[str, dict[str, object]] = {
+        "qq_mail": {"unread_only": True, "returned_count": 1, "matched_count": 3},
+        "ima": {"returned_count": 1, "has_more": True},
+        "tencent_news": {"query": "科技", "result_kind": "text"},
+        "tavily_search": {
+            "query": "科技", "result_count": 1, "urls": ["https://example.org/events"],
+            "sources": [{"title": "官方说明", "url": "https://example.org/events"}],
+        },
+    }
+    returned = adapter_results[key]
+    adapter = AsyncMock(return_value=returned)
     definitions = ADAPTERS[key][0]
     monkeypatch.setitem(ADAPTERS, key, (definitions, adapter))
     async with factory() as session:
@@ -88,7 +106,13 @@ async def test_member_binding_lifecycle(
             context = SimpleNamespace(factory=factory, scope=scope, settings=settings)
             # 使用真实 Run 和审计接口，只替换会访问个人数据的外部适配器。
             spec = specs[0]
-            raw_args = {"query": "科技"} if key in {"tencent_news", "tavily_search"} else {}
+            search_args: dict[str, dict[str, object]] = {
+                "qq_mail": {"unread_only": True, "keyword": "test-content"},
+                "ima": {"query": "test-content"},
+                "tencent_news": {"query": "科技"},
+                "tavily_search": {"query": "科技"},
+            }
+            raw_args = search_args[key]
             args = spec.args_model.model_validate(raw_args)
             runtime = app.state.chat_runtime
             run = await runtime.create_run(
@@ -101,10 +125,10 @@ async def test_member_binding_lifecycle(
                 factory, settings, run.run.id, assembly=await assembler.assemble_for_run(run.run.id)
             )
             result = json.loads(await executor.invoke(spec.key, raw_args))
-            assert result["ok"] and result["data"] == {"private": "test-content"}
+            assert result["ok"] and result["data"] == returned
             assert adapter.await_args.args[2] == values
             audit = await member.get(f"/api/runs/{run.run.id}/tool-calls")
-            assert json.loads(audit.json()[0]["result"]) == {"action": definitions[0].name}
+            assert json.loads(audit.json()[0]["result"]) == {"action": definitions[0].name, **summary_fields[key]}
             assert "test-content" not in audit.text
             other_workspace = ResourceScope(scope.user_id, (await add_identity(app, admin)).workspace_id)
             async with factory.begin() as session:

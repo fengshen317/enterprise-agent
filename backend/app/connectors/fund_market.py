@@ -221,8 +221,17 @@ class FundMarketConnector:
                 return await self.call(tool_name, arguments.model_dump())
 
             def audit(arguments: BaseModel, result: object) -> dict[str, object]:
-                """记录查询结果状态，不把自选代码和历史净值写入审计。"""
-                return {"status": result.get("status")} if isinstance(result, dict) else {}
+                """记录数据状态和时间，不把自选代码和历史净值写入审计。"""
+                if not isinstance(result, dict):
+                    return {}
+                summary = {"status": result.get("status")}
+                if isinstance(as_of := result.get("as_of"), str):
+                    try:
+                        datetime.fromisoformat(as_of)
+                    except ValueError:
+                        return summary
+                    summary["as_of"] = as_of
+                return summary
 
             specs.append(
                 ToolSpec(

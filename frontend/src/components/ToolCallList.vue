@@ -80,6 +80,8 @@ const errors: Record<string, string> = {
   CONNECTOR_INVALID_OUTPUT: '连接器返回格式异常',
   CONNECTOR_NETWORK_ERROR: '连接器请求遇到网络异常',
   CONNECTOR_UPSTREAM_ERROR: '上游服务未能完成请求',
+  WEB_SEARCH_TIMEOUT: '联网搜索超时',
+  WEB_SEARCH_FAILED: '联网搜索服务未能完成请求',
   APPROVAL_REJECTED: '用户拒绝了该操作', APPROVAL_EXPIRED: '审批已过期', APPROVAL_CANCELLED: '审批已取消',
   APPROVAL_UNAVAILABLE: '当前环境未启用写操作审批', SCHEDULE_DISABLED: '定时任务未启用',
 }
@@ -307,6 +309,22 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
           >
             {{ item.detail }}
           </p>
+          <ul
+            v-if="item.sources?.length"
+            class="tool-calls__sources"
+            aria-label="网页来源"
+          >
+            <li
+              v-for="source in item.sources"
+              :key="source.url"
+            >
+              <a
+                :href="source.url"
+                target="_blank"
+                rel="noopener noreferrer"
+              >{{ source.title }}</a>
+            </li>
+          </ul>
           <div
             v-if="item.choices?.length || item.note"
             class="tool-calls__confirmation"
@@ -414,6 +432,7 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
   &__entry { align-self: center; min-width: 0; overflow-wrap: anywhere; }
   &__line { display: flex; flex-wrap: wrap; gap: 3px 9px; align-items: baseline; color: $ink; line-height: 1.75; strong { font-size: 14px; } small { color: $muted; } }
   &__result, &__hint, &__error { margin: 3px 0 0; color: $muted; line-height: 1.65; overflow-wrap: anywhere; }
+  &__sources { margin: 4px 0 0; padding-inline-start: 1.1rem; color: $muted; line-height: 1.65; }
   &__error { color: $log-error; }
   &__confirmation { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; margin-top: 3px; color: $muted; white-space: pre-wrap; }
   &__choice { padding: 2px 7px; border-radius: 4px; background: $selection; color: $green; }

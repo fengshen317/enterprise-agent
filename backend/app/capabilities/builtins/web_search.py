@@ -1,6 +1,7 @@
 """联网搜索工具：通过 Tavily API 搜索网页，返回结构化结果。"""
 
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -11,6 +12,11 @@ from app.core.errors import ApplicationError
 
 WEB_SEARCH_TOOL = "web_search"
 TAVILY_ENDPOINT = "https://api.tavily.com/search"
+_MAX_AUDIT_SOURCES = 5
+_URL_CREDENTIAL_PARAMETERS = {
+    "access_token", "api_key", "apikey", "auth", "authorization", "key", "password", "session",
+    "sessionid", "sig", "signature", "token", "x-amz-credential", "x-amz-signature", "x-amz-security-token",
+}
 
 
 class WebSearchArgs(BaseModel):
@@ -19,6 +25,49 @@ class WebSearchArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     query: str = Field(min_length=1, max_length=500)
     max_results: int = Field(default=5, ge=1, le=10)
+
+
+def _audit_source_url(value: object) -> str | None:
+    """从外部响应中选择有界的普通网页地址，排除带授权信息的地址。"""
+    if not isinstance(value, str) or len(value) > 500 or any(char.isspace() for char in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if url.scheme not in {"http", "https"} or not url.hostname or url.username is not None:
+            return None
+        if any(key.casefold() in _URL_CREDENTIAL_PARAMETERS for key, _ in parse_qsl(url.query)):
+            return None
+    except ValueError:
+        return None
+    return value
+
+
+def web_search_audit(query: str, result: object) -> dict[str, object]:
+    """为两种联网搜索入口生成相同的有界时间线摘要。
+
+    Args:
+        query: 实际提交的搜索词。
+        result: 搜索结果列表所在的工具响应。
+
+    Returns:
+        检索词、真实结果数量与少量标题和链接，适用于问答历史。
+    """
+    audit: dict[str, object] = {"query": " ".join(query.split())[:200]}
+    results = result.get("results") if isinstance(result, dict) else None
+    if not isinstance(results, list):
+        return audit
+    titles: dict[str, str] = {}
+    for row in results:
+        if not isinstance(row, dict) or (url := _audit_source_url(row.get("url"))) is None or url in titles:
+            continue
+        title = row.get("title")
+        titles[url] = " ".join(title.split())[:120] if isinstance(title, str) else ""
+        if len(titles) >= _MAX_AUDIT_SOURCES:
+            break
+    return {
+        **audit, "result_count": len(results), "urls": list(titles),
+        "sources": [{"title": title, "url": url} for url, title in titles.items()],
+    }
 
 
 async def search_tavily(
@@ -118,13 +167,7 @@ def web_search_spec(settings: Settings) -> ToolSpec:
             脱敏审计摘要。
         """
         assert isinstance(arguments, WebSearchArgs)
-        data = result if isinstance(result, dict) else {}
-        results = data.get("results", [])
-        return {
-            "query": arguments.query[:200],
-            "result_count": len(results) if isinstance(results, list) else 0,
-            "urls": [r.get("url", "") for r in results[:5] if isinstance(r, dict)],
-        }
+        return web_search_audit(arguments.query, result)
 
     return ToolSpec(
         key=WEB_SEARCH_TOOL,

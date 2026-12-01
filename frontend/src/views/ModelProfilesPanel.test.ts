@@ -2,13 +2,14 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
   activateModelProfile, addModelProfile, discoverModelCatalog, listModelProfiles, listModelProviders, testModelProfile,
+  setModelAvailability,
   type ModelProfile, type ModelProviderPreset,
 } from '../api/config'
 import ModelProfilesPanel from './ModelProfilesPanel.vue'
 
 vi.mock('../api/config', () => ({
   activateModelProfile: vi.fn(), addModelProfile: vi.fn(), discoverModelCatalog: vi.fn(),
-  listModelProfiles: vi.fn(), listModelProviders: vi.fn(), testModelProfile: vi.fn(),
+  listModelProfiles: vi.fn(), listModelProviders: vi.fn(), testModelProfile: vi.fn(), setModelAvailability: vi.fn(),
 }))
 
 const mimo: ModelProviderPreset = {
@@ -25,6 +26,30 @@ beforeEach(() => {
   vi.mocked(listModelProviders).mockResolvedValue([mimo, deepseek])
   vi.mocked(testModelProfile).mockResolvedValue([{ check: 'text', ok: true, message: '调用成功' }])
   vi.mocked(activateModelProfile).mockResolvedValue([])
+})
+
+it('管理员开放或关闭企业模型时保留现有默认模型', async () => {
+  vi.mocked(listModelProfiles).mockResolvedValue([
+    { id: 'default', name: '企业默认', model_id: 'default-model', provider: 'deepseek',
+      vision_model_id: '', base_url: '', active: true, has_api_key: true },
+    { id: 'pool', name: '工作模型', model_id: 'pool-model', provider: 'deepseek',
+      vision_model_id: '', base_url: '', active: false, has_api_key: true },
+  ])
+  vi.mocked(setModelAvailability).mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+  const view = mount(ModelProfilesPanel, { props: { disabled: false, revision: 0 } })
+  await flushPromises()
+  const row = view.findAll('.model-profiles__row').find(item => item.text().includes('工作模型'))!
+  await row.get('[aria-label="开放给成员：工作模型"]').setValue(true)
+  await flushPromises()
+  expect(setModelAvailability).toHaveBeenLastCalledWith('pool', true)
+  expect(row.text()).toContain('已开放')
+  expect(activateModelProfile).not.toHaveBeenCalled()
+  expect(view.get('.model-profiles__default').text()).toContain('企业默认')
+  await row.get('[aria-label="开放给成员：工作模型"]').setValue(false)
+  await flushPromises()
+  expect(setModelAvailability).toHaveBeenLastCalledWith('pool', false)
+  expect(row.text()).toContain('未开放')
+  view.unmount()
 })
 
 async function setup() {

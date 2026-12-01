@@ -32,6 +32,18 @@ async def test_fund_tools_are_free_read_only_and_validate_codes() -> None:
         await connector.call("fund_nav", {"code": "000022", "limit": 31})
 
 
+async def test_fund_audit_records_data_time_without_fund_code_or_value() -> None:
+    """时间线可区分有数据和无数据，并且只保存实际披露时间。"""
+    connector = FundMarketConnector(Settings())
+    specs = connector.tool_specs(await connector.list_tools(), {})
+    spec = next(item for item in specs if item.key == "fund_market__fund_nav")
+    args = spec.args_model.model_validate({"code": "000022"})
+    assert spec.audit(args, {"status": "available", "as_of": "2026-12-01", "nav": 3.027}) == {
+        "status": "available", "as_of": "2026-12-01",
+    }
+    assert spec.audit(args, {"status": "unavailable", "as_of": None}) == {"status": "unavailable"}
+
+
 async def test_etf_quote_uses_trade_date_and_minute_price(monkeypatch: pytest.MonkeyPatch) -> None:
     """分钟样本按实际时间排序，涨跌基准和最新分钟可以追溯。"""
     upstream = Mock(

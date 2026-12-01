@@ -41,6 +41,7 @@ export interface ModelProfile extends ModelProfileFields {
   id: string
   active: boolean
   has_api_key: boolean
+  available_to_members?: boolean
 }
 
 export interface ModelProviderPreset {
@@ -74,7 +75,8 @@ export function parseProfile(item: unknown): ModelProfile {
   if (!record(item) || typeof item.id !== 'string' || typeof item.name !== 'string'
     || (item.provider !== 'deepseek' && item.provider !== 'openai_compatible')
     || typeof item.base_url !== 'string' || typeof item.model_id !== 'string' || typeof item.vision_model_id !== 'string'
-    || typeof item.active !== 'boolean' || typeof item.has_api_key !== 'boolean') return invalid()
+    || typeof item.active !== 'boolean' || typeof item.has_api_key !== 'boolean'
+    || (item.available_to_members !== undefined && typeof item.available_to_members !== 'boolean')) return invalid()
   return item as unknown as ModelProfile
 }
 
@@ -158,4 +160,12 @@ export async function activateModelProfile(id: string): Promise<ConfigItem[]> {
   return parseConfigList(await requestJson(`/api/admin/model-profiles/${encodeURIComponent(id)}/activate`, {
     method: 'POST',
   }))
+}
+
+export async function setModelAvailability(id: string, available: boolean): Promise<boolean> {
+  const result = await requestJson(`/api/admin/model-profiles/${encodeURIComponent(id)}/availability`, {
+    method: 'PATCH', body: JSON.stringify({ available_to_members: available }),
+  })
+  if (!record(result) || typeof result.available_to_members !== 'boolean') return invalid()
+  return result.available_to_members
 }

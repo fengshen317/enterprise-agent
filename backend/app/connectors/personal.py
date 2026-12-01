@@ -4,8 +4,10 @@ from collections.abc import Awaitable, Callable, Mapping
 
 from pydantic import BaseModel
 
+from app.capabilities.builtins.web_search import web_search_audit
 from app.capabilities.spec import ToolContext, ToolSpec
 from app.connectors import ima, qq_mail, tavily, tencent_news
+from app.connectors.activity import connector_result_audit
 from app.connectors.base import (
     ConfigField,
     ConnectorError,
@@ -27,6 +29,60 @@ ADAPTERS: dict[str, tuple[tuple[ConnectorToolDef, ...], AdapterCall]] = {
     "tencent_news": (tencent_news.TOOLS, tencent_news.invoke),
     "tavily_search": (tavily.TOOLS, tavily.invoke),
 }
+
+
+def _personal_activity(
+    connector: str, action: str, arguments: dict[str, object], result: object,
+) -> dict[str, object]:
+    """按已知的业务动作选择允许持久化的字段。
+
+    Args:
+        connector: 内置连接器标识。
+        action: 工具动作。
+        arguments: 已校验的调用参数。
+        result: 适配器结果。
+
+    Returns:
+        动作及时间线需要的查询范围或结果摘要。
+    """
+    audit: dict[str, object] = {"action": action}
+    data = result if isinstance(result, dict) else {}
+    query = arguments.get("query")
+    if connector == "tavily_search" and action == "search" and isinstance(query, str):
+        return {**audit, **web_search_audit(query, result)}
+    if connector == "tencent_news":
+        payload = data.get("data")
+        if action == "search" and isinstance(query, str):
+            audit["query"] = " ".join(query.split())[:200]
+        channel = arguments.get("channel", "要闻")
+        if action == "hot" and isinstance(channel, str):
+            audit["channel"] = " ".join(channel.split())[:40]
+        articles = payload.get("articles") if isinstance(payload, dict) else payload
+        if isinstance(articles, list):
+            return {**audit, "returned_count": len(articles)}
+        return {**audit, **connector_result_audit(payload)}
+    # 邮件和 ima 只保留已知筛选方式和计数，避免把个人搜索词、正文或身份写入工具审计。
+    if connector == "qq_mail" and action == "search_messages":
+        audit["unread_only"] = arguments.get("unread_only") is True
+        if isinstance(messages := data.get("messages"), list):
+            audit["returned_count"] = len(messages)
+        if type(matched := data.get("matched_count")) is int and matched >= 0:
+            audit["matched_count"] = matched
+    if connector == "qq_mail" and action == "read_message":
+        if isinstance(attachments := data.get("attachments"), list):
+            audit["attachment_count"] = len(attachments)
+    if connector == "ima":
+        if action == "search_note":
+            audit["by_title"] = arguments.get("by_title") is True
+        if isinstance(items := data.get("items"), list):
+            audit["returned_count"] = len(items)
+            if data.get("is_end") is False:
+                audit["has_more"] = True
+        if action == "get_media_info" and type(data.get("media_type")) is int:
+            audit["result_kind"] = "object"
+    if connector in {"qq_mail", "ima"} and type(truncated := data.get("truncated")) is bool:
+        audit["truncated"] = truncated
+    return audit
 
 
 class PersonalConnector:
@@ -77,8 +133,8 @@ class PersonalConnector:
             return await self.invoke(definition.name, values, credentials)
 
         def audit(arguments: BaseModel, result: object) -> dict[str, object]:
-            """执行记录仅保存动作名，避免泄露邮件、笔记或查询条件。"""
-            return {"action": definition.name}
+            """保存工具动作和本次调用可展示的摘要。"""
+            return _personal_activity(self.key, definition.name, arguments.model_dump(exclude_none=True), result)
 
         return ToolSpec(
             key=key,

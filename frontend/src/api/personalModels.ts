@@ -2,7 +2,8 @@ import { ApiError, requestJson } from './client'
 import { parseProfile, parseChecks, type ModelProfile, type ModelProfileDraft, type ModelProfileEdit, type ModelProviderPreset } from './config'
 
 export interface SharedModel { name: string; provider: 'deepseek' | 'openai_compatible'; model_id: string; vision_model_id: string; base_url: string }
-export interface PersonalModels { profiles: ModelProfile[]; shared_default: SharedModel }
+export interface EnterpriseModel { id: string; name: string; model_id: string }
+export interface PersonalModels { profiles: ModelProfile[]; shared_default: SharedModel; enterprise_models?: EnterpriseModel[] }
 const BASE = '/api/me/models'
 const CATALOG_TIMEOUT_MS = 15000
 const TEST_TIMEOUT_MS = 35000
@@ -17,7 +18,15 @@ function parse(value: unknown): PersonalModels {
     || typeof shared.vision_model_id !== 'string' || !['deepseek', 'openai_compatible'].includes(String(shared.provider))) {
     throw new ApiError('公共模型响应格式不正确', 502)
   }
-  return { profiles: value.profiles.map(parseProfile), shared_default: shared as unknown as SharedModel }
+  const enterprise = 'enterprise_models' in value ? value.enterprise_models : []
+  if (!Array.isArray(enterprise) || !enterprise.every(item => item && typeof item === 'object'
+    && typeof item.id === 'string' && typeof item.name === 'string' && typeof item.model_id === 'string')) {
+    throw new ApiError('企业模型池响应格式不正确', 502)
+  }
+  return {
+    profiles: value.profiles.map(parseProfile), shared_default: shared as unknown as SharedModel,
+    enterprise_models: enterprise.map(({ id, name, model_id }) => ({ id, name, model_id })),
+  }
 }
 export async function listPersonalModels(): Promise<PersonalModels> { return parse(await requestJson(BASE)) }
 export async function addPersonalModel(draft: ModelProfileDraft, makeDefault: boolean): Promise<PersonalModels> {

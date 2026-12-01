@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import {
   activateModelProfile, addModelProfile, discoverModelCatalog, listModelProfiles, listModelProviders, testModelProfile,
-  editModelProfile, listConfigs, testEditedModelProfile,
+  editModelProfile, listConfigs, setModelAvailability, testEditedModelProfile,
   type ConfigCheck, type ConfigItem, type ModelProfile, type ModelProfileDraft, type ModelProviderPreset,
 } from '../api/config'
 import * as personalApi from '../api/personalModels'
@@ -31,6 +31,7 @@ const loadError = ref('')
 const presetError = ref('')
 const notice = ref('')
 const activation = ref<string>()
+const availability = ref<string>()
 const editing = ref(false)
 const edited = ref<ModelProfile>()
 const dialog = ref<HTMLDialogElement>()
@@ -72,7 +73,6 @@ const currentEndpoint = computed(() => {
   return profile ? providerLabel(profile) + (props.personal ? ' · 个人 API Key' : '')
     : props.personal ? '跟随企业默认 · 企业 API Key' : props.currentProvider
 })
-const otherProfiles = computed(() => props.personal ? profiles.value : profiles.value.filter(item => !item.active))
 
 function providerLabel(profile: ModelProfile): string {
   if (profile.provider === 'deepseek') return 'DeepSeek'
@@ -208,7 +208,8 @@ async function fetchModels(): Promise<void> {
 }
 
 async function submit(action: 'test' | 'save'): Promise<void> {
-  if (busy.value || props.disabled || activation.value || !form.value?.reportValidity() || !draft.value.model_id) return
+  if (busy.value || props.disabled || activation.value || availability.value
+    || !form.value?.reportValidity() || !draft.value.model_id) return
   busy.value = action
   clearFeedback()
   try {
@@ -247,7 +248,7 @@ async function submit(action: 'test' | 'save'): Promise<void> {
 }
 
 async function activate(profile: ModelProfile): Promise<void> {
-  if (props.disabled || activation.value || busy.value) return
+  if (props.disabled || activation.value || availability.value || busy.value) return
   activation.value = profile.id
   notice.value = ''
   loadError.value = ''
@@ -278,6 +279,27 @@ async function followShared(): Promise<void> {
   } catch (cause) {
     loadError.value = message(cause, '恢复空间默认模型失败')
   } finally { activation.value = undefined }
+}
+
+async function changeAvailability(profile: ModelProfile, event: Event): Promise<void> {
+  const control = event.currentTarget as HTMLInputElement
+  if (props.personal || props.disabled || availability.value || activation.value || busy.value) {
+    control.checked = Boolean(profile.available_to_members)
+    return
+  }
+  availability.value = profile.id
+  notice.value = ''
+  loadError.value = ''
+  try {
+    const available = await setModelAvailability(profile.id, control.checked)
+    profiles.value = profiles.value.map(item => item.id === profile.id ? { ...item, available_to_members: available } : item)
+    notice.value = available ? '「' + profile.name + '」已开放给成员。' : '「' + profile.name + '」已关闭成员选择。'
+  } catch (cause) {
+    control.checked = Boolean(profile.available_to_members)
+    loadError.value = message(cause, '更新开放状态失败')
+  } finally {
+    availability.value = undefined
+  }
 }
 
 defineExpose({ open })
@@ -313,19 +335,10 @@ watch(() => props.revision, load)
         </p>
       </div>
       <button
-        v-if="!personal && currentProfile && !editing"
-        type="button"
-        class="model-profiles__secondary"
-        :disabled="disabled || !!activation"
-        @click="open(currentProfile)"
-      >
-        编辑当前模型
-      </button>
-      <button
         v-if="!editing && !externalAdd"
         ref="addButton"
         type="button"
-        :disabled="disabled || !!activation"
+        :disabled="disabled || !!activation || !!availability"
         :aria-controls="elementId('add-model-form')"
         @click="open()"
       >
@@ -583,7 +596,10 @@ watch(() => props.revision, load)
     </dialog>
 
     <div class="model-profiles__saved">
-      <h3>{{ personal ? '我的模型' : '候选模型' }}</h3>
+      <h3>{{ personal ? '我的模型' : '企业模型池' }}</h3>
+      <p v-if="!personal && profiles.length">
+        开放后成员可在问答中选择该模型。
+      </p>
       <p
         v-if="loadError"
         class="model-profiles__error"
@@ -604,16 +620,16 @@ watch(() => props.revision, load)
       >
         正在读取模型…
       </p>
-      <p v-else-if="!loading && !otherProfiles.length && !loadError">
-        添加模型后可在这里切换默认模型。
+      <p v-else-if="!loading && !profiles.length && !loadError">
+        {{ personal ? '添加模型后可在这里切换默认模型。' : '添加模型后可在这里设置企业默认和成员开放状态。' }}
       </p>
       <ul
-        v-else-if="otherProfiles.length"
-        :id="elementId('personal-models-list')"
+        v-else-if="profiles.length"
+        :id="elementId(personal ? 'personal-models-list' : 'enterprise-models-list')"
         class="model-profiles__list"
       >
         <li
-          v-for="profile in otherProfiles"
+          v-for="profile in profiles"
           :key="profile.id"
           class="model-profiles__row"
         >
@@ -626,10 +642,23 @@ watch(() => props.revision, load)
             <strong>{{ profile.name || profile.model_id }}</strong>
             <p>{{ profile.model_id }} · {{ providerLabel(profile) }}{{ personal ? ' · 个人 API Key' : '' }}</p>
           </div>
+          <label
+            v-if="!personal"
+            class="model-profiles__availability"
+          >
+            <input
+              type="checkbox"
+              :aria-label="'开放给成员：' + profile.name"
+              :checked="profile.available_to_members"
+              :disabled="disabled || !!activation || !!availability || !!busy"
+              @change="changeAvailability(profile, $event)"
+            />
+            {{ availability === profile.id ? '正在保存…' : profile.available_to_members ? '已开放' : '未开放' }}
+          </label>
           <button
             type="button"
             class="model-profiles__secondary"
-            :disabled="disabled || !!activation || !!busy"
+            :disabled="disabled || !!activation || !!availability || !!busy"
             @click="open(profile)"
           >
             编辑
@@ -637,10 +666,10 @@ watch(() => props.revision, load)
           <button
             type="button"
             class="model-profiles__secondary"
-            :disabled="disabled || !!activation || !!busy || profile.active"
+            :disabled="disabled || !!activation || !!availability || !!busy || profile.active"
             @click="activate(profile)"
           >
-            {{ activation === profile.id ? '正在切换…' : profile.active ? '我的默认' : personal ? '设为我的默认' : '设为默认' }}
+            {{ activation === profile.id ? '正在切换…' : profile.active ? (personal ? '我的默认' : '企业默认') : personal ? '设为我的默认' : '设为默认' }}
           </button>
         </li>
       </ul>
@@ -748,6 +777,8 @@ watch(() => props.revision, load)
   p.model-profiles__notice { margin-top: 10px; color: $log-success; }
   &__error { color: $log-error !important; }
   &__make-default { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  &__availability { display: inline-flex; align-items: center; gap: 6px; flex: none; color: $muted; }
+  &__availability input { min-height: 0; margin: 0; }
   .model-profiles__make-default input { width: 16px; min-height: 16px; margin: 0; accent-color: $green; }
   @media (max-width: 520px) {
     &__default { align-items: flex-start; flex-direction: column; padding: 16px; }
