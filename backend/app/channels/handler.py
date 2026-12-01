@@ -28,7 +28,7 @@ from app.channels.inbound import InboundEvent
 from app.channels.records import AccountRecord, AppRecord, ApprovalTicket, WorkspaceGate
 from app.channels.repository import ChannelStore
 from app.channels.send_error import ChannelSendError
-from app.channels.wechat_text import wechat_reply
+from app.channels.wechat_text import markdown_to_plain, reply_preview, split_wechat_text
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.schemas.auth import ResourceScope
@@ -547,12 +547,10 @@ class InboundHandler:
         """
         started = monotonic()
         diagnostic_workspace = workspace_id or account.workspace_id
-        limit = (
-            self.settings.ilink_message_chunk_characters
-            if account.channel_type == "ilink"
-            else self._caps(account).max_text_chars
-        )
-        chunks = chunk_text(text, limit)
+        if account.channel_type == "ilink":
+            chunks = split_wechat_text(text, self.settings.ilink_message_chunk_characters)
+        else:
+            chunks = chunk_text(text, self._caps(account).max_text_chars)
         if not chunks:
             return False
         try:
@@ -804,11 +802,15 @@ class InboundHandler:
             # 先等进度任务退出，再发最终回答，避免「仍在处理」排到正文后面。
             stop_progress.set()
             await asyncio.gather(progress, return_exceptions=True)
-            body = wechat_reply(
-                _final_text(snapshot),
-                preview_characters=self.settings.channel_reply_preview_characters,
-                page_url=page_url,
-            )
+            answer = _final_text(snapshot)
+            if account.channel_type == "ilink":
+                body = markdown_to_plain(answer)
+            else:
+                body = reply_preview(
+                    answer,
+                    preview_characters=self.settings.channel_reply_preview_characters,
+                    page_url=page_url,
+                )
             await self.send_text(account, to_user_id, context_token, body, run_id=run_id, workspace_id=workspace_id)
         finally:
             stop_progress.set()

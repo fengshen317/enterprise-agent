@@ -50,7 +50,8 @@ it('失败的工具调用可以复制可查询的诊断编号', async () => {
   await flushPromises()
   expect(wrapper.findAll('.tool-calls__diagnostic')).toHaveLength(1)
   const diagnostic = wrapper.get('.tool-calls__diagnostic')
-  expect(diagnostic.get('code').text()).toBe(id)
+  expect(diagnostic.get('code[data-diagnostic-id]').text()).toBe(id)
+  expect(diagnostic.text()).toContain('TOOL_TIMEOUT')
   await diagnostic.get('button').trigger('click')
   await flushPromises()
   expect(writeText).toHaveBeenCalledWith(id)
@@ -86,6 +87,37 @@ it('展示知识库检索来源摘要', async () => {
   wrapper.unmount()
 })
 
+it('展示旧腾讯会议调用的具体动作、新审计的本页结果和失败原因', async () => {
+  const start = '2026-12-01T01:00:00Z'
+  const end = '2026-12-01T01:00:02Z'
+  vi.mocked(getToolCalls).mockResolvedValue([
+    { ...row, id: 'old', tool_name: 'tmeet__list_ended_meetings', result: '{"tool":"list_ended_meetings","args_keys":[]}' },
+    { ...row, id: 'search', tool_name: 'tmeet__search_minutes', created_at: start, finished_at: end,
+      result: JSON.stringify({ start, end, returned_count: 0, minutes: ['原始纪要不应展示'] }) },
+    { ...row, id: 'transcript', tool_name: 'tmeet__get_record_content',
+      result: JSON.stringify({ content_type: 'transcript' }) },
+    { ...row, id: 'failed', tool_name: 'tmeet__search_minutes', status: 'failed',
+      error_code: 'CONNECTOR_COMMAND_FAILED', result: JSON.stringify({ stderr: '凭证不应展示' }) },
+    { ...row, id: 'unknown', tool_name: 'example__scan_items', result: null },
+  ])
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
+  await flushPromises()
+  const [old, search, transcript, failed, unknown] = wrapper.findAll('.tool-calls__item')
+  expect(old.text()).toContain('列出已结束的会议')
+  expect(old.text()).not.toContain('0 条')
+  expect(search.text()).toContain('搜索会议纪要')
+  expect(search.text()).toContain('2026-12-01')
+  expect(search.text()).toContain('本次未返回纪要')
+  expect(search.text()).toContain('2 秒')
+  expect(transcript.text()).toContain('会议转写')
+  expect(failed.text()).toContain('搜索会议纪要')
+  expect(failed.text()).toContain('连接器命令执行失败')
+  expect(unknown.text()).toContain('scan_items')
+  expect(wrapper.text()).not.toContain('原始纪要不应展示')
+  expect(wrapper.text()).not.toContain('凭证不应展示')
+  wrapper.unmount()
+})
+
 it('同一制度的多次检索显示各自可见的查询词和命中数，长词单行节选', async () => {
   const source = { index: 1, document_name: '差旅制度', content: '制度依据', similarity: null }
   const search = { ...row, tool_name: 'search_knowledge_base', source_chunks: [source] }
@@ -103,16 +135,27 @@ it('同一制度的多次检索显示各自可见的查询词和命中数，长�
   wrapper.unmount()
 })
 
-it('合并本轮主动检索和历史预检索编号，跳过没有来源正文的历史审计', async () => {
+it('标明旧版系统检索的成功及失败，保留主动检索和历史来源编号', async () => {
   const first = { index: 1, document_name: '文档一', content: '第一段', similarity: null }
   const second = { index: 2, document_name: '文档二', content: '第二段', similarity: 0.9 }
+  const legacy = { ...row, tool_name: 'auto_knowledge_retrieval', days: null, source_chunks: null }
   vi.mocked(getToolCalls).mockResolvedValue([
-    { ...row, id: 'old', tool_name: 'auto_knowledge_retrieval', result: JSON.stringify({ chunks: [first] }) },
-    { ...row, id: 'tool', tool_name: 'search_knowledge_base', source_chunks: [second, first] },
+    { ...legacy, id: 'old', result: JSON.stringify({ query: '你可以做些什么', chunks: [first] }) },
+    { ...legacy, id: 'failed', status: 'failed', error_code: 'KNOWLEDGE_RETRIEVAL_FAILED',
+      result: JSON.stringify({ query: '你可以做些什么', chunks: [] }) },
+    { ...row, id: 'tool', tool_name: 'search_knowledge_base', source_chunks: [second, first],
+      result: JSON.stringify({ query: '报销额度', chunks: [{ document_name: '文档二' }, { document_name: '文档一' }] }) },
     { ...row, id: 'legacy-tool', tool_name: 'search_knowledge_base', result: '{"chunks":[{"document_name":"无编号"}]}' },
   ])
   const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
   await flushPromises()
+  const [old, failed, active, oldActive] = wrapper.findAll('.tool-calls__item')
+  expect(old.get('strong').text()).toBe('系统自动检索（旧版） · 《文档一》')
+  expect(failed.get('strong').text()).toBe('系统自动检索（旧版）')
+  expect(failed.text()).toContain('执行失败')
+  expect(active.get('strong').text()).toBe('已查阅《文档二》、《文档一》')
+  expect(active.text()).toContain('检索词「报销额度」')
+  expect(oldActive.get('strong').text()).toBe('已查阅《无编号》')
   expect(wrapper.emitted('auto-chunks')?.at(-1)).toEqual([[first, second]])
   wrapper.unmount()
 })

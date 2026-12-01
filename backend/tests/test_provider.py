@@ -7,6 +7,7 @@ import pytest
 
 from app.agents.llm import create_llm
 from app.agents.provider import DeepSeekProvider
+from app.capabilities.prompts import SAFETY_RULES
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 
@@ -166,6 +167,9 @@ async def test_real_sdk_stream_with_mock_http(
     assert previews[-1] == ""
     assert len(captured) == 1
     assert captured[0]["messages"][-1] == {"role": "user", "content": "你好"}
+    prompt = str(captured[0]["messages"][0]["content"])
+    assert "本次没有可用工具" in prompt and SAFETY_RULES in prompt
+    assert "write_todos" not in prompt and "general-purpose" not in prompt
 
 
 @pytest.mark.parametrize("finish_reason", ["stop", "length", "tool_calls"])

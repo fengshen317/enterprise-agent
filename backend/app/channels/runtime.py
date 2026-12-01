@@ -19,7 +19,7 @@ from app.channels.ilink import ILinkClient
 from app.channels.inbound import InboundEvent
 from app.channels.records import AccountRecord, AppRecord, WorkspaceGate
 from app.channels.repository import ChannelStore
-from app.channels.wechat_text import progress_label
+from app.channels.wechat_text import markdown_to_plain, progress_label
 from app.core.config import Settings
 from app.core.database import Database
 from app.core.errors import ApplicationError
@@ -401,9 +401,10 @@ class ChannelRuntime:
             account = await self.repo.account_for_user(delivery.user_id, channel)
             if account is None:
                 continue
+            channel_body = markdown_to_plain(body) if channel == "ilink" else body
             await self.handler.push_proactive(
                 account,
-                f"{label}\n{body}",
+                f"{label}\n{channel_body}",
                 run_id=run_id,
                 workspace_id=delivery.workspace_id,
                 conversation_id=delivery.conversation_id,

@@ -732,6 +732,8 @@ async def test_schedule_result_and_approval_push_use_the_window() -> None:
     fresh_run = uuid4()
     muted_run = uuid4()
     conversation_id = uuid4()
+    long_body = "晨报正文\n\n" + "今日动态。" * settings.ilink_message_chunk_characters + "\n\n末项。"
+    expected_delivery = f"【定时问答 · 每日晨报】\n{long_body}"
     store.deliveries[stale_run] = RunDelivery(
         stale_run,
         account.user_id,
@@ -751,7 +753,7 @@ async def test_schedule_result_and_approval_push_use_the_window() -> None:
         account.workspace_id,
         conversation_id,
         "completed",
-        "晨报正文",
+        f"## {long_body}",
         None,
         "schedule_abc",
         uuid4(),
@@ -781,11 +783,14 @@ async def test_schedule_result_and_approval_push_use_the_window() -> None:
         account.id, account.workspace_id, "wx-user", uuid4(), "ctx", datetime.now(UTC) - timedelta(minutes=5)
     )
     await runtime.on_run_finished(fresh_run)
-    assert ilink.sent == ["【定时问答 · 每日晨报】\n晨报正文"]
+    assert len(ilink.sent) > 1
+    assert all(len(part) <= settings.ilink_message_chunk_characters for part in ilink.sent)
+    assert "".join(ilink.sent) == expected_delivery
+    sent = ilink.sent.copy()
     linked = store.peers[(account.id, account.workspace_id, "wx-user")]
     assert linked.conversation_id == conversation_id
     await runtime.on_run_finished(muted_run)
-    assert ilink.sent == ["【定时问答 · 每日晨报】\n晨报正文"]
+    assert ilink.sent == sent
     # 即使用户已绑定微信且窗口有效，网页问答也不应跨通道发送。
     for status in ("completed", "failed"):
         web_run = uuid4()
@@ -803,10 +808,10 @@ async def test_schedule_result_and_approval_push_use_the_window() -> None:
             False,
         )
         await runtime.on_run_finished(web_run)
-        assert ilink.sent == ["【定时问答 · 每日晨报】\n晨报正文"]
+        assert ilink.sent == sent
     handler.direct_runs.add(fresh_run)
     await runtime.on_run_finished(fresh_run)
-    assert ilink.sent == ["【定时问答 · 每日晨报】\n晨报正文"]
+    assert ilink.sent == sent
     store.peers[(account.id, account.workspace_id, "wx-user")] = PeerLink(
         account.id, account.workspace_id, "wx-user", uuid4(), "ctx", datetime.now(UTC) - timedelta(hours=30)
     )
@@ -986,24 +991,27 @@ async def test_bare_approval_one_many_and_web_only() -> None:
 
 
 @pytest.mark.asyncio
-async def test_long_answer_is_plain_text_with_link_and_progress() -> None:
-    """长回答去掉 Markdown，并在超过阈值后发进度。"""
+async def test_wechat_sends_the_entire_long_answer_after_progress() -> None:
+    """长答按消息上限完整投递，正文中的链接和最后一项都会送出。"""
     settings = _settings(
         channel_progress_after_seconds=0.01,
         channel_progress_interval_seconds=0.05,
         channel_reply_preview_characters=80,
+        ilink_message_chunk_characters=160,
     )
     store = MemoryStore(ChannelCrypto(settings))
     ilink = FakeILink()
     chat = FakeChat()
     calls = {"n": 0}
+    url = "https://example.test/reports/latest"
+    expected = "标题\n\n重点\n\n" + "甲" * 286 + f"\n\n报告（{url}）\n\n最后一项🚩。"
 
     async def snapshot(run_id: UUID) -> RunSnapshot:
         calls["n"] += 1
         if calls["n"] < 3:
             await asyncio.sleep(0.02)
             return _snapshot(run_id, "running", "")
-        body = "# 标题\n\n**重点**\n\n" + ("甲" * 200)
+        body = "# 标题\n\n**重点**\n\n" + "甲" * 286 + f"\n\n[报告]({url})\n\n最后一项🚩。"
         return _snapshot(run_id, "completed", body)
 
     async def activity(run_id: UUID) -> str:
@@ -1027,11 +1035,13 @@ async def test_long_answer_is_plain_text_with_link_and_progress() -> None:
     progress = [item for item in ilink.sent if item.startswith("正在查知识库…")]
     assert len(progress) == 1 and "实时查看回答：" in progress[0]
     assert f"?workspace_id={account.workspace_id}" in progress[0]
-    final = ilink.sent[-1]
-    assert "# 标题" not in final
-    assert "**" not in final
-    assert "完整回答见：" in final
-    assert "/chat/" in final
+    assert ilink.sent[0] == progress[0]
+    parts = ilink.sent[1:]
+    assert len(parts) > 1
+    assert all(0 < len(part) <= settings.ilink_message_chunk_characters for part in parts)
+    assert "".join(parts) == expected
+    assert any(url in part for part in parts)
+    assert store.outbounds[-1][0] == "sent"
 
 
 @pytest.mark.asyncio

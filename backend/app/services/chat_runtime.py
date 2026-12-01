@@ -303,7 +303,6 @@ class ChatRuntime:
             provider = self.provider
             if isinstance(provider, DeepSeekProvider):
                 settings = await self.config_service.settings_for_run(run_id, base=self.settings)
-                provider = DeepSeekProvider(settings)
             emit_system_log(component="run", event="run_started", outcome="success", details=channel)
             try:
                 assembly = await self.assembler.assemble_for_run(run_id)
@@ -316,6 +315,8 @@ class ChatRuntime:
                 )
                 raise ApplicationError("AGENT_ASSEMBLY_FAILED", "无法加载本次运行的 Agent 能力配置", 500) from exc
             # 构建长对话上下文可能调用模型生成摘要，因此要等能力装配成功。
+            if isinstance(provider, DeepSeekProvider):
+                provider = DeepSeekProvider(settings, assembly=assembly)
             history = await ContextBuilder(self.store, provider, settings).build(state)
             choice = assembly.snapshot.get("selection")
             if isinstance(choice, dict) and choice.get("connectors"):

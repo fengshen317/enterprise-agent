@@ -14,6 +14,7 @@ const workspaceSelect = ref<HTMLSelectElement | null>(null)
 const workspaceAdmin = computed(() => auth.activeWorkspace?.role === 'admin' && auth.activeWorkspace.status === 'active')
 const canManage = computed(() => workspaceAdmin.value || auth.session?.system_admin === true)
 const title = computed(() => String(route.meta.title ?? '问答'))
+const conversationOpen = computed(() => route.name === 'chat' && Boolean(route.params.conversationId))
 const links = [
   { path: '/chat', title: '问答', icon: 'chat' },
   { path: '/knowledge', title: '知识库', icon: 'knowledge' },
@@ -68,7 +69,7 @@ async function changeWorkspace(event: Event): Promise<void> {
   <div
     v-else
     class="workspace"
-    :class="{ 'workspace--menu-open': menuOpen }"
+    :class="{ 'workspace--menu-open': menuOpen, 'workspace--conversation': conversationOpen }"
     @keydown.esc="menuOpen && toggleMenu()"
   >
     <a
@@ -207,7 +208,7 @@ async function changeWorkspace(event: Event): Promise<void> {
           >{{ auth.session?.user.display_name }}</RouterLink>
         </div>
       </header>
-      <ConnectorNotice />
+      <ConnectorNotice class="workspace__notice" />
       <RouterView :key="viewKey" />
     </main>
   </div>

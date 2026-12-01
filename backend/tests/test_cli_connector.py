@@ -89,3 +89,38 @@ async def test_search_omits_unset_options(connector: CliConnector, query: str | 
         expected += ["--query", query]
     expected += ["--page-size", "30", "--format", "json"]
     connector._runner.run_json.assert_awaited_once_with(expected, 30)
+
+
+@pytest.mark.parametrize(
+    ("name", "params", "response", "expected"),
+    [
+        (
+            "search_minutes",
+            {"start": "2026-12-01T00:00+08:00", "end": "凭证不得入审计"},
+            {"minutes": [{"minute_id": "私有标识", "summary": "会议原文"}], "minute_total_count": 18},
+            {"start": "2026-12-01T00:00:00+08:00", "returned_count": 1},
+        ),
+        ("list_ended_meetings", {}, {"data": {"meeting_info_list": []}}, {"returned_count": 0}),
+        ("search_records", {"query": "内部搜索内容"}, {"unexpected": True}, {}),
+        (
+            "get_record_content",
+            {"record_file_id": "内部录制 ID", "action": "transcript"},
+            {"text": "会议全文"},
+            {"content_type": "transcript"},
+        ),
+    ],
+)
+async def test_meeting_audit_only_saves_safe_activity_details(
+    connector: CliConnector,
+    name: str,
+    params: dict[str, object],
+    response: object,
+    expected: dict[str, object],
+) -> None:
+    """数据量为本页条数，查询词、会议私有标识及原文不能进入审计。"""
+    definitions = [item for item in await connector.list_tools() if item.name == name]
+    (spec,) = connector.tool_specs(definitions, {})
+    arguments = spec.args_model.model_validate(params)
+    assert spec.audit(arguments, response) == {
+        "tool": name, "args_keys": list(arguments.model_dump()), **expected,
+    }

@@ -10,7 +10,13 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from app.capabilities.prompts import BASE_SYSTEM_PROMPT, CHILD_SYSTEM_PROMPT, SAFETY_RULES
+from app.capabilities.prompts import (
+    BASE_SYSTEM_PROMPT,
+    CHILD_SYSTEM_PROMPT,
+    SAFETY_RULES,
+    SCHEDULE_CALENDAR_GUIDANCE,
+    TOOL_GUIDANCE,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -209,6 +215,12 @@ class AgentAssembly:
             catalog = "\n".join(f"- {skill.key}：{skill.name}（需要时用 load_skill 加载）" for skill in demand)
             parts.append("## 可按需加载的技能\n" + catalog)
         parts.append("## 可用工具\n" + self._tool_catalog(self.tools))
+        tool_keys = self.tool_keys
+        guidance = [rule for key, rule in TOOL_GUIDANCE.items() if key in tool_keys]
+        if tool_keys & {"create_scheduled_task", "update_scheduled_task"}:
+            guidance.append(SCHEDULE_CALENDAR_GUIDANCE)
+        if guidance:
+            parts.append("## 工具使用说明\n" + "\n".join(guidance))
         parts.append(SAFETY_RULES)
         return "\n\n".join(parts)
 

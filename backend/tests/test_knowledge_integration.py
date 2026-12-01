@@ -7,14 +7,18 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy import select
 
-from app.agents.provider import ChatHistory
+from app.agents.provider import ChatHistory, DeepSeekProvider
+from app.channels.runtime import ChatGateway
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.main import create_app
@@ -26,6 +30,8 @@ from app.services.chat_agent import ChatAgentExecutor
 from app.services.ragflow import ChunkInfo, ChunkPage, DatasetInfo, DocumentFile, DocumentInfo, RetrievedChunk
 from app.services.tools import ToolExecutor
 from tests.auth_helpers import add_identity, cleanup_identities
+from tests.test_agent_workbench_integration import agent_body
+from tests.test_chat_agent_integration import response as model_response
 from tests.test_chat_integration import settled
 
 pytestmark = pytest.mark.integration
@@ -534,6 +540,127 @@ async def test_direct_answer_does_not_query_available_library(
     final = await settled(client, run.json()["run"]["id"])
     assert final["run"]["status"] == "completed"
     assert not fake.retrieval_calls
+
+
+async def create_editor_agent(client: AsyncClient, instructions: str) -> str:
+    """绑定已发布的三类技能，核对工具关闭时仍可使用的校对规范。
+
+    Args:
+        client: 已登录测试客户端。
+        instructions: 用于识别定制助手职责的正文。
+
+    Returns:
+        助手标识。
+    """
+    bindings = []
+    for key, content, activation, tools in (
+        ("inline_editor", "校对时保留原有分段。", "always", []),
+        ("check_stats", "调用统计工具检查行数。", "always", ["get_my_run_stats"]),
+        ("style_guide", "需要时加载文风规范。", "on_demand", []),
+    ):
+        skill = await client.post("/api/skills", json={
+            "key": key, "name": key, "visibility": "private", "description": content,
+            "content_md": content, "tool_keys": tools, "activation": activation,
+        })
+        assert skill.status_code == 201, skill.text
+        skill_id = skill.json()["id"]
+        published = await client.post(f"/api/skills/{skill_id}/publish", json={"version": 1})
+        assert published.status_code == 200, published.text
+        bindings.append({"id": skill_id, "activation": activation})
+    agent = await client.post("/api/agents", json=agent_body(instructions=instructions, skills=bindings))
+    assert agent.status_code == 201, agent.text
+    return str(agent.json()["id"])
+
+
+@pytest.mark.parametrize(
+    "lookup,tools_enabled", [(False, True), (True, True), (False, False)],
+    ids=["channel-capabilities", "web-policy", "web-tools-disabled"],
+)
+async def test_first_question_and_retrieved_sources_reach_model_in_separate_roles(
+    knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow], monkeypatch: pytest.MonkeyPatch,
+    lookup: bool, tools_enabled: bool,
+) -> None:
+    """核对真实 SDK 发送的首问、工具结果与渠道共享入口。
+
+    Args:
+        knowledge_app: 隔离数据库及 RAGFlow 替身。
+        monkeypatch: 仅替换模型供应商的 HTTP 传输。
+        lookup: 模拟模型直接回答或主动查证。
+        tools_enabled: 本轮是否允许实际执行工具。
+    """
+    from langchain_openai import ChatOpenAI
+
+    app, client, ragflow = knowledge_app
+    runtime = app.state.chat_runtime
+    runtime.settings = runtime.settings.model_copy(update={
+        "llm_provider": "openai_compatible", "llm_model": "mimo-v2.6-pro",
+        "llm_base_url": "https://local-llm.invalid/v1", "llm_api_key": SecretStr("test-only"),
+        "tools_enabled": tools_enabled,
+    })
+    runtime.provider = DeepSeekProvider(runtime.settings)
+    question = "请核对公司年假制度" if lookup else "你可以做些什么"
+    document_name = "人事政策归档.txt"
+    kb = await create_kb(client)
+    await upload_document(client, str(kb["id"]), filename=document_name)
+    captured: list[dict[str, Any]] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        """按预设顺序返回 SSE，使断言独立于模型对中文问题的理解。"""
+        captured.append(json.loads(request.content))
+        if lookup and len(captured) == 1:
+            return model_response(name=KNOWLEDGE_TOOL, arguments={"query": "年假制度"})
+        return model_response("查到了相关条款 [1]。" if lookup else "我可以帮你润色文字。")
+
+    def model(**kwargs: Any) -> ChatOpenAI:
+        """保留 MiMo 实际使用的兼容适配器与工具循环。"""
+        return ChatOpenAI(**kwargs, http_async_client=AsyncClient(transport=httpx.MockTransport(transport)))
+
+    monkeypatch.setattr("langchain_openai.ChatOpenAI", model)
+    instructions = "你负责为编辑部校对标点。"
+    if lookup or not tools_enabled:
+        payload = {"title": "制度核对" if lookup else "编辑校对"}
+        if not tools_enabled:
+            payload["agent_profile_id"] = await create_editor_agent(client, instructions)
+        conversation = (await client.post("/api/conversations", json=payload)).json()["id"]
+        created = await client.post(f"/api/conversations/{conversation}/runs", json={
+            "content": question, "idempotency_key": "policy-first",
+        })
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run"]["id"]
+    else:
+        gateway = ChatGateway(runtime)
+        scope = app.state.test_scope
+        await gateway.ensure_ready()
+        channel_conversation = await gateway.create_conversation(scope, "QQ对话")
+        snapshot = await gateway.create_run(scope, channel_conversation, question, "qq-first")
+        gateway.schedule(snapshot.run.id, "qq-first")
+        run_id = str(snapshot.run.id)
+    final = await settled(client, run_id)
+    assert final["run"]["status"] == "completed", final
+    assert len(captured) == 1 + int(lookup)
+    assert len(ragflow.retrieval_calls) == int(lookup)
+    first = captured[0]
+    if tools_enabled:
+        assert KNOWLEDGE_TOOL in {tool["function"]["name"] for tool in first["tools"]}
+    else:
+        assert not first.get("tools")
+        prompt = str(first["messages"][0]["content"])
+        assert instructions in prompt and "本次没有可用工具" in prompt
+        assert "校对时保留原有分段。" in prompt
+        assert "check_stats" not in prompt and "style_guide" not in prompt
+        assert "get_my_run_stats" not in prompt
+    assert [msg["role"] for msg in first["messages"]] == ["system", "user"]
+    assert document_name not in json.dumps(first["messages"], ensure_ascii=False)
+    for request in captured:
+        users = [msg for msg in request["messages"] if msg["role"] == "user"]
+        assert users == [{"role": "user", "content": question}]
+    if lookup:
+        messages = captured[1]["messages"]
+        assert [msg["role"] for msg in messages] == ["system", "user", "assistant", "tool"]
+        call = messages[2]["tool_calls"][0]
+        assert call["function"]["name"] == KNOWLEDGE_TOOL and messages[3]["tool_call_id"] == call["id"]
+        chunk = json.loads(messages[3]["content"])["data"]["chunks"][0]
+        assert chunk["document_name"] == document_name and chunk["index"] == 1
 
 
 async def test_upload_parse_and_tool_retrieval(knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow]) -> None:

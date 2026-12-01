@@ -4,6 +4,7 @@ import asyncio
 import json
 from base64 import b64encode
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol
 
@@ -128,12 +129,18 @@ class DeepSeekProvider:
         from langgraph.config import get_stream_writer
         from langgraph.types import Command, StreamMode
 
-        from app.capabilities.prompts import BASE_SYSTEM_PROMPT
+        from app.capabilities.prompts import BASE_SYSTEM_PROMPT, SAFETY_RULES
         from app.services.chat_agent import ChatAgentExecutor
 
         executor = self.tool_executor if self.settings.tools_enabled else None
         # provider 只消费装配结果，不再知道具体工具名称或参数模型。
         assembly = self.assembly or (executor.assembly if executor is not None else None)
+        if assembly is not None and executor is None:
+            # 纯文字常驻技能可直接使用，依赖执行或按需加载的技能本轮无法使用。
+            inline_skills = tuple(
+                skill for skill in assembly.skills if skill.activation == "always" and not skill.tool_keys
+            )
+            assembly = replace(assembly, tools=(), skills=inline_skills)
         allowed_tools: list[BaseTool] = []
         if executor is not None and assembly is not None:
             for spec in assembly.tools:
@@ -159,7 +166,10 @@ class DeepSeekProvider:
                     )
                 )
         permitted = {spec.key for spec in assembly.tools} if assembly is not None else set()
-        system_prompt = assembly.system_prompt(self.child_role) if assembly is not None else BASE_SYSTEM_PROMPT
+        system_prompt = (
+            assembly.system_prompt(self.child_role) if assembly is not None
+            else "\n\n".join((BASE_SYSTEM_PROMPT, "本次没有可用工具。", SAFETY_RULES))
+        )
         closing_due_to_budget = False
 
         @wrap_tool_call

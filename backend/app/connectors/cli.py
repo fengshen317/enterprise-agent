@@ -22,6 +22,7 @@ from app.connectors.base import (
     ToolPolicyOverride,
     health_failure,
 )
+from app.connectors.tmeet_activity import meeting_activity
 
 if TYPE_CHECKING:
     from app.core.config import Settings
@@ -311,7 +312,7 @@ class CliConnector:
                 return await self.call(_name, raw_args)
 
             def audit(arguments: Any, result: object, _name: str = defn.name) -> dict[str, object]:
-                """审计只保存工具名和参数摘要。
+                """记录工具和参数名，腾讯会议追加允许展示的结果摘要。
 
                 Args:
                     arguments: 调用参数。
@@ -322,7 +323,8 @@ class CliConnector:
                     脱敏审计摘要。
                 """
                 raw_args = arguments.model_dump() if hasattr(arguments, "model_dump") else {}
-                return {"tool": _name, "args_keys": list(raw_args.keys())}
+                summary = meeting_activity(_name, raw_args, result) if self.key == "tmeet" else {}
+                return {"tool": _name, "args_keys": list(raw_args.keys()), **summary}
 
             specs.append(
                 ToolSpec(

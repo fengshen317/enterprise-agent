@@ -1069,12 +1069,12 @@ onBeforeUnmount(() => {
 @use '../styles/variables' as *;
 .chat {
   width: min(100%, 880px); margin: 0 auto; padding: 0 24px; color: $ink;
-  &__workspace { display: flex; flex-direction: column; min-width: 0; height: calc(100dvh - #{$header-height}); }
+  &:not(&--home), &__workspace { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
   &__top { display: flex; align-items: center; gap: 12px; justify-content: space-between; padding: 18px 0 8px; }
   &__top h1 { min-width: 0; overflow-wrap: anywhere; font-size: 16px; }
   &__top-actions { display: flex; align-items: center; margin-inline-start: auto; }
   &__stage { flex: 1; display: flex; min-height: 0; min-width: 0; }
-  &__transcript { overflow-y: auto; flex: 1; min-width: 0; scrollbar-width: thin; padding: 4px 3px 24px; }
+  &__transcript { overflow-y: auto; overscroll-behavior-y: contain; flex: 1; min-width: 0; scrollbar-width: thin; padding: 4px 3px 24px; }
   &__welcome { padding-top: clamp(44px, 8.6vh, 87px); }
   &__symbol { color: $green; display: block; margin-bottom: 14px; }
   &__welcome h1 { margin: 0 0 27px; font-family: 'SimSun', 'Songti SC', serif; font-weight: 600; font-size: clamp(32px, 4vw, 49px); letter-spacing: -.035em; line-height: 1.35; }
@@ -1122,7 +1122,6 @@ onBeforeUnmount(() => {
   &__connection, &__hint { font-size: 12px; color: $muted; line-height: 1.9; margin: 8px 0; }
   &__link { background: none; border: 0; color: $green; text-decoration: underline; padding: 5px; font-size: 12px; }
   &--home { max-width: 840px; }
-  &--home &__workspace { height: auto; }
   &--home &__stage { flex: none; }
   &--home &__top:has(.chat__top-actions:only-child) { padding: 0; }
   &--home &__transcript { overflow: visible; padding: 0; }
@@ -1130,7 +1129,6 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 700px) {
   .chat { padding: 0 18px; }
-  .chat__workspace { height: calc(100dvh - #{$header-mobile-height}); }
   .chat__top { padding-top: 10px; }
   .chat__welcome { padding-top: 38px; }
   .chat__message--user { max-width: 92%; }

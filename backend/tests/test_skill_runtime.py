@@ -1,6 +1,7 @@
 """技能装配、按需加载与上下文边界测试。"""
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -85,6 +86,19 @@ def test_child_assembly_has_no_skills_or_system_tools() -> None:
     assert child.tools == ()
     assert child.allow_planning is False and child.allow_delegation is False
     assert "ALWAYS-CONTENT" not in child.system_prompt("analyst")
+
+
+def test_assistant_receives_usage_guidance_only_for_its_available_tools() -> None:
+    """无工具助手和仅有知识检索的助手应能根据各自的目录介绍能力。"""
+    settings = Settings(_env_file=None, environment="test")
+    plain = replace(assembly(settings), skills=())
+    lookup = replace(plain, tools=(knowledge_specs(settings)[0],))
+    plain_prompt = plain.system_prompt()
+    lookup_prompt = lookup.system_prompt()
+    assert "本次没有可用工具" in plain_prompt
+    assert "search_knowledge_base" not in plain_prompt
+    assert "search_knowledge_base" in lookup_prompt and "chunks" in lookup_prompt
+    assert "web_search" not in lookup_prompt and "create_deliverable" not in lookup_prompt
 
 
 def test_load_skill_returns_content_without_audit_leak() -> None:

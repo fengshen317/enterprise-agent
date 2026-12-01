@@ -113,7 +113,8 @@ def knowledge_specs(settings: Settings) -> list[ToolSpec]:
             display_name="知识库检索",
             description=(
                 "检索当前用户当前空间可访问的知识库，返回带来源的片段。"
-                "适合需要企业制度、产品资料或文档依据的问题；kb_ids 可省略。"
+                "用来核对具体的企业制度、产品资料或文档事实。介绍助手自身能力时依据本轮工具清单即可。"
+                "kb_ids 可省略。"
             ),
             args_model=KnowledgeSearchArgs,
             risk="read",

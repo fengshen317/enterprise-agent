@@ -10,6 +10,7 @@ _BOLD = re.compile(r"(\*\*|__)(.+?)\1")
 _ITALIC = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
 _IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
 _LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_PLAIN_URL = re.compile(r"https?://[^\s<>()（）\u3000，。；！？、]+")
 _TABLE_SPLIT = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$", re.MULTILINE)
 
 
@@ -35,12 +36,12 @@ def markdown_to_plain(markdown: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", compact).strip()
 
 
-def wechat_reply(markdown: str, *, preview_characters: int, page_url: str) -> str:
-    """过长回答只发开头，并附上网页里的完整对话。
+def reply_preview(markdown: str, *, preview_characters: int, page_url: str) -> str:
+    """为有被动回复条数限制的渠道保留预览及完整对话链接。
 
     Args:
         markdown: 模型原文。
-        preview_characters: 微信里保留的最大字符数。
+        preview_characters: 消息里保留的最大正文字数。
         page_url: 网页对话地址。
 
     Returns:
@@ -56,6 +57,38 @@ def wechat_reply(markdown: str, *, preview_characters: int, page_url: str) -> st
         cut = preview_characters
     head = plain[:cut].rstrip()
     return f"{head}\n\n内容较长，完整回答见：{page_url}"
+
+
+def split_wechat_text(text: str, limit: int) -> list[str]:
+    """按微信单条字符上限切分正文，尽量保留完整行和链接。
+
+    Args:
+        text: 完整纯文本。
+        limit: 单条消息的最大字符数。
+
+    Returns:
+        按原顺序排列的消息，拼接后等于原文。
+    """
+    parts: list[str] = []
+    start = 0
+    limit = max(1, limit)
+    links = _PLAIN_URL.finditer(text)
+    link = next(links, None)
+    while len(text) - start > limit:
+        end = start + limit
+        newline = text.rfind("\n", start + limit // 2, end)
+        if newline >= 0:
+            end = newline + 1
+        while link is not None and link.end() <= end:
+            link = next(links, None)
+        if link is not None and start < link.start() < end and link.end() - link.start() <= limit:
+            # 单条消息能放下的链接整体移到下一条，避免手机只能点开半个地址。
+            end = link.start()
+        parts.append(text[start:end])
+        start = end
+    if start < len(text):
+        parts.append(text[start:])
+    return parts
 
 
 def progress_label(tool_name: str | None) -> str:

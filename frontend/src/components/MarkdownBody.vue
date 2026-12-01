@@ -188,6 +188,9 @@ function draftText(quote: HTMLElement): string {
 
   &__announcement {
     position: absolute;
+    // 提示供屏幕阅读器使用。固定起点避免长正文末尾的静态位置撑高外层页面。
+    inset-block-start: 0;
+    inset-inline-start: 0;
     width: 1px;
     height: 1px;
     overflow: hidden;

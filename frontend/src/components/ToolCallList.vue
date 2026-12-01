@@ -75,6 +75,11 @@ const errors: Record<string, string> = {
   CONNECTOR_NOT_LOGGED_IN: '账号授权无效，请在连接器页面检查凭证',
   CONNECTOR_NOT_CONFIGURED: '连接器缺少运行依赖，请联系管理员',
   CONNECTOR_RECORD_NOT_FOUND: '来源已失效，请重新搜索',
+  CONNECTOR_COMMAND_FAILED: '连接器命令执行失败，可检查连接器状态和配置',
+  CONNECTOR_PERMISSION_DENIED: '连接器账号没有访问权限，请检查授权范围',
+  CONNECTOR_INVALID_OUTPUT: '连接器返回格式异常',
+  CONNECTOR_NETWORK_ERROR: '连接器请求遇到网络异常',
+  CONNECTOR_UPSTREAM_ERROR: '上游服务未能完成请求',
   APPROVAL_REJECTED: '用户拒绝了该操作', APPROVAL_EXPIRED: '审批已过期', APPROVAL_CANCELLED: '审批已取消',
   APPROVAL_UNAVAILABLE: '当前环境未启用写操作审批', SCHEDULE_DISABLED: '定时任务未启用',
 }
@@ -83,7 +88,7 @@ function statusText(call: ToolCall): string {
   return statuses[call.status]
 }
 async function copyId(id: string, event: MouseEvent): Promise<void> {
-  const field = (event.currentTarget as HTMLElement).parentElement?.querySelector('code') ?? null
+  const field = (event.currentTarget as HTMLElement).parentElement?.querySelector<HTMLElement>('code[data-diagnostic-id]') ?? null
   const runId = props.runId
   const message = await copyDiagnosticId(id, field)
   if (alive && props.runId === runId) copyFeedback.value = { id, message }
@@ -293,7 +298,7 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
           <div class="tool-calls__line">
             <strong>{{ item.title }}</strong>
             <small v-if="item.call && (item.call.status !== 'completed' || item.call.approval_required || item.title === activityLabel(item.call))">
-              {{ statusText(item.call) }}<template v-if="item.call.approval_required"> · 需审批</template>
+              {{ statusText(item.call) }}<template v-if="item.duration"> · {{ item.duration }}</template><template v-if="item.call.approval_required"> · 需审批</template>
             </small>
           </div>
           <p
@@ -332,7 +337,8 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
           >
             <summary>诊断信息</summary>
             <div>
-              <span>诊断编号 <code>{{ item.id }}</code></span>
+              <span v-if="item.call.error_code">错误码 <code>{{ item.call.error_code }}</code></span>
+              <span>诊断编号 <code data-diagnostic-id>{{ item.id }}</code></span>
               <button
                 type="button"
                 @click="copyId(item.id, $event)"

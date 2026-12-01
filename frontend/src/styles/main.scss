@@ -51,6 +51,17 @@ h1, h2, h3, p { margin: 0; }
   &__actions a:hover, &__breadcrumb a:hover { text-decoration: underline; }
   &__mobile-account, &__menu-toggle, &__shade { display: none; }
   &__skip { position: fixed; top: 10px; left: 10px; z-index: 50; transform: translateY(-180%); background: $surface; padding: 10px; &:focus { transform: none; } }
+
+  // 对话占满视口。顶部提醒出现或换行时，由正文接收剩余空间。
+  &--conversation {
+    height: 100dvh;
+    min-height: 0;
+    grid-template-rows: minmax(0, 1fr);
+    overflow: clip;
+  }
+  &--conversation &__main { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  &--conversation &__header { flex: none; }
+  &--conversation &__notice { max-height: 25dvh; overflow-y: auto; overscroll-behavior-y: contain; }
 }
 
 @media (max-width: 1000px) { .workspace { grid-template-columns: 195px minmax(0, 1fr); } }
