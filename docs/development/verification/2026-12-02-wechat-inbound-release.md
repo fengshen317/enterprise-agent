@@ -1,6 +1,6 @@
 # 微信入站修复正式发布记录
 
-日期：2026-12-02。状态：发布前验证完成，正式发布结果待本页后续补充。
+日期：2026-12-02。状态：已于北京时间 18:07 正式上线；真实手机端收发复测待进行。
 
 ## 版本与范围
 
@@ -26,6 +26,19 @@
 
 ## 发布与验收
 
-待使用现有 main 自动发布流程完成：固定摘要镜像构建、独立升级与备份恢复演练、部署机在线备份、空闲检查、API/Web 切换及 HTTP 验收。
+[发布流程 #33](https://github.com/fengshen317/enterprise-agent/actions/runs/46856862435) 的构建、升级与恢复演练、正式部署三个任务全部成功，运行源码提交为 `61a5577f5c965e1cd8b4260d6d117a0be7433669`。
+
+部署机在 18:06:55 验证在线 PostgreSQL 备份完全可读，18:07:01 验证维护窗口备份可读，18:07:16 确认新 API、Web 和现有数据通过验收。没有进行数据库结构变更，前后均为 Alembic `0033`。原镜像保留用于回退。
+
+实际镜像：
+
+- API：`ghcr.io/fengshen317/enterprise-agent-release-test-api@sha256:c49d8e99764af5deeadd8c58a22eeb15ff6a790289d24d3bf70989de66e5d7ba`
+- Web：`ghcr.io/fengshen317/enterprise-agent-release-test-web@sha256:4b0e7de2def3c913cccd5ebe9cc80a1107e52aa811484aacb94390bc1f76b224`
+
+两张镜像的 OCI revision 均为上述提交。运行容器内四个改动的后端文件与发布工作区源码按统一换行后的 SHA-256 逐项一致。
+
+发布后复核：公网 `/api/health/ready`、`/login` 和前端 `/assets/index-AIoiEDm-.js` 均为 HTTP 200。实际返回的前端脚本包含 `wechat_inbound`、`wechat_poll` 和 `message_state`。API、PostgreSQL、RAGFlow 及其依赖均健康，现有微信账号保持 active，渠道轮询锁已持有；检查窗口中未记录新增微信轮询错误。RSS 每日简报仍为 `0 9 * * *`、revision 1。
+
+本次创建的独立测试容器、匿名测试数据卷、测试网络和临时测试镜像已清理。初始工作区中的用户改动保留，正式修复位于独立发布分支及远端 main。
 
 真实手机端收发与上游完成态序列仍待人工复测；历史单次漏消息缺少旧投递日志，不作确定归因。阶段五/七不标记整体完成。
