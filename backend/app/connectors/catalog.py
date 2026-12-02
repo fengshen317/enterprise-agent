@@ -91,7 +91,7 @@ TMEET = BuiltinConnector(
     key="tmeet",
     kind="cli",
     name="腾讯会议",
-    description="通过 tmeet 命令行管理腾讯会议：会议创建/查询、会议纪要、录制转写与待办提取。",
+    description="查询会议、纪要和录制，审批后可预约、改期或取消普通单次会议。",
     icon="📹",
     default_config={
         # 项目内 tools/node_modules/.bin 或系统 PATH
@@ -327,13 +327,24 @@ YANGJIBAO = BuiltinConnector(
 )
 
 
-QQ_MAIL = BuiltinConnector("qq_mail", "api", "QQ 邮箱", "搜索和阅读本人 QQ 收件箱，协助起草回复。", "✉️")
-IMA = BuiltinConnector("ima", "api", "ima 知识库", "查找本人 ima 知识库、资料和笔记。", "📚")
+QQ_MAIL = BuiltinConnector("qq_mail", "api", "QQ 邮箱", "搜索和阅读本人 QQ 收件箱，审批后可发送或回复邮件。", "✉️")
+IMA = BuiltinConnector(
+    "ima", "api", "ima 知识库", "查找本人 ima 知识库和笔记，审批后可创建笔记及导入知识库。", "📚",
+)
 TENCENT_NEWS = BuiltinConnector(
     "tencent_news", "cli", "腾讯新闻", "按主题搜索新闻、获取热点，用于问答和定时简报。", "📰"
 )
 SCAN_CONNECTORS = frozenset({TMEET.key, YANGJIBAO.key})
 PERSONAL_CONNECTORS = {item.key: item for item in (TMEET, TAVILY, YANGJIBAO, QQ_MAIL, IMA, TENCENT_NEWS)}
+PERSONAL_WRITE_TOOL_KEYS = frozenset({
+    "tmeet__create_meeting",
+    "tmeet__update_meeting",
+    "tmeet__cancel_meeting",
+    "qq_mail__send_message",
+    "qq_mail__reply_message",
+    "ima__create_note",
+    "ima__import_knowledge",
+})
 
 BUILTIN_CONNECTORS: tuple[BuiltinConnector, ...] = (
     FUND_MARKET,

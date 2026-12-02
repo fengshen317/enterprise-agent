@@ -1,4 +1,4 @@
-"""腾讯 ima 只读 OpenAPI，协议依据官方 ima Skill 1.1.9。"""
+"""腾讯 ima OpenAPI 传输与只读能力，依据官方 ima Skill 1.1.10。"""
 
 from typing import Annotated, Any
 
@@ -66,12 +66,28 @@ class _Content(_Args):
     note_id: _ID
 
 
+class _WritableBases(_Args):
+    """分页列举本人有权限添加内容的知识库。"""
+
+    cursor: _Cursor = ""
+    limit: _Limit = _PAGE_SIZE
+
+
+class _Folders(_WritableBases):
+    """列出指定知识库当前目录下的文件夹。"""
+
+    knowledge_base_id: _ID
+    folder_id: _ID | None = None
+
+
 _OPERATIONS: dict[str, tuple[str, type[_Args], str]] = {
     "search_knowledge_base": ("wiki", _Bases, "按名称搜索 ima 知识库，空关键词列出可见知识库。"),
     "search_knowledge": ("wiki", _Entries, "在一个 ima 知识库内搜索条目，返回媒体 ID 和匹配片段。"),
     "get_media_info": ("wiki", _Media, "查看 ima 条目的媒体类型；笔记类型返回可继续读取的笔记 ID。"),
     "search_note": ("note", _Notes, "按正文搜索个人 ima 笔记；by_title=true 时按标题搜索。"),
     "get_doc_content": ("note", _Content, "使用笔记 ID 读取当前用户所写 ima 笔记的纯文本。"),
+    "get_addable_knowledge_base_list": ("wiki", _WritableBases, "列出本人可写入的 ima 知识库，选择入库目标时使用。"),
+    "get_knowledge_list": ("wiki", _Folders, "浏览指定 ima 知识库的一层目录，只返回文件夹和路径。"),
 }
 
 TOOLS: tuple[ConnectorToolDef, ...] = tuple(
@@ -110,6 +126,11 @@ def _project(data: dict[str, Any], args: _Args) -> dict[str, object]:
         带来源和分页或截断信息的模型可见结果。
     """
     result: dict[str, object] = {"source": "腾讯 ima"}
+    if isinstance(args, _Folders):
+        folders, path = knowledge_folders(data)
+        return {**result, "items": folders, "path": path, **pagination(data)}
+    if isinstance(args, _WritableBases):
+        return {**result, "items": writable_bases(data), **pagination(data)}
     if isinstance(args, _Content):
         content = data.get("content")
         if not isinstance(content, str):
@@ -185,6 +206,127 @@ def _valid_id(value: object) -> bool:
     return isinstance(value, str) and 0 < len(value) <= _MAX_ID
 
 
+def pagination(data: dict[str, Any]) -> dict[str, object]:
+    """投影服务端游标，避免将未知值视作还有下一页。"""
+    detail: dict[str, object] = {}
+    if isinstance(data.get("is_end"), bool):
+        detail["is_end"] = data["is_end"]
+    if data.get("is_end") is not True and _valid_id(data.get("next_cursor")):
+        detail["next_cursor"] = data["next_cursor"]
+    return detail
+
+
+def writable_bases(data: dict[str, Any]) -> list[dict[str, str]]:
+    """返回确实可添加内容的知识库 ID 和名称。"""
+    rows = data.get("addable_knowledge_base_list", [])
+    if not isinstance(rows, list):
+        raise _invalid_output("writable_bases")
+    result: list[dict[str, str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise _invalid_output("writable_base")
+        key, name = row.get("kb_id", row.get("id")), row.get("kb_name", row.get("name"))
+        if not isinstance(key, str) or not isinstance(name, str) or not _valid_id(key) or not name.strip():
+            raise _invalid_output("writable_base")
+        result.append({"id": key, "name": name[:_MAX_TITLE]})
+    return result
+
+
+def knowledge_folders(data: dict[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """提取目录与面包屑，文件、正文和访问凭据均留在上游。"""
+    entries = data.get("knowledge_list", [])
+    folders = data.get("folder_list", [])
+    path = data.get("current_path", [])
+    if not isinstance(entries, list) or not isinstance(folders, list) or not isinstance(path, list):
+        raise _invalid_output("folder_list")
+
+    def project(row: object) -> dict[str, str] | None:
+        """只取明确标记为文件夹的记录。"""
+        if not isinstance(row, dict):
+            return None
+        folder = row.get("folder_info", row)
+        if not isinstance(folder, dict):
+            return None
+        identifier, name = folder.get("folder_id"), folder.get("name", folder.get("title"))
+        if not isinstance(identifier, str) or not _valid_id(identifier):
+            return None
+        if not isinstance(name, str) or not name.strip():
+            return None
+        return {"id": identifier, "name": name[:_MAX_TITLE]}
+
+    return (
+        [item for row in (*entries, *folders) if (item := project(row)) is not None],
+        [item for row in path if (item := project(row)) is not None],
+    )
+
+
+async def request(
+    namespace: str, name: str, body: dict[str, object], credentials: dict[str, str], *, write: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """调用固定 ima 官方地址，分别处理明确拒绝和可能已提交的写入。"""
+    client_id, api_key = credentials.get("client_id", ""), credentials.get("api_key", "")
+    if not all(value and value.isascii() and value.isprintable() and value == value.strip()
+               for value in (client_id, api_key)):
+        raise ConnectorError("auth_failed", "请检查个人 ima 凭证")
+    headers = {
+        "ima-openapi-clientid": client_id,
+        "ima-openapi-apikey": api_key,
+        "ima-openapi-ctx": "skill_version=1.1.10" if write else "skill_version=1.1.9",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False) as client:
+            response = await client.post(f"{_BASE_URL}{namespace}/v1/{name}", headers=headers, json=body)
+    except httpx.HTTPError as exc:
+        if write:
+            raise ConnectorError("outcome_unknown", "ima 未返回确定结果，请先核对") from None
+        code = "timeout" if isinstance(exc, httpx.TimeoutException) else "network_error"
+        raise ConnectorError(code, "ima 请求超时" if code == "timeout" else "ima 连接失败",
+                             diagnostics={"phase": "transport"}) from None
+
+    status = response.status_code
+    if status == httpx.codes.UNAUTHORIZED:
+        raise ConnectorError(
+            "auth_failed", "请检查个人 ima 凭证", diagnostics={"phase": "auth", "upstream_status": status}
+        )
+    if status == httpx.codes.FORBIDDEN:
+        raise ConnectorError(
+            "permission_denied", "个人 ima 账号缺少访问权限", diagnostics={"phase": "auth", "upstream_status": status}
+        )
+    if not response.is_success:
+        if write and status >= 500:
+            raise ConnectorError("outcome_unknown", "ima 未返回确定结果，请先核对")
+        raise ConnectorError(
+            "upstream_error", "ima 请求失败", diagnostics={"phase": "upstream_business", "upstream_status": status}
+        )
+    try:
+        envelope = response.json()
+    except (ValueError, RecursionError):
+        if write:
+            raise ConnectorError("outcome_unknown", "ima 未返回可验证的写入回执") from None
+        raise _invalid_output("invalid_json", status=status) from None
+    if not isinstance(envelope, dict) or type(envelope.get("code")) is not int:
+        if write:
+            raise ConnectorError("outcome_unknown", "ima 未返回可验证的写入回执")
+        raise _invalid_output("response_envelope", status=status)
+    code = envelope["code"]
+    if code in {110030, 210005, 210011}:
+        raise ConnectorError(
+            "permission_denied", "个人 ima 账号缺少访问权限",
+            diagnostics={"phase": "auth", "upstream_status": status, "upstream_code": code},
+        )
+    if code != 0:
+        raise ConnectorError(
+            "upstream_error", "ima 无法完成此次写入" if write else "ima 无法完成此次读取",
+            diagnostics={"phase": "upstream_business", "upstream_status": status, "upstream_code": code},
+        )
+    data = envelope.get("data")
+    if not isinstance(data, dict):
+        if write:
+            raise ConnectorError("outcome_unknown", "ima 未返回可验证的写入回执")
+        raise _invalid_output("response_data", status=status, code=code)
+    return data, status
+
+
 async def invoke(name: str, arguments: dict[str, object], credentials: dict[str, str]) -> object:
     """使用当次调用用户的凭证执行只读操作。
 
@@ -207,7 +349,7 @@ async def invoke(name: str, arguments: dict[str, object], credentials: dict[str,
         args = model.model_validate(arguments)
     except ValidationError:
         raise ConnectorError("invalid_arguments", "ima 工具参数无效") from None
-    body = args.model_dump()
+    body = args.model_dump(exclude_none=True)
     if isinstance(args, _Notes):
         body = {
             "query_info": {"title" if args.by_title else "content": args.query},
@@ -217,61 +359,10 @@ async def invoke(name: str, arguments: dict[str, object], credentials: dict[str,
         }
     elif isinstance(args, _Content):
         body["target_content_format"] = _TEXT_FORMAT
-    client_id, api_key = credentials.get("client_id", ""), credentials.get("api_key", "")
-    if not all(
-        value and value.isascii() and value.isprintable() and value == value.strip() for value in (client_id, api_key)
-    ):
-        raise ConnectorError("auth_failed", "请检查个人 ima 凭证")
-    headers = {
-        "ima-openapi-clientid": client_id,
-        "ima-openapi-apikey": api_key,
-        "ima-openapi-ctx": "skill_version=1.1.9",
-    }
-    try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False) as client:
-            response = await client.post(f"{_BASE_URL}{namespace}/v1/{name}", headers=headers, json=body)
-    except httpx.TimeoutException:
-        raise ConnectorError("timeout", "ima 请求超时", diagnostics={"phase": "transport"}) from None
-    except httpx.HTTPError:
-        raise ConnectorError("network_error", "ima 连接失败", diagnostics={"phase": "transport"}) from None
-    status = response.status_code
-    if response.status_code == httpx.codes.UNAUTHORIZED:
-        raise ConnectorError(
-            "auth_failed", "请检查个人 ima 凭证", diagnostics={"phase": "auth", "upstream_status": status}
-        )
-    if response.status_code == httpx.codes.FORBIDDEN:
-        raise ConnectorError(
-            "permission_denied", "个人 ima 账号缺少访问权限", diagnostics={"phase": "auth", "upstream_status": status}
-        )
-    if not response.is_success:
-        raise ConnectorError(
-            "upstream_error", "ima 请求失败", diagnostics={"phase": "upstream_business", "upstream_status": status}
-        )
-    try:
-        envelope = response.json()
-    except (ValueError, RecursionError):
-        raise _invalid_output("invalid_json", status=status) from None
-    if not isinstance(envelope, dict) or type(envelope.get("code")) is not int:
-        raise _invalid_output("response_envelope", status=status)
-    code = envelope["code"]
-    if code in {110030, 210005, 210011}:
-        raise ConnectorError(
-            "permission_denied",
-            "个人 ima 账号缺少访问权限",
-            diagnostics={"phase": "auth", "upstream_status": status, "upstream_code": code},
-        )
-    if code != 0:
-        raise ConnectorError(
-            "upstream_error",
-            "ima 无法完成此次读取",
-            diagnostics={"phase": "upstream_business", "upstream_status": status, "upstream_code": code},
-        )
-    data = envelope.get("data")
-    if not isinstance(data, dict):
-        raise _invalid_output("response_data", status=status, code=code)
+    data, status = await request(namespace, name, body, credentials)
     try:
         return _project(data, args)
     except ConnectorError as exc:
         raise ConnectorError(
-            exc.code, exc.message, diagnostics={**exc.diagnostics, "upstream_status": status, "upstream_code": code}
+            exc.code, exc.message, diagnostics={**exc.diagnostics, "upstream_status": status, "upstream_code": 0}
         ) from None

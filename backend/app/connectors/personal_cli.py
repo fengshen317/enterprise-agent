@@ -14,6 +14,7 @@ from uuid import UUID
 from pydantic import BaseModel, SecretStr
 
 from app.capabilities.spec import ToolContext, ToolSpec
+from app.connectors import tmeet_write
 from app.connectors.base import (
     ConfigField,
     ConnectorError,
@@ -114,12 +115,18 @@ class PersonalCliConnector:
 
     async def list_tools(self) -> list[ConnectorToolDef]:
         """工具目录不依赖某一成员是否已扫码。"""
-        return await (self._holdings.list_tools() if self.key == "yangjibao" else self._template.list_tools())
+        if self.key == "yangjibao":
+            return await self._holdings.list_tools()
+        write_names = {item.name for item in tmeet_write.WRITE_TOOLS}
+        reads = [item for item in await self._template.list_tools() if item.name not in write_names]
+        return [*reads, *tmeet_write.WRITE_TOOLS]
 
     def tool_specs(self, defs: list[ConnectorToolDef], policy: Mapping[str, ToolPolicyOverride]) -> list[ToolSpec]:
         """保留原有风险与审批规则，替换为逐次复核身份的执行入口。"""
         source = self._holdings if self.key == "yangjibao" else self._template
-        specs = source.tool_specs(defs, policy)
+        writes = {item.name: item for item in tmeet_write.WRITE_TOOLS} if self.key == "tmeet" else {}
+        reads = [item for item in defs if item.name not in writes]
+        specs = source.tool_specs(reads, policy)
 
         def scoped(spec: ToolSpec, name: str) -> ToolSpec:
             """闭包仅保留动作名，凭证不能进入注册表或运行快照。"""
@@ -138,15 +145,31 @@ class PersonalCliConnector:
 
             return replace(spec, handler=handler, owner_user_id=None)
 
-        return [scoped(spec, definition.name) for spec, definition in zip(specs, defs, strict=True)]
+        return [
+            *(scoped(spec, definition.name) for spec, definition in zip(specs, reads, strict=True)),
+            *(tmeet_write.tool_spec(writes[item.name], self._meeting_write_command)
+              for item in defs if item.name in writes),
+        ]
+
+    def _meeting_runner(self, scope: ResourceScope, profile_id: str) -> CliRunner:
+        """把查询和写操作限制在同一个成员授权目录内。"""
+        directory = meeting_directory(self.settings, scope, profile_id)
+        return CliRunner(env=meeting_environment(directory), cwd=directory)
 
     def meeting(self, scope: ResourceScope, profile_id: str) -> CliConnector:
         """登录和调用复用同一组隔离目录。"""
-        directory = meeting_directory(self.settings, scope, profile_id)
         return CliConnector(
             key="tmeet", config=self.config, settings=self.settings,
-            runner=CliRunner(env=meeting_environment(directory), cwd=directory),
+            runner=self._meeting_runner(scope, profile_id),
         )
+
+    async def _meeting_write_command(
+        self, scope: ResourceScope, profile_id: str, args: list[str], timeout_seconds: int,
+    ) -> object:
+        """使用官方原生程序进行审批前查询及确认后的单次实际操作。"""
+        binary = tmeet_write.native_tmeet_path(str(self.config.get("cli_path", "tmeet")))
+        runner = self._meeting_runner(scope, profile_id)
+        return await runner.run_json([binary, "meeting", *args, "--format=json"], timeout_seconds)
 
     async def call(self, name: str, arguments: dict[str, object]) -> object:
         """拒绝没有可信身份的直接调用。"""

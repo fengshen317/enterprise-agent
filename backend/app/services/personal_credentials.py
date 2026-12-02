@@ -23,7 +23,7 @@ _MAX_CREDENTIAL_LENGTH = 4096
 FIELDS = {
     "qq_mail": (
         PersonalField(key="email", label="QQ 邮箱地址"),
-        PersonalField(key="auth_code", label="IMAP 授权码", secret=True),
+        PersonalField(key="auth_code", label="邮箱授权码", secret=True),
     ),
     "ima": (
         PersonalField(key="client_id", label="Client ID"),
@@ -35,7 +35,7 @@ FIELDS = {
     "tmeet": (PersonalField(key="profile_id", label="扫码授权", secret=True),),
 }
 GUIDES = {
-    "qq_mail": "https://hiflow.tencent.com/docs/applications/qq-mail/",
+    "qq_mail": "https://help.mail.qq.com/detail/0/1087",
     "ima": "https://ima.qq.com/agent-interface",
     "tencent_news": "https://news.qq.com/exchange?scene=appkey",
     "tavily_search": "https://app.tavily.com/",

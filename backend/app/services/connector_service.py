@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.connectors.base import ConnectorError
-from app.connectors.catalog import BUILTIN_CONNECTORS, PERSONAL_CONNECTORS, YANGJIBAO, get_builtin
+from app.connectors.catalog import BUILTIN_CONNECTORS, IMA, PERSONAL_CONNECTORS, QQ_MAIL, TMEET, YANGJIBAO, get_builtin
 from app.connectors.personal_cli import PersonalCliConnector, personal_holdings
 from app.connectors.registry import ConnectorRegistry
 from app.connectors.rss import RssConnector
@@ -30,6 +30,7 @@ from app.schemas.connectors import (
 from app.services.personal_credentials import read_credentials
 
 logger = logging.getLogger(__name__)
+_CURRENT_DESCRIPTIONS = {item.key: item.description for item in (IMA, QQ_MAIL, TMEET, YANGJIBAO)}
 
 
 class ConnectorService:
@@ -61,7 +62,7 @@ class ConnectorService:
                 key=d.key,
                 kind=d.kind,
                 name=d.name,
-                description=YANGJIBAO.description if d.key == YANGJIBAO.key else d.description,
+                description=_CURRENT_DESCRIPTIONS.get(d.key, d.description),
                 icon=d.icon,
                 enabled=d.enabled,
                 status=d.status,
@@ -147,7 +148,7 @@ class ConnectorService:
             key=desc.key,
             kind=desc.kind,
             name=desc.name,
-            description=YANGJIBAO.description if desc.key == YANGJIBAO.key else desc.description,
+            description=_CURRENT_DESCRIPTIONS.get(desc.key, desc.description),
             icon=desc.icon,
             enabled=desc.enabled,
             status=desc.status,

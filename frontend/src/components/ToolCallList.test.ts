@@ -9,6 +9,26 @@ beforeEach(() => { vi.resetAllMocks() })
 afterEach(() => { Reflect.deleteProperty(navigator, 'clipboard') })
 const row: ToolCall = { id: 'a1', run_id: 'r1', tool_name: 'get_my_run_stats', days: 7, status: 'completed', result: JSON.stringify({ days: 7, total: 2, counts: { completed: 1, running: 1 } }), error_code: null, created_at: '', finished_at: '' }
 
+it('区分 ima 新建笔记、完整入库与两种部分结果', async () => {
+  const imported = { ...row, tool_name: 'ima__import_knowledge', approval_required: true }
+  vi.mocked(getToolCalls).mockResolvedValue([
+    { ...row, id: 'ima-note', tool_name: 'ima__create_note', result: '{"status":"note_created"}' },
+    { ...imported, id: 'ima-import', result: '{"status":"knowledge_imported"}' },
+    { ...imported, id: 'ima-partial', result: '{"status":"note_created_only"}' },
+    { ...imported, id: 'ima-unknown', result: '{"status":"import_outcome_unknown"}' },
+  ])
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
+  await flushPromises()
+  const [note, complete, partial, unknown] = wrapper.findAll('.tool-calls__item')
+  expect(note.text()).toContain('笔记已创建')
+  expect(complete.text()).toContain('已添加到目标知识库')
+  expect(partial.text()).toContain('部分完成')
+  expect(partial.text()).toContain('笔记已创建，入库未完成')
+  expect(unknown.text()).toContain('入库结果待核对')
+  expect(unknown.text()).toContain('请先在 ima 核对入库结果')
+  wrapper.unmount()
+})
+
 it('展开后才查询并展示真实执行结果', async () => {
   vi.mocked(getToolCalls).mockResolvedValue([row])
   const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed' } })
@@ -297,6 +317,98 @@ it('重复查询显示停止该路径而不是服务故障', async () => {
   await flushPromises()
   expect(wrapper.text()).toContain('重复查询没有新信息，已停止该查询路径')
   expect(wrapper.text()).not.toContain('查询服务暂时不可用')
+  wrapper.unmount()
+})
+
+it('展示腾讯会议写入结果，只为有效腾讯 HTTPS 邀请生成入口', async () => {
+  const start = '2026-12-04T09:00:00+08:00'
+  const end = '2026-12-04T10:00:00+08:00'
+  const official = ['https://meeting.tencent.com/dm/meeting1', 'https://wemeet.qq.com/j/meeting2']
+  const rejected = [
+    'http://meeting.tencent.com/dm/meeting1',
+    'https://meeting.tencent.com.example.org/dm/meeting1',
+    'https://meeting.tencent.com:444/dm/meeting1',
+    'https://invite:password@meeting.tencent.com/dm/meeting1',
+    'https://meeting.tencent.com@elsewhere.example.org/dm/meeting1',
+    'https://meeting.\ttencent.com/dm/meeting1',
+    'https:meeting.tencent.com/dm/meeting1',
+    'javascript:alert(1)',
+  ]
+  const meetingCall = (id: string, tool: string, status: string, joinUrl: string): ToolCall => ({
+    ...row, id, tool_name: `tmeet__${tool}_meeting`, approval_required: true,
+    result: JSON.stringify({
+      status, join_url: joinUrl, meeting_code: '123456789', ...(status === 'cancelled' ? {} : { start, end }),
+    }),
+  })
+  vi.mocked(getToolCalls).mockResolvedValue([
+    meetingCall('book', 'create', 'created', official[0]),
+    meetingCall('reschedule', 'update', 'updated', official[1]),
+    meetingCall('cancel', 'cancel', 'cancelled', official[0]),
+    ...rejected.map((url, index) => meetingCall(`blocked-${index}`, 'create', 'created', url)),
+  ])
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
+  await flushPromises()
+  const [booked, rescheduled, cancelled, ...blocked] = wrapper.findAll('.tool-calls__item')
+  expect(booked.text()).toContain('腾讯会议 · 预约会议')
+  expect(booked.text()).toContain('会议已预约')
+  expect(booked.text()).toContain('会议号 123456789')
+  expect(booked.text()).toContain('2026-12-04 09:00+08:00 至 2026-12-04 10:00+08:00')
+  expect(booked.get('a').text()).toBe('打开腾讯会议邀请')
+  expect(booked.get('a').attributes('rel')).toBe('noopener noreferrer')
+  expect(rescheduled.text()).toContain('会议已改期')
+  expect(cancelled.text()).toContain('会议已取消')
+  expect([booked.get('a').attributes('href'), rescheduled.get('a').attributes('href')]).toEqual(official)
+  expect([cancelled, ...blocked].every(item => !item.find('a').exists())).toBe(true)
+  expect(wrapper.text()).not.toContain('elsewhere.example.org')
+  wrapper.unmount()
+})
+
+it('QQ 邮箱只展示 SMTP 接受状态和收件人数，结果不确定时提示核对外部状态', async () => {
+  const sent = {
+    ...row, tool_name: 'qq_mail__send_message', approval_required: true, result: JSON.stringify({
+      status: 'accepted', recipient_count: 2, body: '邮件正文不应进入执行时间线',
+    }),
+  }
+  vi.mocked(getToolCalls).mockResolvedValue([
+    sent,
+    { ...sent, id: 'reply', tool_name: 'qq_mail__reply_message' },
+    { ...sent, id: 'unknown', status: 'failed', error_code: 'CONNECTOR_OUTCOME_UNKNOWN' },
+    { ...sent, id: 'interrupted', status: 'cancelled', error_code: 'CONNECTOR_OUTCOME_UNKNOWN' },
+    { ...sent, id: 'changed', status: 'failed', error_code: 'CONNECTOR_APPROVAL_TARGET_CHANGED' },
+  ])
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
+  await flushPromises()
+  const [send, reply, unknown, interrupted, changed] = wrapper.findAll('.tool-calls__item')
+  expect(send.text()).toContain('QQ 邮箱 · 发送邮件')
+  expect(reply.text()).toContain('QQ 邮箱 · 回复邮件')
+  for (const entry of [send, reply]) {
+    expect(entry.text()).toContain('发信服务器已接受 · 2 位收件人')
+  }
+  for (const entry of [unknown, interrupted]) {
+    expect(entry.text()).toContain('执行结果待核对')
+    expect(entry.text()).toContain('请先核对外部状态，避免重复执行')
+    expect(entry.text()).not.toContain('发信服务器已接受')
+  }
+  expect(changed.text()).toContain('审批期间账号或操作目标已变化')
+  expect(wrapper.text()).not.toContain('已送达')
+  expect(wrapper.text()).not.toContain('邮件正文不应进入执行时间线')
+  wrapper.unmount()
+})
+
+it('区分会议范围、会议时间和 QQ 邮箱明确拒绝的原因', async () => {
+  const failures = [
+    ['tmeet__update_meeting', 'CONNECTOR_MEETING_UNSUPPORTED', '当前仅支持改期或取消普通单次会议'],
+    ['tmeet__cancel_meeting', 'CONNECTOR_MEETING_NOT_UPCOMING', '会议须尚未开始，请核对会议状态和时间'],
+    ['qq_mail__send_message', 'CONNECTOR_RECIPIENT_REJECTED', 'QQ 邮箱拒绝了至少一个收件地址，本次邮件未提交'],
+    ['qq_mail__reply_message', 'CONNECTOR_MESSAGE_REJECTED', 'QQ 邮箱发信服务器拒绝了本次邮件'],
+  ] as const
+  vi.mocked(getToolCalls).mockResolvedValue(failures.map(([toolName, errorCode]) => ({
+    ...row, id: errorCode, status: 'failed', tool_name: toolName, error_code: errorCode, result: null,
+  })))
+  const wrapper = mount(ToolCallList, { props: { runId: 'r1', messageStatus: 'completed', preload: true } })
+  await flushPromises()
+  expect(wrapper.findAll('.tool-calls__item .tool-calls__hint').map(hint => hint.text()))
+    .toEqual(failures.map(([, , reason]) => reason))
   wrapper.unmount()
 })
 

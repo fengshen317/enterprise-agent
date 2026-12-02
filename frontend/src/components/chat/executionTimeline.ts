@@ -1,7 +1,7 @@
 import type { Clarification } from '../../api/chat'
 import type { ChatAttachment } from '../../api/chatAttachments'
 import type { ToolCall } from '../../api/tools'
-import { authoringAction } from './authoringTools'
+import { authoringAction, connectorWriteAction } from './authoringTools'
 
 export interface TimelineRun {
   runId: string
@@ -19,6 +19,7 @@ export interface Activity {
   note?: string
   duration?: string
   sources?: { url: string; title: string }[]
+  meetingInvite?: string
   call?: ToolCall
 }
 
@@ -51,6 +52,8 @@ const labels: Record<string, string> = {
   ima__get_media_info: 'ima · 读取媒体信息',
   ima__search_note: 'ima · 搜索笔记',
   ima__get_doc_content: 'ima · 读取笔记正文',
+  ima__get_addable_knowledge_base_list: 'ima · 查看可写知识库',
+  ima__get_knowledge_list: 'ima · 浏览知识库目录',
   tencent_news__search: '腾讯新闻 · 搜索新闻',
   tencent_news__hot: '腾讯新闻 · 查看热点',
   fund_market__etf_quote: '基金行情 · 查询 ETF 行情',
@@ -61,7 +64,7 @@ const labels: Record<string, string> = {
 }
 export function activityLabel(call: ToolCall): string {
   const [connector, ...operation] = call.tool_name.split('__')
-  return authoringAction(call.tool_name) ?? labels[call.tool_name]
+  return authoringAction(call.tool_name) ?? connectorWriteAction(call.tool_name) ?? labels[call.tool_name]
     ?? (operation.length ? `${connector} · ${operation.join('__')}` : '执行工具')
 }
 
@@ -126,19 +129,52 @@ const recordingTypes = new Map([
   ['paragraphs', '转写段落'], ['timeline', '录制时间线'],
 ])
 
-function meetingDetail(call: ToolCall, data: Record<string, unknown>): string | undefined {
+function meetingRange(data: Record<string, unknown>): string {
   const date = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value))
     ? value.replace('T', ' ').replace(/:00(?=Z|[+-]\d\d:\d\d$)/u, '') : ''
   const start = date(data.start)
   const end = date(data.end)
-  const range = start && end ? `${start} 至 ${end}` : start ? `从 ${start} 起` : end ? `截至 ${end}` : ''
+  return start && end ? `${start} 至 ${end}` : start ? `从 ${start} 起` : end ? `截至 ${end}` : ''
+}
+
+function meetingDetail(call: ToolCall, data: Record<string, unknown>): string | undefined {
   const unit = meetingUnits[call.tool_name]
   const count = data.returned_count
   const result = unit && typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
     ? count === 0 ? `本次未返回${unit}` : `本次返回 ${count} 条${unit}` : ''
   const type = call.tool_name === 'tmeet__get_record_content' && typeof data.content_type === 'string'
     ? recordingTypes.get(data.content_type) : undefined
-  return [range, result, type].filter(Boolean).join(' · ') || undefined
+  return [meetingRange(data), result, type].filter(Boolean).join(' · ') || undefined
+}
+
+const meetingWriteOutcomes = new Map([
+  ['tmeet__create_meeting', { status: 'created', label: '会议已预约' }],
+  ['tmeet__update_meeting', { status: 'updated', label: '会议已改期' }],
+  ['tmeet__cancel_meeting', { status: 'cancelled', label: '会议已取消' }],
+])
+const meetingInviteHosts = new Set(['meeting.tencent.com', 'wemeet.qq.com'])
+const meetingInviteLengthLimit = 500
+
+function safeMeetingInvite(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > meetingInviteLengthLimit || !/^https:\/\//iu.test(value)
+    || /[\s\\]/u.test(value) || [...value].some(char => char.charCodeAt(0) < 32)) return
+  try {
+    const url = new URL(value)
+    // 审计记录里的外部地址也可能来自上游响应，跳转前按腾讯会议域名复核。
+    if (url.protocol === 'https:' && meetingInviteHosts.has(url.hostname) && !url.username && !url.password && !url.port) {
+      return url.href
+    }
+  } catch { return }
+}
+
+function meetingWriteRow(data: Record<string, unknown>, outcome: { status: string; label: string }): Pick<Activity, 'detail' | 'meetingInvite'> {
+  if (data.status !== outcome.status) return { detail: '未保存结果摘要' }
+  const code = typeof data.meeting_code === 'string' && /^\d{1,20}$/u.test(data.meeting_code)
+    ? `会议号 ${data.meeting_code}` : ''
+  return {
+    detail: [outcome.label, code, meetingRange(data)].filter(Boolean).join(' · '),
+    meetingInvite: outcome.status === 'cancelled' ? undefined : safeMeetingInvite(data.join_url),
+  }
 }
 
 function countLabel(value: unknown, format: (count: number) => string): string {
@@ -178,17 +214,37 @@ function connectorDetail(tool: string, data: Record<string, unknown>): string {
       parts.push(countLabel(data.attachment_count, count => `附件 ${count} 个`))
       if (data.truncated === true) parts.push('仅返回部分正文')
       break
+    case 'qq_mail__send_message':
+    case 'qq_mail__reply_message':
+      if (data.status === 'accepted') {
+        parts.push('发信服务器已接受', countLabel(data.recipient_count, count => `${count} 位收件人`))
+      }
+      break
     case 'ima__search_knowledge_base':
+    case 'ima__get_addable_knowledge_base_list':
     case 'ima__search_knowledge':
     case 'ima__search_note': {
       const note = tool === 'ima__search_note'
       if (note && typeof data.by_title === 'boolean') parts.push(data.by_title ? '按标题搜索' : '按正文搜索')
-      parts.push(returned('条', note ? '笔记' : tool === 'ima__search_knowledge_base' ? '知识库' : '条目'))
+      const knowledgeBases = ['ima__search_knowledge_base', 'ima__get_addable_knowledge_base_list']
+      parts.push(returned('条', note ? '笔记' : knowledgeBases.includes(tool) ? '知识库' : '条目'))
       if (data.truncated === true || data.has_more === true) parts.push('还有更多匹配结果')
       break
     }
     case 'ima__get_doc_content':
       if (typeof data.truncated === 'boolean') parts.push(data.truncated ? '仅返回部分正文' : '已返回笔记正文')
+      break
+    case 'ima__get_knowledge_list':
+      parts.push(returned('个', '文件夹'))
+      if (data.has_more === true) parts.push('还有更多目录内容')
+      break
+    case 'ima__create_note':
+      if (data.status === 'note_created') parts.push('笔记已创建')
+      break
+    case 'ima__import_knowledge':
+      if (data.status === 'knowledge_imported') parts.push('已添加到目标知识库')
+      if (data.status === 'note_created_only') parts.push('笔记已创建，入库未完成')
+      if (data.status === 'import_outcome_unknown') parts.push('笔记已创建，请先在 ima 核对入库结果')
       break
     case 'tencent_news__search':
     case 'tencent_news__hot':
@@ -241,6 +297,8 @@ function searchRow(call: ToolCall, data: Record<string, unknown>): Pick<Activity
 }
 
 function completedRow(call: ToolCall, data: Record<string, unknown>): Partial<Activity> {
+  const meetingWrite = meetingWriteOutcomes.get(call.tool_name)
+  if (meetingWrite) return meetingWriteRow(data, meetingWrite)
   if (call.tool_name.startsWith('tmeet__')) return { detail: meetingDetail(call, data) ?? '未保存结果摘要' }
   if (webSearchTools.includes(call.tool_name)) return webSearchRow(data)
   if (call.tool_name.includes('__')) return { detail: connectorDetail(call.tool_name, data) }

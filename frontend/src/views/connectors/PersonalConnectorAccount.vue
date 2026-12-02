@@ -105,7 +105,7 @@ async function update(remove: boolean): Promise<void> {
       v-if="connectorKey === 'qq_mail' && enabled"
       class="personal-account__hint"
     >
-      只读访问收件箱。首次在问答中使用时验证 IMAP 授权码。
+      读取使用 IMAP。发送和回复使用 SMTP，每次都需要在问答中批准。
     </p>
     <p
       v-if="isScan"

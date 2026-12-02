@@ -80,6 +80,12 @@ const errors: Record<string, string> = {
   CONNECTOR_INVALID_OUTPUT: '连接器返回格式异常',
   CONNECTOR_NETWORK_ERROR: '连接器请求遇到网络异常',
   CONNECTOR_UPSTREAM_ERROR: '上游服务未能完成请求',
+  CONNECTOR_OUTCOME_UNKNOWN: '请先核对外部状态，避免重复执行',
+  CONNECTOR_APPROVAL_TARGET_CHANGED: '审批期间账号或操作目标已变化，请核对后重新发起审批',
+  CONNECTOR_MEETING_UNSUPPORTED: '当前仅支持改期或取消普通单次会议',
+  CONNECTOR_MEETING_NOT_UPCOMING: '会议须尚未开始，请核对会议状态和时间',
+  CONNECTOR_RECIPIENT_REJECTED: 'QQ 邮箱拒绝了至少一个收件地址，本次邮件未提交',
+  CONNECTOR_MESSAGE_REJECTED: 'QQ 邮箱发信服务器拒绝了本次邮件',
   WEB_SEARCH_TIMEOUT: '联网搜索超时',
   WEB_SEARCH_FAILED: '联网搜索服务未能完成请求',
   APPROVAL_REJECTED: '用户拒绝了该操作', APPROVAL_EXPIRED: '审批已过期', APPROVAL_CANCELLED: '审批已取消',
@@ -87,6 +93,12 @@ const errors: Record<string, string> = {
 }
 function statusText(call: ToolCall): string {
   if (call.tool_name === 'ask_user' && call.status === 'completed') return '已询问'
+  if (call.error_code === 'CONNECTOR_OUTCOME_UNKNOWN') return '执行结果待核对'
+  if (call.tool_name === 'ima__import_knowledge' && call.status === 'completed') {
+    const outcome = data(call).status
+    if (outcome === 'note_created_only') return '部分完成'
+    if (outcome === 'import_outcome_unknown') return '入库结果待核对'
+  }
   return statuses[call.status]
 }
 async function copyId(id: string, event: MouseEvent): Promise<void> {
@@ -95,7 +107,7 @@ async function copyId(id: string, event: MouseEvent): Promise<void> {
   const message = await copyDiagnosticId(id, field)
   if (alive && props.runId === runId) copyFeedback.value = { id, message }
 }
-interface Progress { title?: string; role?: string; output?: string; steps?: { title: string; status: string }[]; attempt?: number; max_attempts?: number; next_retry_at?: string }
+interface Progress { title?: string; status?: string; role?: string; output?: string; steps?: { title: string; status: string }[]; attempt?: number; max_attempts?: number; next_retry_at?: string }
 function data(call: ToolCall): Progress {
   try { return call.result ? (JSON.parse(call.result) as Progress | null) ?? {} : {} } catch { return {} }
 }
@@ -309,6 +321,13 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
           >
             {{ item.detail }}
           </p>
+          <a
+            v-if="item.meetingInvite"
+            class="tool-calls__meeting-invite"
+            :href="item.meetingInvite"
+            target="_blank"
+            rel="noopener noreferrer"
+          >打开腾讯会议邀请</a>
           <ul
             v-if="item.sources?.length"
             class="tool-calls__sources"
@@ -344,13 +363,13 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
             网络异常，{{ remaining(item.call) }} 秒后重试 · 已请求 {{ data(item.call).attempt }}/{{ data(item.call).max_attempts }} 次
           </p>
           <p
-            v-else-if="item.call?.error_code && item.call.status !== 'cancelled'"
+            v-else-if="item.call?.error_code && (item.call.status !== 'cancelled' || item.call.error_code === 'CONNECTOR_OUTCOME_UNKNOWN')"
             class="tool-calls__hint"
           >
             {{ errors[item.call.error_code] ?? (item.call.tool_name === 'model_request' ? '模型请求失败，可在当前对话重试。' : '操作未完成') }}
           </p>
           <details
-            v-if="item.call?.status === 'failed'"
+            v-if="item.call?.status === 'failed' || item.call?.error_code === 'CONNECTOR_OUTCOME_UNKNOWN'"
             class="tool-calls__diagnostic"
           >
             <summary>诊断信息</summary>
@@ -432,6 +451,7 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
   &__entry { align-self: center; min-width: 0; overflow-wrap: anywhere; }
   &__line { display: flex; flex-wrap: wrap; gap: 3px 9px; align-items: baseline; color: $ink; line-height: 1.75; strong { font-size: 14px; } small { color: $muted; } }
   &__result, &__hint, &__error { margin: 3px 0 0; color: $muted; line-height: 1.65; overflow-wrap: anywhere; }
+  &__meeting-invite { display: inline-block; margin-block-start: 3px; color: $green; }
   &__sources { margin: 4px 0 0; padding-inline-start: 1.1rem; color: $muted; line-height: 1.65; }
   &__error { color: $log-error; }
   &__confirmation { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; margin-top: 3px; color: $muted; white-space: pre-wrap; }

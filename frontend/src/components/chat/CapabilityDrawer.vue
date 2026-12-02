@@ -16,7 +16,7 @@ const risks: Record<string, string> = { read: '只读', write: '写入 · 需审
       <div>
         <span class="capability-drawer__eyebrow">CAPABILITIES</span>
         <h2>{{ agent?.name ?? '序列助手' }}</h2>
-        <p>{{ agent ? `v${agent.version} · ${agent.model}` : '内置 Agent · 只读工具与知识库' }}</p>
+        <p>{{ agent ? `v${agent.version} · ${agent.model}` : '内置 Agent · 按需调用工具和知识库' }}</p>
       </div>
       <button
         type="button"

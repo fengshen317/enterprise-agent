@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { authoringAction } from './authoringTools'
+import { authoringAction, connectorWriteAction } from './authoringTools'
 import { decideApproval, type Approval } from '../../api/approvals'
 
 const props = defineProps<{ approval: Approval; runId: string }>()
@@ -10,6 +10,9 @@ const error = ref('')
 const now = ref(Date.now())
 const clock = setInterval(() => { now.value = Date.now() }, 1000)
 const remaining = computed(() => Math.max(0, Math.ceil((Date.parse(props.approval.expires_at) - now.value) / 1000)))
+const connectorAction = computed(() => connectorWriteAction(props.approval.tool_name))
+const mailAction = computed(() => Boolean(connectorAction.value) && props.approval.tool_name.startsWith('qq_mail__'))
+const imaAction = computed(() => Boolean(connectorAction.value) && props.approval.tool_name.startsWith('ima__'))
 const preview = computed(() => {
   const args = props.approval.args_preview
   // 旧审批只有微信开关，新审批用渠道列表展示同一设置。
@@ -24,6 +27,25 @@ const fieldLabels: Record<string, string> = {
   enabled: '启用任务', push_to_wechat: '微信推送', skills: '绑定技能及版本', content_md: '技能正文',
   push_channels: '推送渠道',
   instructions: 'Agent 指令', allow_planning: '允许规划', allow_delegation: '允许委派',
+}
+const connectorFieldLabels: Record<string, string> = {
+  meeting_id: '会议 ID', meeting_code: '会议号', sub_meeting_id: '子会议 ID',
+  start: '开始时间', end: '结束时间',
+  sender: '发件人', to: '收件人', cc: '抄送', body: '邮件正文',
+}
+function fieldLabel(key: string): string {
+  if (imaAction.value) {
+    const imaLabels: Record<string, string> = {
+      title: '笔记标题', content_md: '笔记正文', note_excerpt: '原笔记摘录',
+      knowledge_base: '目标知识库', folder_path: '目标目录',
+    }
+    if (imaLabels[key]) return imaLabels[key]
+  }
+  if (connectorAction.value) {
+    if (key === 'subject') return mailAction.value ? '邮件主题' : '会议主题'
+    return connectorFieldLabels[key] ?? fieldLabels[key] ?? key
+  }
+  return fieldLabels[key] ?? key
 }
 function isChange(value: unknown): value is { before: unknown; after: unknown } {
   return typeof value === 'object' && value !== null && 'before' in value && 'after' in value
@@ -69,14 +91,14 @@ onBeforeUnmount(() => clearInterval(clock))
       <span class="approval__risk">{{ risks[approval.risk_level] ?? '高风险操作' }}</span>
     </header>
     <p class="approval__tool">
-      Agent 请求执行「{{ authoringAction(approval.tool_name) ?? approval.tool_name }}」
+      Agent 请求执行「{{ connectorAction ?? authoringAction(approval.tool_name) ?? approval.tool_name }}」
     </p>
     <dl class="approval__preview">
       <template
         v-for="[key, value] in preview"
         :key="key"
       >
-        <dt>{{ fieldLabels[key] ?? key }}</dt>
+        <dt>{{ fieldLabel(key) }}</dt>
         <dd
           v-if="isChange(value)"
           class="approval__change"
@@ -84,6 +106,13 @@ onBeforeUnmount(() => clearInterval(clock))
           <span><small>修改前</small>{{ previewText(key, value.before) }}</span>
           <span><small>修改后</small>{{ previewText(key, value.after) }}</span>
         </dd>
+        <dd
+          v-else-if="typeof value === 'string' && ((mailAction && key === 'body')
+            || (imaAction && ['content_md', 'note_excerpt'].includes(key)))"
+          class="approval__body"
+          tabindex="0"
+          v-text="value"
+        />
         <dd v-else>
           {{ previewText(key, value) }}
         </dd>
@@ -129,6 +158,7 @@ onBeforeUnmount(() => clearInterval(clock))
   &__risk { border: 1px solid #d9b98b; color: #7d5a2e; border-radius: 20px; padding: 4px 9px; font-size: 10px; white-space: nowrap; }
   &__tool { margin: 10px 0 8px; font-size: 12px; color: #5f4a2e; }
   &__preview { overflow-y: auto; max-height: 40vh; display: grid; grid-template-columns: 86px minmax(0, 1fr); gap: 6px 10px; margin: 0; font-size: 11px; line-height: 1.7; dt { color: #9b7a50; } dd { white-space: pre-wrap; margin: 0; overflow-wrap: anywhere; color: #57432b; } }
+  &__preview &__body { max-block-size: 12rem; overflow: auto; white-space: break-spaces; }
   &__change { display: grid; gap: 6px; span { padding: 5px 8px; background: #fff8ec; } small { display: block; color: #8b6731; } }
   &__hint { color: #9a7b54; font-size: 10px; margin: 10px 0; }
   &__error { color: #8b493c; font-size: 11px; margin: 8px 0; }

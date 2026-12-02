@@ -190,9 +190,8 @@ class ApprovalService:
             if scope is None:
                 raise ApplicationError("ACCESS_REVOKED", "资源权限已失效，生成已停止", 403)
             # 个人流程和 Agent 指令的全文供网页审批查看，渠道通知只转发操作摘要。
-            if {"content_md", "instructions"}.intersection(preview) or spec.key in {
-                "update_scheduled_task", "create_deliverable",
-            }:
+            if (spec.source == "connector" or {"content_md", "instructions"}.intersection(preview)
+                    or spec.key in {"update_scheduled_task", "create_deliverable"}):
                 preview_text = str(preview.get("summary", spec.display_name))[:300]
             else:
                 preview_text = json.dumps(preview, ensure_ascii=False, default=str)[:300]

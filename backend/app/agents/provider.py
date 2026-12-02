@@ -166,6 +166,7 @@ class DeepSeekProvider:
                     )
                 )
         permitted = {spec.key for spec in assembly.tools} if assembly is not None else set()
+        approved_tools = {spec.key for spec in assembly.tools if spec.approval == "always"} if assembly else set()
         system_prompt = (
             assembly.system_prompt(self.child_role) if assembly is not None
             else "\n\n".join((BASE_SYSTEM_PROMPT, "本次没有可用工具。", SAFETY_RULES))
@@ -199,7 +200,7 @@ class DeepSeekProvider:
         async def authorized_model(
             request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]
         ) -> ModelResponse:
-            """仅暴露允许的只读工具，阻断 SDK 内置能力。
+            """仅暴露本轮已装配的工具，阻断 SDK 内置能力。
 
             Args:
                 request: SDK 模型请求。
@@ -278,8 +279,10 @@ class DeepSeekProvider:
                             raise ApplicationError("TOOL_NOT_ALLOWED", "当前工具未获授权", 403)
                     # 图会并发执行同批工具；一旦需要用户决定，同批其余动作必须先暂停。
                     question = next((call for call in message.tool_calls if call["name"] == ASK_USER_TOOL), None)
-                    if question is not None:
-                        message.tool_calls = [question]
+                    approval = next((call for call in message.tool_calls if call["name"] in approved_tools), None)
+                    interactive = question if question is not None else approval
+                    if interactive is not None:
+                        message.tool_calls = [interactive]
                         message.content = ""
             return response
 

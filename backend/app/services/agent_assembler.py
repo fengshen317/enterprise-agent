@@ -14,7 +14,7 @@ from app.capabilities.builtins.deliverables import CREATE_DELIVERABLE
 from app.capabilities.builtins.scheduled import CREATE_SCHEDULE_TOOL, SET_SCHEDULE_ENABLED_TOOL, UPDATE_SCHEDULE_TOOL
 from app.capabilities.registry import ToolRegistry
 from app.capabilities.spec import AgentAssembly, SkillSnapshot, ToolSpec
-from app.connectors.catalog import PERSONAL_CONNECTORS
+from app.connectors.catalog import PERSONAL_CONNECTORS, PERSONAL_WRITE_TOOL_KEYS
 from app.core.errors import ApplicationError
 from app.models.agent import AgentCapability, AgentProfile, WorkspaceToolPolicy
 from app.models.connector import Connector, PersonalConnectorBinding
@@ -39,6 +39,7 @@ DEFAULT_WRITE_TOOLS = frozenset(
         CREATE_SCHEDULE_TOOL,
         SET_SCHEDULE_ENABLED_TOOL,
         UPDATE_SCHEDULE_TOOL,
+        *PERSONAL_WRITE_TOOL_KEYS,
     }
 )
 

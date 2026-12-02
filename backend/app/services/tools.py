@@ -52,11 +52,23 @@ CONNECTOR_ERRORS = {
     "not_found": ("CONNECTOR_RECORD_NOT_FOUND", "来源已失效，请重新搜索"),
     "invalid_arguments": ("TOOL_INVALID_ARGUMENTS", "请检查工具查询参数"),
     "upstream_error": ("CONNECTOR_UPSTREAM_ERROR", "上游服务未能完成请求"),
+    "outcome_unknown": ("CONNECTOR_OUTCOME_UNKNOWN", "未能确认外部执行结果，请先在对应服务核对，再决定是否重试"),
+    "approval_target_changed": ("CONNECTOR_APPROVAL_TARGET_CHANGED", "账号绑定或操作目标在审批期间变化，请重新确认"),
+    "meeting_unsupported": ("CONNECTOR_MEETING_UNSUPPORTED", "当前仅支持改期或取消普通单次会议"),
+    "meeting_not_upcoming": ("CONNECTOR_MEETING_NOT_UPCOMING", "会议须尚未开始，请核对会议状态和时间"),
+    "recipient_rejected": ("CONNECTOR_RECIPIENT_REJECTED", "QQ 邮箱拒绝了至少一个收件地址，本次邮件未提交"),
+    "message_rejected": ("CONNECTOR_MESSAGE_REJECTED", "QQ 邮箱发信服务器拒绝了本次邮件"),
 }
 CONNECTOR_PHASES = {
     RSS_NON_PUBLIC_ADDRESS: "transport",
     "invalid_arguments": "request_validation",
     "invalid_output": "response_validation",
+    "approval_target_changed": "request_validation",
+    "meeting_unsupported": "request_validation",
+    "meeting_not_upcoming": "request_validation",
+    "outcome_unknown": "transport",
+    "recipient_rejected": "upstream",
+    "message_rejected": "upstream",
     "not_logged_in": "auth",
     "permission_denied": "auth",
     "auth_failed": "auth",
@@ -404,6 +416,7 @@ class ToolExecutor:
         identifier, allowed = await self._begin(name, limit, spec, reserve_final=reserve_final)
         arguments: BaseModel | None = None
         approval_approved = False
+        connector_write_started = False
         try:
             if not allowed:
                 raise ApplicationError("TOOL_CALL_LIMIT", "本次回答的工具调用次数已达上限", 422)
@@ -438,6 +451,7 @@ class ToolExecutor:
                 approval_approved = True
             async def execute() -> object:
                 """将鉴权和超时纳入实际调用，重复检测不能复用旧身份。"""
+                nonlocal connector_write_started
                 assert arguments is not None
                 async with asyncio.timeout(spec.timeout_seconds):
                     async with self.factory() as session:
@@ -453,6 +467,7 @@ class ToolExecutor:
                                 raise ApplicationError("TOOL_NOT_ALLOWED", "当前空间已停用此工具", 403)
                     if not spec.allows_user(scope.user_id):
                         raise ApplicationError("TOOL_NOT_ALLOWED", "当前工具未获授权", 403)
+                    connector_write_started = approval_approved and spec.source == "connector" and spec.risk != "read"
                     return await spec.handler(self._context(scope, conversation_id, identifier), arguments)
             if spec.risk == "read" and spec.approval == "never" and not spec.system:
                 result = await self.progress_guard.execute(name, arguments.model_dump(mode="json"), execute)
@@ -483,7 +498,8 @@ class ToolExecutor:
                 await self.approval_service.mark_failed(identifier)
             raw_days = getattr(arguments, "days", None)
             days = raw_days if isinstance(raw_days, int) else None
-            await self._finish(identifier, "cancelled", None, "TOOL_CANCELLED", days)
+            code = CONNECTOR_ERRORS["outcome_unknown"][0] if connector_write_started else "TOOL_CANCELLED"
+            await self._finish(identifier, "cancelled", None, code, days)
             raise
         except Exception as exc:
             if approval_approved and self.approval_service is not None:
@@ -498,7 +514,10 @@ class ToolExecutor:
                 code = "TOOL_INVALID_ARGUMENTS"
                 diagnostics = {"phase": "request_validation"}
             elif isinstance(exc, TimeoutError):
-                code = "TOOL_TIMEOUT"
+                if connector_write_started:
+                    code, error_message = CONNECTOR_ERRORS["outcome_unknown"]
+                else:
+                    code = "TOOL_TIMEOUT"
                 diagnostics = {"phase": "transport"}
             elif isinstance(exc, ApplicationError):
                 code = exc.code

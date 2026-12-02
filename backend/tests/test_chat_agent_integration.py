@@ -15,6 +15,7 @@ from app.agents.provider import DeepSeekProvider
 from app.schemas.chat import RunCreate
 from app.schemas.chat_agent import DelegateArgs, PlanArgs, ProgressArgs
 from app.services.chat_agent import ChatAgentExecutor
+from tests.test_approvals_integration import wait_approval
 from tests.test_chat_integration import ControlledProvider, new_conversation, settled, submit
 from tests.test_chat_integration import chat as chat
 from tests.test_tools_integration import executor_for
@@ -92,27 +93,33 @@ async def test_question_card_roundtrip_through_sdk_and_history(
     assert answered["selected_options"] == selected and answered["answer_text"] == note
 
 
-def response(content: str = "", name: str | None = None, arguments: dict[str, Any] | None = None) -> httpx.Response:
+def response(
+    content: str = "", name: str | None = None, arguments: dict[str, Any] | None = None,
+    *, tool_calls: list[tuple[str, dict[str, Any] | None]] | None = None,
+) -> httpx.Response:
     """构造供应商 SSE，不伪造 Agent 图。
 
     Args:
         content: 模型正文。
         name: 工具名称。
         arguments: 工具参数。
+        tool_calls: 可用于模拟模型同批提出多个工具动作。
 
     Returns:
         SDK 可读取的传输响应。
     """
     delta: dict[str, Any] = {"content": content}
-    if name:
+    calls = tool_calls if tool_calls is not None else [(name, arguments)] if name else []
+    if calls:
         delta = {
             "tool_calls": [
                 {
-                    "index": 0,
-                    "id": "call-" + name,
+                    "index": index,
+                    "id": f"call-{index}-{tool}",
                     "type": "function",
-                    "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+                    "function": {"name": tool, "arguments": json.dumps(params, ensure_ascii=False)},
                 }
+                for index, (tool, params) in enumerate(calls)
             ]
         }
     payload = {
@@ -120,11 +127,61 @@ def response(content: str = "", name: str | None = None, arguments: dict[str, An
         "object": "chat.completion.chunk",
         "created": 1,
         "model": "deepseek-flash",
-        "choices": [{"index": 0, "delta": delta, "finish_reason": "tool_calls" if name else "stop"}],
+        "choices": [{"index": 0, "delta": delta, "finish_reason": "tool_calls" if calls else "stop"}],
     }
     return httpx.Response(
         200, text="data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n", headers={"Content-Type": "text/event-stream"}
     )
+
+
+async def test_sdk_requests_one_approval_when_model_batches_writes(
+    chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一轮只有一张审批卡，模型先拿到首个动作的决策结果。"""
+    from langchain_deepseek import ChatDeepSeek
+
+    app, client, _ = chat
+    runtime = app.state.chat_runtime
+    runtime.settings = runtime.settings.model_copy(update={"deepseek_api_key": SecretStr("test-only")})
+    runtime.provider = DeepSeekProvider(runtime.settings)
+    planned = asyncio.Event()
+    requests = 0
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        """先提出两个写工具，后续只能看到首个动作的审批结果。"""
+        nonlocal requests
+        requests += 1
+        body = json.loads(request.content)
+        if requests == 1:
+            planned.set()
+            return response(tool_calls=[
+                ("create_private_skill", {
+                    "name": "待审批的技能", "key": "first-draft", "description": "说明", "content_md": "正文",
+                }),
+                ("create_private_skill", {
+                    "name": "后续技能", "key": "second-draft", "description": "说明", "content_md": "正文",
+                }),
+            ])
+        tools = [item for item in body["messages"] if item["role"] == "tool"]
+        assert len(tools) == 1 and "APPROVAL_REJECTED" in tools[0]["content"]
+        return response("操作已拒绝。")
+
+    def model(**kwargs: Any) -> ChatDeepSeek:
+        """以受控模型 HTTP 响应驱动真实 SDK 和审批。"""
+        return ChatDeepSeek(**kwargs, http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)))
+
+    monkeypatch.setattr("langchain_deepseek.ChatDeepSeek", model)
+    initial = await submit(client, await new_conversation(client), "建立两个测试技能草稿")
+    run_id = UUID(initial["run"]["id"])
+    await asyncio.wait_for(planned.wait(), 10)
+    approval = await wait_approval(client, run_id)
+    assert approval["args_preview"]["name"] == "待审批的技能"
+    decided = await client.post(f"/api/runs/{run_id}/approvals/{approval['id']}/decide", json={"decision": "reject"})
+    assert decided.is_success
+    final = await settled(client, str(run_id))
+    assert final["run"]["status"] == "completed" and final["message"]["content"] == "操作已拒绝。"
+    records = (await client.get(f"/api/runs/{run_id}/approvals")).json()
+    assert len(records) == 1 and records[0]["status"] == "rejected"
 
 
 async def test_live_answer_is_visible_before_completion_and_replaced_on_retry(

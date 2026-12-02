@@ -13,6 +13,20 @@ export function authoringAction(toolName: string): string | undefined {
   return actions.get(toolName)
 }
 
+const connectorWriteActions = new Map([
+  ['tmeet__create_meeting', '腾讯会议 · 预约会议'],
+  ['tmeet__update_meeting', '腾讯会议 · 改期会议'],
+  ['tmeet__cancel_meeting', '腾讯会议 · 取消会议'],
+  ['qq_mail__send_message', 'QQ 邮箱 · 发送邮件'],
+  ['qq_mail__reply_message', 'QQ 邮箱 · 回复邮件'],
+  ['ima__create_note', 'ima · 新建笔记'],
+  ['ima__import_knowledge', 'ima · 导入知识库'],
+])
+
+export function connectorWriteAction(toolName: string): string | undefined {
+  return connectorWriteActions.get(toolName)
+}
+
 interface ObjectLink { to: string; label: string }
 
 const objectId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i

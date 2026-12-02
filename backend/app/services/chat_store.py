@@ -8,6 +8,7 @@ from sqlalchemy import Select, and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.context_types import ContextMessage, ContextState
+from app.connectors.catalog import PERSONAL_WRITE_TOOL_KEYS
 from app.core.errors import ApplicationError
 from app.models.approval import Approval, ApprovalEvent
 from app.models.conversation import ChatAttachment, Conversation, Message, Run
@@ -848,6 +849,31 @@ class ChatStore:
             content = f"{content}\n\n{receipt}" if content else receipt
         return content
 
+    @staticmethod
+    async def _settle_restarted_connector_writes(session: AsyncSession, run_id: UUID, now: datetime) -> bool:
+        """保留已有外部回执，缺少回执的批准动作标为结果待核对。"""
+        rows = await session.execute(
+            select(Approval, ToolCall).join(ToolCall, ToolCall.id == Approval.tool_call_id)
+            .where(
+                Approval.run_id == run_id,
+                Approval.tool_name.in_(PERSONAL_WRITE_TOOL_KEYS),
+                Approval.status.in_(("approved", "executed")),
+            ).with_for_update()
+        )
+        verify = False
+        for approval, call in rows.tuples():
+            if approval.status == "executed":
+                verify = True
+                continue
+            if call.status in {"running", "awaiting_approval"}:
+                call.status, call.error_code, call.finished_at = "failed", "CONNECTOR_OUTCOME_UNKNOWN", now
+            approval.status = "executed" if call.status == "completed" else "failed"
+            approval.updated_at, approval.executed_at = now, now
+            session.add(ApprovalEvent(approval_id=approval.id, action=approval.status, actor_role="system"))
+            verify |= call.status == "completed" or call.error_code == "CONNECTOR_OUTCOME_UNKNOWN"
+        await session.flush()
+        return verify
+
     async def finish(
         self, run_id: UUID, content: str | None, status: str, code: str | None = None, error: str | None = None,
         *, clarification: ClarificationRequest | None = None,
@@ -869,9 +895,11 @@ class ChatStore:
             run = await session.scalar(select(Run).where(Run.id == run_id).with_for_update())
             if run is None or run.status not in ACTIVE:
                 return None
+            now = datetime.now(UTC)
+            if code == "PROCESS_RESTARTED" and await self._settle_restarted_connector_writes(session, run_id, now):
+                error = "服务重启中断了回复。请先查看执行过程并在对应服务核对已批准的外部操作。"
             if run.cancel_requested_at is not None:
                 status, code, error = "cancelled", None, None
-            now = datetime.now(UTC)
             run.status, run.finished_at = status, now
             run.error_code, run.error_message = code, error
             message = await session.scalar(select(Message).where(Message.run_id == run_id).with_for_update())

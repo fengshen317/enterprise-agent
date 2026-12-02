@@ -6,7 +6,7 @@ from pydantic import BaseModel
 
 from app.capabilities.builtins.web_search import web_search_audit
 from app.capabilities.spec import ToolContext, ToolSpec
-from app.connectors import ima, qq_mail, tavily, tencent_news
+from app.connectors import ima, ima_write, qq_mail, qq_mail_write, tavily, tencent_news
 from app.connectors.activity import connector_result_audit
 from app.connectors.base import (
     ConfigField,
@@ -23,9 +23,18 @@ from app.services.personal_credentials import read_credentials
 
 AdapterCall = Callable[[str, dict[str, object], dict[str, str]], Awaitable[object]]
 _TOOL_TIMEOUT_SECONDS = 45
+_MAIL_WRITE_LABELS = {"send_message": "发送 QQ 邮件", "reply_message": "回复 QQ 邮件"}
+_MAIL_WRITE_DESCRIPTIONS = {
+    "send_message": "用本人绑定的 QQ 邮箱向指定收件人发送纯文本邮件。先展示完整邮件并等待审批。",
+    "reply_message": "使用 QQ 邮箱读取工具的来源 ID 回复原邮件。收件人来自原邮件头，审批通过后发送。",
+}
+_MAIL_WRITE_TOOLS = tuple(
+    ConnectorToolDef(name, _MAIL_WRITE_DESCRIPTIONS[name], model.model_json_schema(), "external", "always")
+    for name, model in qq_mail_write.WRITE_MODELS.items()
+)
 ADAPTERS: dict[str, tuple[tuple[ConnectorToolDef, ...], AdapterCall]] = {
-    "qq_mail": (qq_mail.TOOLS, qq_mail.invoke),
-    "ima": (ima.TOOLS, ima.invoke),
+    "qq_mail": ((*qq_mail.TOOLS, *_MAIL_WRITE_TOOLS), qq_mail.invoke),
+    "ima": ((*ima.TOOLS, *ima_write.WRITE_TOOLS), ima.invoke),
     "tencent_news": (tencent_news.TOOLS, tencent_news.invoke),
     "tavily_search": (tavily.TOOLS, tavily.invoke),
 }
@@ -108,7 +117,7 @@ class PersonalConnector:
         return ConnectorStatusInfo(status="connected", auth_status="unknown")
 
     async def list_tools(self) -> list[ConnectorToolDef]:
-        """返回经过筛选的只读动作。"""
+        """返回内置动作，写工具使用独立的固定审批策略。"""
         return list(self.definitions)
 
     def tool_specs(self, defs: list[ConnectorToolDef], policy: Mapping[str, ToolPolicyOverride]) -> list[ToolSpec]:
@@ -117,7 +126,21 @@ class PersonalConnector:
 
     def _spec(self, definition: ConnectorToolDef, override: ToolPolicyOverride | None) -> ToolSpec:
         """闭包只捕获工具名，避免缓存用户凭证或复用上次调用身份。"""
+        if self.key == "ima" and definition.name in ima_write.WRITE_MODELS:
+            return ima_write.tool_spec(definition.name)
         key = make_tool_key(self.key, definition.name)
+        if self.key == "qq_mail" and (model := qq_mail_write.WRITE_MODELS.get(definition.name)) is not None:
+            async def submit(context: ToolContext, arguments: BaseModel) -> object:
+                """直接执行本次审批准备好的邮件。"""
+                return await qq_mail_write.execute(arguments, context)
+
+            return ToolSpec(
+                key=key, version=1, display_name=_MAIL_WRITE_LABELS[definition.name],
+                description=_MAIL_WRITE_DESCRIPTIONS[definition.name], args_model=model, risk="external",
+                approval="always", timeout_seconds=_TOOL_TIMEOUT_SECONDS, quota_per_run=3, handler=submit,
+                audit=qq_mail_write.audit, approval_preview=qq_mail_write.approval_preview, source="connector",
+                connector_key=self.key, child_allowed=False,
+            )
         risk = override.risk if override else definition.risk
         # 这里只分类服务端内置动作，不根据外部插件的任意名称推断权限或预算。
         is_search = definition.name.startswith("search")

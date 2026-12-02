@@ -7,6 +7,7 @@ import hashlib
 import imaplib
 import re
 import ssl
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from email import policy
@@ -24,8 +25,9 @@ _EXCERPT_LIMIT = 6000
 _SEARCH_LIMIT = 20
 _TIMEOUT = 12
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
-_UID = re.compile(rb"[1-9][0-9]{0,9}")
-_SOURCE = r"^qq_mail:[0-9a-f]{24}:INBOX:[1-9][0-9]{0,9}:[1-9][0-9]{0,9}$"
+_UID_PATTERN = r"[1-9][0-9]{0,9}"
+_UID = re.compile(_UID_PATTERN.encode("ascii"))
+SOURCE_ID_PATTERN = rf"^qq_mail:[0-9a-f]{{24}}:INBOX:{_UID_PATTERN}:{_UID_PATTERN}$"
 
 
 class SearchArgs(BaseModel):
@@ -50,7 +52,7 @@ class ReadArgs(BaseModel):
     """沿用检索结果的来源标识读取单封邮件。"""
 
     model_config = ConfigDict(extra="forbid")
-    source_id: str = Field(pattern=_SOURCE)
+    source_id: str = Field(pattern=SOURCE_ID_PATTERN)
 
 
 TOOLS: tuple[ConnectorToolDef, ...] = (
@@ -273,9 +275,7 @@ def _collect(node: list[_Node], section: str, bodies: list[_Part], attachments: 
 
 def _read(client: imaplib.IMAP4_SSL, prefix: str, args: ReadArgs) -> dict[str, object]:
     """校验来源后仅读取邮件头、附件目录以及一个正文分段的开头。"""
-    parent, uid = args.source_id.rsplit(":", 1)
-    if parent != prefix:
-        raise ConnectorError("not_found", "来源不属于当前邮箱或已失效，请重新搜索")
+    uid = _source_uid(prefix, args.source_id)
     result = _summary(client, prefix, uid)
     bodies: list[_Part] = []
     attachments: list[dict[str, object]] = []
@@ -309,7 +309,15 @@ def _read(client: imaplib.IMAP4_SSL, prefix: str, args: ReadArgs) -> dict[str, o
     return result
 
 
-def _run(args: SearchArgs | ReadArgs, email: str, auth_code: str) -> dict[str, object]:
+def _source_uid(prefix: str, source_id: str) -> str:
+    """同时校验来源所属账号与收件箱 UID 有效期。"""
+    parent, _, uid = source_id.rpartition(":")
+    if parent != prefix or re.fullmatch(_UID_PATTERN, uid) is None:
+        raise ConnectorError("not_found", "来源不属于当前邮箱或已失效，请重新搜索")
+    return uid
+
+
+def _inbox[Result](email: str, auth_code: str, action: Callable[[imaplib.IMAP4_SSL, str], Result]) -> Result:
     """用本次调用绑定的凭证建立独立 TLS 会话。"""
     try:
         context = ssl.create_default_context()
@@ -328,9 +336,7 @@ def _run(args: SearchArgs | ReadArgs, email: str, auth_code: str) -> dict[str, o
                 raise _error()
             account = hashlib.sha256(email.casefold().encode()).hexdigest()[:24]
             prefix = f"qq_mail:{account}:INBOX:{validity[0].decode('ascii')}"
-            if isinstance(args, SearchArgs):
-                return _search(client, prefix, args)
-            return _read(client, prefix, args)
+            return action(client, prefix)
     except TimeoutError:
         raise ConnectorError("timeout", "连接 QQ 邮箱超时") from None
     except (OSError, imaplib.IMAP4.abort):
@@ -339,6 +345,32 @@ def _run(args: SearchArgs | ReadArgs, email: str, auth_code: str) -> dict[str, o
         raise ConnectorError("command_failed", "邮箱未能完成只读请求") from None
     except (ValueError, UnicodeError):
         raise _error() from None
+
+
+def _run(args: SearchArgs | ReadArgs, email: str, auth_code: str) -> dict[str, object]:
+    """在当前绑定账号的只读收件箱中检索或阅读。"""
+
+    def action(client: imaplib.IMAP4_SSL, prefix: str) -> dict[str, object]:
+        """将已验证的连接与来源前缀传给只读处理函数。"""
+        if isinstance(args, SearchArgs):
+            return _search(client, prefix, args)
+        return _read(client, prefix, args)
+
+    return _inbox(email, auth_code, action)
+
+
+def read_reply_headers(source_id: str, email: str, auth_code: str) -> bytes:
+    """按已验证的来源定位原邮件，只取回复需要的完整邮件头。"""
+
+    def action(client: imaplib.IMAP4_SSL, prefix: str) -> bytes:
+        """拒绝截断的邮件头，以免误判原邮件的回复地址。"""
+        uid = _source_uid(prefix, source_id)
+        raw = _partial(client, uid, "HEADER.FIELDS (SUBJECT FROM REPLY-TO MESSAGE-ID)", _HEADER_LIMIT)
+        if len(raw) >= _HEADER_LIMIT or not raw.endswith((b"\r\n\r\n", b"\n\n")):
+            raise _error()
+        return raw
+
+    return _inbox(email, auth_code, action)
 
 
 async def invoke(name: str, arguments: dict[str, object], credentials: dict[str, str]) -> object:
