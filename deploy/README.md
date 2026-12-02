@@ -220,6 +220,8 @@ GitHub 串行运行发布，部署机另持有更新锁。若部署机离线，�
 
 ### 启动排障
 
+当健康接口返回 200 而页面或目录仍加载缓慢时，分别比较小响应的首字节时间和静态资源的下载完成时间。Caddy 对公开的 `/assets/*` 按浏览器的 `Accept-Encoding` 协商 Zstandard 或 gzip。检查响应的 `Content-Encoding` 和实际下载字节数，即可验证压缩是否生效。API 和 SSE 经各自的代理规则处理。复测时记录访问路径，Funnel 公网入口与尾网直连可能表现不同。
+
 页面迟迟打不开时，用 `docker compose config --quiet` 检查配置，用 `docker compose ps` 查看服务状态。
 
 | 现象 | 检查 |
