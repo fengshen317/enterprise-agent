@@ -12,14 +12,20 @@ from app.services.tool_budget import ToolProgressGuard, effective_tool_limit
 
 
 def test_personal_search_and_read_have_separate_budgets() -> None:
-    """邮件搜索和逐封阅读不再共用四次的默认保护值。"""
+    """邮件搜索、逐封阅读与两种外发动作各有明确配额。"""
     settings = Settings(_env_file=None)
     connector = PersonalConnector("qq_mail", settings)
     specs = connector.tool_specs(list(connector.definitions), {})
-    assert [effective_tool_limit(spec, settings) for spec in specs] == [8, 15]
+    expected = {
+        "qq_mail__search_messages": 8,
+        "qq_mail__read_message": 15,
+        "qq_mail__send_message": 3,
+        "qq_mail__reply_message": 3,
+    }
+    assert {spec.key: effective_tool_limit(spec, settings) for spec in specs} == expected
     assert settings.tool_total_calls_per_run == 30
     stricter = settings.model_copy(update={"tool_max_calls_per_run": 2})
-    assert [effective_tool_limit(spec, stricter) for spec in specs] == [2, 2]
+    assert {spec.key: effective_tool_limit(spec, stricter) for spec in specs} == dict.fromkeys(expected, 2)
 
 
 async def test_repeat_guard_normalizes_arguments_and_preserves_other_queries() -> None:
