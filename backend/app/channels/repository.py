@@ -271,40 +271,108 @@ class ChannelStore:
         reason: str | None,
         excerpt: str,
     ) -> bool:
-        """写入入站记录。相同 message_id 冲突时返回 False，用来去重。
+        """写入入站状态，只有未派发成功的消息允许重试或由完成态覆盖。
 
         Args:
             account_id: 渠道账号。
             message_id: iLink message_id。空值无法去重，直接返回 False，避免未入库的消息被当成已处理。
             peer_id: 发送者。
             status: received 或 skipped。
-            reason: 跳过原因。
+            reason: 过滤原因或入站阶段：partial_wait、partial_notified、handling。
             excerpt: 最多 500 字摘录。
 
         Returns:
-            是否第一次看到这条消息。
+            是否需要处理；旧记录与已经成功派发的消息返回 False。
         """
         if not message_id:
             return False
-        stmt = (
-            pg_insert(ChannelMessage)
-            .values(
-                id=uuid4(),
-                account_id=account_id,
-                peer_id=(peer_id or "unknown")[:128],
-                direction="inbound",
-                ilink_message_id=_ledger_id(message_id),
-                client_id="",
-                status=status,
-                skip_reason=reason,
-                body_excerpt=excerpt[:500],
-            )
-            .on_conflict_do_nothing(constraint="uq_channel_messages_account_message")
-            .returning(ChannelMessage.id)
+        stmt = pg_insert(ChannelMessage).values(
+            id=uuid4(),
+            account_id=account_id,
+            peer_id=(peer_id or "unknown")[:128],
+            direction="inbound",
+            ilink_message_id=_ledger_id(message_id),
+            client_id="",
+            status=status,
+            skip_reason=reason,
+            body_excerpt=excerpt[:500],
         )
+        if status == "received" and reason == "handling":
+            # 去重记录不等于派发成功；只有未派发或尚未完成的入站允许重放。
+            stmt = stmt.on_conflict_do_update(
+                constraint="uq_channel_messages_account_message",
+                set_={"status": "received", "skip_reason": "handling", "body_excerpt": excerpt[:500]},
+                where=(ChannelMessage.direction == "inbound")
+                & ChannelMessage.skip_reason.in_(("handling", "partial_wait", "partial_notified")),
+            )
+        else:
+            stmt = stmt.on_conflict_do_nothing(constraint="uq_channel_messages_account_message")
+        returning_stmt = stmt.returning(ChannelMessage.id)
         async with self.factory.begin() as session:
-            inserted = await session.scalar(stmt)
+            inserted = await session.scalar(returning_stmt)
         return inserted is not None
+
+    async def finish_inbound(self, account_id: UUID, message_id: str) -> None:
+        """派发成功后关闭重放入口，兼容旧的 received 记录。
+
+        Args:
+            account_id: 绑定账号。
+            message_id: 入站消息标识。
+        """
+        async with self.factory.begin() as session:
+            await session.execute(
+                update(ChannelMessage)
+                .where(
+                    ChannelMessage.account_id == account_id,
+                    ChannelMessage.ilink_message_id == _ledger_id(message_id),
+                    ChannelMessage.direction == "inbound",
+                    ChannelMessage.skip_reason == "handling",
+                )
+                .values(skip_reason=None)
+            )
+
+    async def pending_partials(self, account_id: UUID, before: datetime) -> list[tuple[str, str]]:
+        """读取超时仍未收到完成态的消息，重启后也可继续提醒。
+
+        Args:
+            account_id: 绑定账号。
+            before: 最晚接收时间。
+
+        Returns:
+            消息标识和对端标识，每批最多二十条。
+        """
+        async with self.factory() as session:
+            rows = await session.execute(
+                select(ChannelMessage.ilink_message_id, ChannelMessage.peer_id)
+                .where(
+                    ChannelMessage.account_id == account_id,
+                    ChannelMessage.direction == "inbound",
+                    ChannelMessage.skip_reason == "partial_wait",
+                    ChannelMessage.created_at <= before,
+                )
+                .order_by(ChannelMessage.created_at, ChannelMessage.id)
+                .limit(20)
+            )
+            return [(message_id, peer_id) for message_id, peer_id in rows if message_id]
+
+    async def finish_partial_notice(self, account_id: UUID, message_id: str) -> None:
+        """记录一次不完整消息提醒，仍允许后续完成态覆盖。
+
+        Args:
+            account_id: 绑定账号。
+            message_id: 入站消息标识。
+        """
+        async with self.factory.begin() as session:
+            await session.execute(
+                update(ChannelMessage)
+                .where(
+                    ChannelMessage.account_id == account_id,
+                    ChannelMessage.ilink_message_id == _ledger_id(message_id),
+                    ChannelMessage.direction == "inbound",
+                    ChannelMessage.skip_reason == "partial_wait",
+                )
+                .values(status="skipped", skip_reason="partial_notified")
+            )
 
     async def touch_inbound(
         self, account_id: UUID, workspace_id: UUID, peer_id: str, context_token: str, at: datetime

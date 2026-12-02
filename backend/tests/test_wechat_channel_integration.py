@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -11,13 +12,15 @@ from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app.agents.provider import ChatHistory
 from app.channels.ilink import QrStatus
+from app.channels.repository import ChannelStore
 from app.core.config import Settings
 from app.main import create_app
 from app.models.channel import ChannelAccount, ChannelBindSession, ChannelMessage, ChannelPeer
+from app.models.system_log import SystemLogEvent
 from tests.auth_helpers import add_identity, cleanup_identities
 from tests.test_wechat_channel import FakeILink
 
@@ -133,3 +136,91 @@ async def test_bind_dedupe_and_pause_round_trip(wechat_app: tuple[FastAPI, Async
     assert removed.status_code == 204
     gone = await repo.account_for_user(scope.user_id)  # type: ignore[attr-defined]
     assert gone is None
+
+
+async def test_inbound_partial_promotion_and_retry_are_durable(
+    wechat_app: tuple[FastAPI, AsyncClient, object],
+) -> None:
+    """真实 PostgreSQL 验证超时筛选、完成态覆盖、失败重放和旧记录兼容。"""
+    app, client, scope = wechat_app
+    await app.state.channel_runtime.close()
+    started = await client.post("/api/channels/wechat/bind")
+    confirmed = await client.get(f"/api/channels/wechat/bind/{started.json()['session_id']}")
+    assert confirmed.status_code == 200
+    repo = app.state.channel_service.repo
+    account = await repo.account_for_user(scope.user_id)  # type: ignore[attr-defined]
+    assert account is not None
+    assert await repo.record_inbound(account.id, "partial", "wx-integration", "received", "partial_wait", "一半")
+    assert await repo.pending_partials(account.id, datetime.now(UTC) - timedelta(seconds=30)) == []
+    async with app.state.database.session_factory.begin() as session:
+        await session.execute(
+            update(ChannelMessage)
+            .where(ChannelMessage.account_id == account.id, ChannelMessage.ilink_message_id == "partial")
+            .values(created_at=datetime.now(UTC) - timedelta(seconds=40))
+        )
+    recovered = ChannelStore(app.state.database.session_factory, repo.crypto)
+    assert await recovered.pending_partials(account.id, datetime.now(UTC) - timedelta(seconds=30)) == [
+        ("partial", "wx-integration")
+    ]
+    await recovered.finish_partial_notice(account.id, "partial")
+    assert await recovered.pending_partials(account.id, datetime.now(UTC)) == []
+    assert await recovered.record_inbound(account.id, "partial", "wx-integration", "received", "handling", "完整")
+    assert await recovered.record_inbound(account.id, "partial", "wx-integration", "received", "handling", "完整")
+    await recovered.finish_inbound(account.id, "partial")
+    assert not await recovered.record_inbound(
+        account.id, "partial", "wx-integration", "received", "handling", "不应覆盖"
+    )
+    assert await repo.record_inbound(account.id, "legacy", "wx-integration", "received", None, "旧记录")
+    assert not await recovered.record_inbound(account.id, "legacy", "wx-integration", "received", "handling", "重放")
+    async with app.state.database.session_factory() as session:
+        rows = list(await session.scalars(select(ChannelMessage).where(ChannelMessage.account_id == account.id)))
+    assert len(rows) == 2
+    assert {row.ilink_message_id: (row.skip_reason, row.body_excerpt) for row in rows} == {
+        "partial": (None, "完整"),
+        "legacy": (None, "旧记录"),
+    }
+
+
+async def test_poll_and_inbound_diagnostics_persist_without_private_data(
+    wechat_app: tuple[FastAPI, AsyncClient, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """真实数据库保存接收和轮询故障诊断，不把正文、身份和令牌写入日志。"""
+    from unittest.mock import AsyncMock
+
+    from app.channels.ilink import ILinkError, ILinkMessage
+
+    app, client, scope = wechat_app
+    runtime = app.state.channel_runtime
+    await runtime.close()
+    started = await client.post("/api/channels/wechat/bind")
+    assert (await client.get(f"/api/channels/wechat/bind/{started.json()['session_id']}")).status_code == 200
+    account = await app.state.channel_service.repo.account_for_user(scope.user_id)  # type: ignore[attr-defined]
+    assert account is not None
+    message = ILinkMessage("diagnostic", "wx-integration", "bot", "", "private-token", "private-body", 1, 1)
+    await runtime.handler.handle(account, message)
+    monkeypatch.setattr(runtime.ilink, "get_updates", AsyncMock(side_effect=ILinkError("private-error", errcode=-14)))
+    with pytest.raises(ILinkError):
+        await runtime.poll_once(account)
+    async with asyncio.timeout(5):
+        while True:
+            async with app.state.database.session_factory() as session:
+                logs = list(
+                    await session.scalars(
+                        select(SystemLogEvent).where(
+                            SystemLogEvent.workspace_id == account.workspace_id,
+                            SystemLogEvent.event.in_(("wechat_poll", "wechat_inbound")),
+                        )
+                    )
+                )
+            if len(logs) == 2:
+                break
+            await asyncio.sleep(0.02)
+    assert {row.error_code for row in logs} == {"WECHAT_INCOMPLETE", "WECHAT_POLL_FAILED"}
+    inbound = next(row for row in logs if row.event == "wechat_inbound")
+    assert inbound.request_id is not None
+    assert inbound.details == {"channel": "wechat", "message_state": 1, "message_type": 1}
+    assert next(row for row in logs if row.event == "wechat_poll").details["upstream_code"] == -14
+    public = repr([(row.details, row.error_code, row.request_id) for row in logs])
+    for private in ("private-token", "private-body", "private-error", "wx-integration"):
+        assert private not in public

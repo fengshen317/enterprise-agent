@@ -7,7 +7,8 @@ import hashlib
 import logging
 import re
 from collections.abc import Coroutine
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import UUID
@@ -41,6 +42,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
 _WEB_ONLY_RISKS = frozenset({"delete", "external"})
+PARTIAL_WAIT_SECONDS = 30
+PARTIAL_NOTICE = "你刚才有一条消息尚未收到完整内容，所以还没有执行。请把完整内容重新发送一次。"
 _IDEMPOTENCY = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 
 
@@ -147,17 +150,16 @@ def fallback_message_id(message: ILinkMessage) -> str:
     Returns:
         以 local- 开头的编号。
     """
-    parts = [
-        message.from_user_id,
-        message.to_user_id,
-        message.client_id,
-        "" if message.seq is None else str(message.seq),
-        "" if message.create_time_ms is None else str(message.create_time_ms),
-        message.context_token,
-        "" if message.message_type is None else str(message.message_type),
-        "" if message.message_state is None else str(message.message_state),
-        message.text,
-    ]
+    # 完成态可能改变正文、状态和 context_token，优先用跨状态稳定的发送标识。
+    if message.client_id:
+        identity = ["client", message.client_id]
+    elif message.create_time_ms is not None:
+        identity = ["created", str(message.create_time_ms)]
+    elif message.seq is not None:
+        identity = ["seq", str(message.seq)]
+    else:
+        identity = ["text", message.text]
+    parts = [message.from_user_id, message.to_user_id, *identity]
     digest = hashlib.sha256("\n".join(parts).encode()).hexdigest()[:32]
     return f"local-{digest}"
 
@@ -229,45 +231,99 @@ class InboundHandler:
             account: 当前绑定。处理过程中可能改掉它的当前空间。
             message: 规范化后的 iLink 消息。
         """
+        # 所有过滤路径也需要稳定标识，不能让无 message_id 的跳过记录无声消失。
+        if not message.message_id:
+            message = replace(message, message_id=fallback_message_id(message))
         if message.group_id.strip():
             await self.repo.record_inbound(
                 account.id, message.message_id, message.from_user_id, "skipped", "group", message.text[:500]
             )
+            self._record_inbound(account, message, "warning", "WECHAT_GROUP_SKIPPED")
             return
         if message.message_type not in (None, 1):
             reason = "not_user" if account.channel_type == "ilink" else "not_text"
             await self.repo.record_inbound(
                 account.id, message.message_id, message.from_user_id, "skipped", reason, message.text[:500]
             )
+            self._record_inbound(account, message, "warning", "WECHAT_NOT_USER")
             return
         if not message.from_user_id or message.from_user_id != account.ilink_user_id:
             await self.repo.record_inbound(
                 account.id, message.message_id, message.from_user_id, "skipped", "unexpected_peer", message.text[:500]
             )
+            self._record_inbound(account, message, "warning", "WECHAT_UNEXPECTED_PEER")
             return
-        # 生成中的增量不占去重位，避免后面的完成态被丢掉。服务端是否会用同一 id 再推一次，尚未在真机验证。
+        # 先持久化未完成态再推进游标；完成态可以覆盖，超时则明确提醒，不能执行残缺指令。
         if message.message_state == 1:
-            return
-        # 没有 message_id 时用内容摘要做稳定编号。游标未推进而整页重放时，不会再开一次运行。
-        if not message.message_id:
-            message = ILinkMessage(
-                fallback_message_id(message),
-                message.from_user_id,
-                message.to_user_id,
-                message.group_id,
-                message.context_token,
-                message.text,
-                message.message_type,
-                message.message_state,
-                message.client_id,
-                message.seq,
-                message.create_time_ms,
+            inserted = await self.repo.record_inbound(
+                account.id, message.message_id, message.from_user_id, "received", "partial_wait", message.text[:500]
             )
+            await self.repo.touch_inbound(
+                account.id, account.workspace_id, message.from_user_id, message.context_token, datetime.now(UTC)
+            )
+            if inserted:
+                self._record_inbound(account, message, "warning", "WECHAT_INCOMPLETE")
+            return
         inserted = await self.repo.record_inbound(
-            account.id, message.message_id, message.from_user_id, "received", None, message.text[:500]
+            account.id,
+            message.message_id,
+            message.from_user_id,
+            "received",
+            "handling" if account.channel_type == "ilink" else None,
+            message.text[:500],
         )
         if not inserted:
+            self._record_inbound(account, message, "success", "WECHAT_DUPLICATE")
             return
+        self._record_inbound(account, message, "success")
+        try:
+            await self._dispatch(account, message)
+            # 其他平台可能并发重投事件，保留其原有的原子去重，不开放微信的重放阶段。
+            if account.channel_type == "ilink":
+                await self.repo.finish_inbound(account.id, message.message_id)
+            self._record_inbound(account, message, "success", "WECHAT_DISPATCHED")
+        except Exception:
+            self._record_inbound(account, message, "error", "WECHAT_DISPATCH_FAILED")
+            raise
+
+    def _record_inbound(
+        self,
+        account: AccountRecord,
+        message: ILinkMessage,
+        outcome: Literal["success", "warning", "error"],
+        error_code: str | None = None,
+    ) -> None:
+        """关联入站诊断，排除正文、微信身份和令牌。
+
+        Args:
+            account: 已绑定账号。
+            message: 入站元数据。
+            outcome: 接收或过滤结果。
+            error_code: 固定诊断分类。
+        """
+        if account.channel_type != "ilink":
+            return
+        trace = hashlib.sha256(f"{account.id}:{message.message_id}".encode()).hexdigest()[:32]
+        with system_log_context(recorder=self.log_recorder, workspace_id=account.workspace_id, request_id=trace):
+            emit_system_log(
+                component="wechat",
+                event="wechat_inbound",
+                outcome=outcome,
+                error_code=error_code,
+                details={
+                    "channel": "wechat",
+                    "message_state": message.message_state,
+                    "message_type": message.message_type,
+                },
+            )
+
+    async def _dispatch(self, account: AccountRecord, message: ILinkMessage) -> None:
+        """派发已持久化的入站，异常由调用者保留为可重试。
+
+        Args:
+            account: 当前绑定。
+            message: 已确认身份和完成状态的消息。
+        """
         await self.repo.touch_inbound(
             account.id, account.workspace_id, message.from_user_id, message.context_token, datetime.now(UTC)
         )
@@ -754,11 +810,16 @@ class InboundHandler:
             else:
                 await self.reply(account, message, exc.message)
             return
-        if snapshot.run.status != "pending":
-            return
         run_id = snapshot.run.id
+        if run_id in self.direct_runs or await self.repo.outbound_exists(run_id):
+            return
         self.direct_runs.add(run_id)
-        self.chat.schedule(run_id, f"{account.channel_type}-{run_id.hex[:8]}")
+        try:
+            if snapshot.run.status == "pending":
+                self.chat.schedule(run_id, f"{account.channel_type}-{run_id.hex[:8]}")
+        except Exception:
+            self.direct_runs.discard(run_id)
+            raise
         token = message.context_token
         self.spawn(
             self._deliver(
@@ -889,6 +950,29 @@ class InboundHandler:
         )
         if sent:
             await self.repo.mark_reminder(account.id, peer.workspace_id, peer.peer_id, inbound)
+
+    async def remind_incomplete(self, account: AccountRecord) -> None:
+        """在完成态缺失时提醒重发，状态保存在数据库中以跨越进程重启。
+
+        Args:
+            account: 正在轮询的绑定账号。
+        """
+        pending = await self.repo.pending_partials(
+            account.id, datetime.now(UTC) - timedelta(seconds=PARTIAL_WAIT_SECONDS)
+        )
+        for message_id, peer_id in pending:
+            peer = await self.repo.get_peer(account.id, account.workspace_id, peer_id)
+            if peer is None:
+                latest = await self.repo.latest_peer(account.id)
+                peer = latest if latest is not None and latest.peer_id == peer_id else None
+            if (
+                peer is None
+                or delivery_skip_reason(capability_for(account.channel_type), peer, datetime.now(UTC), self.settings)
+                is not None
+            ):
+                continue
+            if await self.send_text(account, peer_id, peer.context_token, PARTIAL_NOTICE, run_id=None):
+                await self.repo.finish_partial_notice(account.id, message_id)
 
     async def _bare_ticket(
         self, account: AccountRecord, message: ILinkMessage

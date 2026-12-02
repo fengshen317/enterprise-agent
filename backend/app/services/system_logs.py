@@ -55,6 +55,8 @@ _EVENT_COMPONENTS: dict[str, set[Component]] = {
     "schedule_finished": {"schedule"},
     "wechat_delivery": {"wechat"},
     "channel_delivery": {"feishu", "dingtalk", "qq"},
+    "wechat_inbound": {"wechat"},
+    "wechat_poll": {"wechat"},
 }
 _LEVELS = {
     "success": ("info", logging.INFO),
@@ -101,6 +103,9 @@ _DETAIL_RANGES = {
     "upstream_code": (-999_999, 999_999),
     "attempt": (1, 100),
     "max_attempts": (1, 100),
+    "message_state": (0, 2),
+    "message_type": (0, 255),
+    "message_count": (0, 10000),
 }
 _CONNECTOR_DETAILS = {"phase", "upstream_status", "upstream_code", "rule"}
 _HTTP_DETAILS = {"route", "method", "status_code"}
@@ -116,6 +121,8 @@ _DETAIL_FIELDS = {
     "schedule_finished": {"run_status", "channel"},
     "wechat_delivery": {"channel", "upstream_status"},
     "channel_delivery": {"channel", "upstream_status"},
+    "wechat_inbound": {"channel", "message_state", "message_type"},
+    "wechat_poll": {"channel", "message_count", "upstream_code"},
 }
 
 

@@ -19,6 +19,8 @@ const eventLabels = new Map<string, string>([
   ['schedule_finished', '定时任务执行结束'],
   ['wechat_delivery', '微信消息投递'],
   ['channel_delivery', '企业渠道消息投递'],
+  ['wechat_inbound', '微信消息接收'],
+  ['wechat_poll', '微信消息轮询'],
 ])
 const phaseLabels = new Map<string, string>([
   ['request_validation', '请求校验'], ['auth', '授权'], ['transport', '网络传输'],
@@ -40,6 +42,7 @@ const detailLabels: Record<LogDetailKey, string> = {
   phase: '阶段', upstream_status: '上游 HTTP', upstream_code: '业务码', rule: '校验规则',
   route: '接口路径', method: '请求方法', status_code: 'HTTP 状态', attempt: '当前尝试',
   max_attempts: '最多尝试', channel: '渠道', run_status: '运行状态',
+  message_state: '消息状态', message_type: '消息类型', message_count: '批次消息数',
 }
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit' })
 const fullDateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium', hour12: false })

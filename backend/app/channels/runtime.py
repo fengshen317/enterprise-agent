@@ -15,7 +15,7 @@ from app.channels.bus import ChannelBus
 from app.channels.capabilities import capability_for, delivery_skip_reason
 from app.channels.crypto import ChannelCrypto
 from app.channels.handler import InboundHandler
-from app.channels.ilink import ILinkClient
+from app.channels.ilink import ILinkClient, ILinkError
 from app.channels.inbound import InboundEvent
 from app.channels.records import AccountRecord, AppRecord, WorkspaceGate
 from app.channels.repository import ChannelStore
@@ -27,9 +27,11 @@ from app.models.identity import Workspace, WorkspaceMembership
 from app.models.tool_call import ToolCall
 from app.schemas.auth import ResourceScope
 from app.schemas.chat import RunCreate, RunSnapshot
+from app.schemas.system_log import Outcome
 from app.services.agents import AgentService
 from app.services.approvals import ApprovalNotice, ApprovalService
 from app.services.chat_runtime import ChatRuntime
+from app.services.system_logs import emit_system_log, system_log_context
 
 logger = logging.getLogger(__name__)
 # 与问答锁、调度锁错开。第二段按账号散列，避免一个进程重复轮询同一账号。
@@ -352,7 +354,11 @@ class ChannelRuntime:
             await self.repo.mark_active(account.id)
             account.status = "active"
             account.paused_until = None
-        page = await self.ilink.get_updates(account, self._timeouts.get(account.id))
+        try:
+            page = await self.ilink.get_updates(account, self._timeouts.get(account.id))
+        except Exception as exc:
+            self._record_poll(account, "error", "WECHAT_POLL_FAILED", exc=exc)
+            raise
         if page.long_poll_ms is not None and page.long_poll_ms > 0:
             self._timeouts[account.id] = page.long_poll_ms / 1000
         if page.session_expired:
@@ -360,7 +366,10 @@ class ChannelRuntime:
             await self.repo.mark_paused(account.id, until)
             account.status = "paused"
             account.paused_until = until
+            self._record_poll(account, "warning", "WECHAT_SESSION_EXPIRED")
             return
+        if page.messages:
+            self._record_poll(account, "success", message_count=len(page.messages))
         # 先处理完本批再推进游标。中途失败时下次长轮询还会带回这些消息，已入库的由 message_id 去重。
         for message in page.messages:
             await self.handler.handle(account, message)
@@ -368,9 +377,43 @@ class ChannelRuntime:
             await self.repo.save_cursor(account.id, page.cursor)
             account.updates_cursor = page.cursor
         try:
+            await self.handler.remind_incomplete(account)
             await self.handler.remind_if_due(account)
         except Exception:
             logger.warning("wechat_reminder_failed", extra={"account_id": str(account.id)})
+
+    def _record_poll(
+        self,
+        account: AccountRecord,
+        outcome: Outcome,
+        error_code: str | None = None,
+        *,
+        message_count: int = 0,
+        exc: Exception | None = None,
+    ) -> None:
+        """持久化非空批次和轮询故障，只保留受控数字字段。
+
+        Args:
+            account: 可信绑定账号。
+            outcome: 轮询结果。
+            error_code: 固定错误分类。
+            message_count: 本批消息数量。
+            exc: 上游错误，仅提取数字业务码。
+        """
+        with system_log_context(recorder=self.chat_runtime.log_recorder, workspace_id=account.workspace_id):
+            emit_system_log(
+                component="wechat",
+                event="wechat_poll",
+                outcome=outcome,
+                error_code=error_code,
+                details={
+                    "channel": "wechat",
+                    "message_count": message_count,
+                    "upstream_code": (exc.errcode if exc.errcode is not None else exc.ret)
+                    if isinstance(exc, ILinkError)
+                    else None,
+                },
+            )
 
     async def on_run_finished(self, run_id: UUID) -> None:
         """仅把明确开启微信推送的定时任务结果推回微信。

@@ -13,7 +13,7 @@ from cryptography.fernet import Fernet
 from pydantic import SecretStr
 
 from app.channels.crypto import ChannelCrypto
-from app.channels.handler import InboundHandler
+from app.channels.handler import PARTIAL_NOTICE, InboundHandler
 from app.channels.ilink import ILinkMessage, QrCode, QrStatus, UpdatesPage
 from app.channels.records import AccountRecord, ApprovalTicket, BindSessionRecord, PeerLink, RunDelivery
 from app.channels.runtime import TOKEN_RETRY_SECONDS, ChannelRuntime, poll_wait_seconds
@@ -73,6 +73,7 @@ class MemoryStore:
         self.accounts: dict[UUID, AccountRecord] = {}
         self.ciphertext: dict[UUID, str] = {}
         self.seen: set[tuple[UUID, str]] = set()
+        self.inbound_reasons: dict[tuple[UUID, str], str | None] = {}
         self.peers: dict[tuple[UUID, UUID, str], PeerLink] = {}
         self.outbounds: list[tuple[str, str | None, UUID | None, str]] = []
         self.codes: dict[tuple[UUID, str], ApprovalTicket] = {}
@@ -143,14 +144,34 @@ class MemoryStore:
         self, account_id: UUID, message_id: str, peer_id: str, status: str, reason: str | None, excerpt: str
     ) -> bool:
         """按 message_id 去重。"""
-        del peer_id, status, reason, excerpt
+        del peer_id, status, excerpt
         if not message_id:
             return False
         key = (account_id, message_id)
-        if key in self.seen:
+        if key in self.seen and not (
+            reason == "handling" and self.inbound_reasons.get(key) in {"handling", "partial_wait", "partial_notified"}
+        ):
             return False
         self.seen.add(key)
+        self.inbound_reasons[key] = reason
         return True
+
+    async def finish_inbound(self, account_id: UUID, message_id: str) -> None:
+        """模拟派发完成标记。"""
+        self.inbound_reasons[(account_id, message_id)] = None
+
+    async def pending_partials(self, account_id: UUID, before: datetime) -> list[tuple[str, str]]:
+        """替身将未完成态视为已到提醒时间，不代替真实数据库的时间筛选验证。"""
+        del before
+        return [
+            (message_id, "wx-user")
+            for (current, message_id), reason in self.inbound_reasons.items()
+            if current == account_id and reason == "partial_wait"
+        ]
+
+    async def finish_partial_notice(self, account_id: UUID, message_id: str) -> None:
+        """模拟提醒后的状态，完成态仍可覆盖。"""
+        self.inbound_reasons[(account_id, message_id)] = "partial_notified"
 
     async def touch_inbound(
         self, account_id: UUID, workspace_id: UUID, peer_id: str, context_token: str, at: datetime
@@ -592,7 +613,7 @@ async def test_qr_bind_confirm_stores_encrypted_token() -> None:
 
 @pytest.mark.asyncio
 async def test_duplicate_and_streaming_partial_do_not_run_twice() -> None:
-    """相同 message_id 只跑一次；生成中的增量不占去重位。"""
+    """相同 message_id 只跑一次；未完成记录允许完成态覆盖。"""
     store = MemoryStore(ChannelCrypto(_settings()))
     ilink = FakeILink()
     handler, chat = _handler(store, ilink)
@@ -605,6 +626,138 @@ async def test_duplicate_and_streaming_partial_do_not_run_twice() -> None:
     await handler.drain()
     assert chat.runs == 1
     assert ilink.sent == ["模型回复"]
+
+
+@pytest.mark.asyncio
+async def test_partial_survives_handler_restart_and_late_final_runs_once() -> None:
+    """只有增量时不执行指令，重启后可提醒，迟到完成态仍处理一次。"""
+    store = MemoryStore(ChannelCrypto(_settings()))
+    ilink = FakeILink()
+    handler, chat = _handler(store, ilink)
+    account = _account()
+    await handler.handle(account, _message("同意", state=1))
+    assert chat.runs == 0
+    assert store.inbound_reasons[(account.id, "100")] == "partial_wait"
+    restarted, recovered_chat = _handler(store, ilink)
+    await restarted.remind_incomplete(account)
+    await restarted.remind_incomplete(account)
+    assert ilink.sent == [PARTIAL_NOTICE]
+    await restarted.handle(account, _message("同意后先解释这项操作", state=2))
+    await restarted.handle(account, _message("同意后先解释这项操作", state=2))
+    await restarted.drain()
+    assert recovered_chat.runs == 1
+    assert store.inbound_reasons[(account.id, "100")] is None
+
+
+@pytest.mark.asyncio
+async def test_partial_notice_failure_remains_retryable() -> None:
+    """提醒发送失败时保留待提醒状态，不假记为送达。"""
+    store = MemoryStore(ChannelCrypto(_settings()))
+    ilink = FakeILink()
+    handler, _chat = _handler(store, ilink)
+    account = _account()
+    await handler.handle(account, _message("待补全", state=1))
+    handler.send_text = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    await handler.remind_incomplete(account)
+    assert store.inbound_reasons[(account.id, "100")] == "partial_wait"
+
+
+@pytest.mark.asyncio
+async def test_dispatch_failure_after_dedupe_is_replayed() -> None:
+    """写入去重记录之后的数据库异常不会使重投被吞掉。"""
+    store = MemoryStore(ChannelCrypto(_settings()))
+    ilink = FakeILink()
+    handler, chat = _handler(store, ilink)
+    account = _account()
+    touch = store.touch_inbound
+    store.touch_inbound = AsyncMock(side_effect=RuntimeError("private database error"))  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await handler.handle(account, _message("请调整任务"))
+    assert store.inbound_reasons[(account.id, "100")] == "handling"
+    store.touch_inbound = touch  # type: ignore[method-assign]
+    await handler.handle(account, _message("请调整任务"))
+    await handler.drain()
+    assert chat.runs == 1
+
+
+@pytest.mark.asyncio
+async def test_other_channels_keep_atomic_dedupe_during_dispatch() -> None:
+    """其他平台并发重投时，不能把正在派发的同一事件再次放行。"""
+    store = MemoryStore(ChannelCrypto(_settings()))
+    handler, _chat = _handler(store, FakeILink())
+    account = _account()
+    account.channel_type = "feishu"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def dispatch(current: AccountRecord, message: ILinkMessage) -> None:
+        """挂起首个派发，覆盖同一事件在处理期间重投的窗口。"""
+        del current, message
+        entered.set()
+        await release.wait()
+
+    handler._dispatch = AsyncMock(side_effect=dispatch)  # type: ignore[method-assign]
+    first = asyncio.create_task(handler.handle(account, _message("重复事件")))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(handler.handle(account, _message("重复事件")), 2)
+        assert handler._dispatch.await_count == 1
+    finally:
+        release.set()
+        await first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending", "running", "completed", "failed"])
+async def test_replay_attaches_to_existing_run(status: str) -> None:
+    """已创建的运行在重投后继续投递，pending 之外的状态也不会被直接忽略。"""
+    store = MemoryStore(ChannelCrypto(_settings()))
+    ilink = FakeILink()
+    handler, chat = _handler(store, ilink)
+    account = _account()
+    run_id = uuid4()
+    chat.create_run = AsyncMock(return_value=_snapshot(run_id, status, ""))  # type: ignore[method-assign]
+    await handler.handle(account, _message("原来的问题"))
+    await handler.drain()
+    assert ilink.sent == ["模型回复"]
+
+
+@pytest.mark.asyncio
+async def test_schedule_failure_does_not_poison_run_dedupe() -> None:
+    """运行已创建但调度失败后，重投仍能调度同一运行并回复。"""
+    store = MemoryStore(ChannelCrypto(_settings()))
+    ilink = FakeILink()
+    handler, chat = _handler(store, ilink)
+    account = _account()
+    run_id = uuid4()
+    chat.create_run = AsyncMock(return_value=_snapshot(run_id, "pending", ""))  # type: ignore[method-assign]
+    chat.schedule = MagicMock(side_effect=[RuntimeError("schedule failed"), None])  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await handler.handle(account, _message("请执行"))
+    assert run_id not in handler.direct_runs
+    await handler.handle(account, _message("请执行"))
+    await handler.drain()
+    assert chat.schedule.call_count == 2
+    assert ilink.sent == ["模型回复"]
+
+
+@pytest.mark.asyncio
+async def test_partial_without_message_id_uses_stable_client_identity() -> None:
+    """无 message_id 时跨状态改变正文，仍按 client_id 关联到同一入站。"""
+    from dataclasses import replace
+
+    store = MemoryStore(ChannelCrypto(_settings()))
+    ilink = FakeILink()
+    handler, chat = _handler(store, ilink)
+    account = _account()
+    partial = replace(_message("部", "", 1), client_id="stable-client")
+    final = replace(partial, text="完整内容", message_state=2, context_token="new-token")
+    await handler.handle(account, partial)
+    await handler.handle(account, final)
+    await handler.handle(account, final)
+    await handler.drain()
+    assert chat.runs == 1
+    assert len(store.seen) == 1
+    assert set(store.inbound_reasons.values()) == {None}
 
 
 @pytest.mark.asyncio
