@@ -21,7 +21,8 @@ from app.core.database import Database
 from app.core.errors import ApplicationError
 from app.models.tool_call import ToolCall
 from app.schemas.auth import ResourceScope
-from app.schemas.chat import ClarificationRequest, ComposerSelection, RunCreate, RunSnapshot
+from app.schemas.browser_task import BROWSER_CONNECTOR_KEY, BROWSER_TASK_TOOL
+from app.schemas.chat import BrowserTaskClarification, ClarificationRequest, ComposerSelection, RunCreate, RunSnapshot
 from app.schemas.system_log import Outcome
 from app.services.agent_assembler import AgentAssembler
 from app.services.chat_agent import ChatAgentExecutor
@@ -314,11 +315,40 @@ class ChatRuntime:
                     extra={"run_id": str(run_id), "request_id": request_id, "error_type": type(exc).__name__},
                 )
                 raise ApplicationError("AGENT_ASSEMBLY_FAILED", "无法加载本次运行的 Agent 能力配置", 500) from exc
-            # 构建长对话上下文可能调用模型生成摘要，因此要等能力装配成功。
-            if isinstance(provider, DeepSeekProvider):
-                provider = DeepSeekProvider(settings, assembly=assembly)
-            history = await ContextBuilder(self.store, provider, settings).build(state)
             choice = assembly.snapshot.get("selection")
+            if isinstance(provider, DeepSeekProvider) and settings.tools_enabled:
+                executor = ChatAgentExecutor(
+                    self.database.session_factory,
+                    settings,
+                    run_id,
+                    self.knowledge_service,
+                    assembly=assembly,
+                    registry=self.registry,
+                    approval_service=self.approval_service,
+                    schedule_store=self.schedule_store,
+                    interactive=not scheduled,
+                    browser_interactive=not text_channel and not state.browser_result_ready,
+                )
+                if state.direct_browser_target and BROWSER_TASK_TOOL in executor.assembly.tool_keys and (
+                    not isinstance(choice, dict) or not choice.get("connectors")
+                    or BROWSER_CONNECTOR_KEY in choice["connectors"]
+                ):
+                    # 明确只要求查看一个 URL 时先完成可信工具交接，避免模型跳过调用并猜测执行结果。
+                    receipt = json.loads(await executor.invoke(BROWSER_TASK_TOOL, {"url": state.direct_browser_target}))
+                    if not receipt["ok"]:
+                        raise ApplicationError(
+                            receipt["error_code"],
+                            receipt.get("error_message", "无法启动网页概览，请检查浏览器连接器"),
+                            422,
+                        )
+                    clarification = BrowserTaskClarification.model_validate(receipt["data"]["clarification"])
+                    content = clarification.question
+                    return
+                provider = DeepSeekProvider(settings, executor)
+            elif isinstance(provider, DeepSeekProvider):
+                provider = DeepSeekProvider(settings, assembly=assembly)
+            # 构建长对话上下文可能调用模型生成摘要，因此要等能力装配成功。
+            history = await ContextBuilder(self.store, provider, settings).build(state)
             if isinstance(choice, dict) and choice.get("connectors"):
                 keys = set(choice["connectors"])
                 selected_tools = [item.key for item in assembly.tools if item.connector_key in keys]
@@ -334,22 +364,6 @@ class ChatRuntime:
                         role, f"上一轮已持久化协作资料（仅供参考）：\n{background}\n\n本次用户要求：\n{question}"
                     )
             saved_length, saved_at = 0, monotonic()
-            if isinstance(provider, DeepSeekProvider) and settings.tools_enabled:
-                provider = DeepSeekProvider(
-                    settings,
-                    ChatAgentExecutor(
-                        self.database.session_factory,
-                        settings,
-                        run_id,
-                        self.knowledge_service,
-                        assembly=assembly,
-                        registry=self.registry,
-                        approval_service=self.approval_service,
-                        schedule_store=self.schedule_store,
-                        interactive=not scheduled,
-                        browser_interactive=not text_channel and not state.browser_result_ready,
-                    ),
-                )
             if isinstance(provider, DeepSeekProvider):
                 stream = provider.stream(history, images=state.images, on_preview=publish_preview)
             else:

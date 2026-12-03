@@ -14,7 +14,7 @@ from app.core.errors import ApplicationError
 from app.models.browser import BrowserRecord
 from app.models.identity import Workspace
 from app.services.browser_read import BrowserReadService
-from app.services.browser_tasks import requested_browser_mode, user_named_browser_page
+from app.services.browser_tasks import direct_browser_overview_url, requested_browser_mode, user_named_browser_page
 from tests.auth_helpers import add_identity
 from tests.test_chat_agent_integration import response
 from tests.test_chat_integration import ControlledProvider, new_conversation, settled, submit
@@ -46,6 +46,21 @@ def test_browser_execution_mode_from_user_text(text: str, mode: str | None) -> N
 def test_browser_automatic_target_requires_user_page(message: str, confirmed: bool) -> None:
     """全站授权仍由实际用户提供的地址限定每次自动导航。"""
     assert user_named_browser_page("https://example.test/orders?period=week", [message]) is confirmed
+
+
+@pytest.mark.parametrize(("message", "bound"), [
+    ("https://example.test/#/overview/index", True),
+    ("帮我看下https://example.test/#/overview/index这个网站", True),
+    ("请用本地浏览器看看 https://example.test/#/overview/index。", True),
+    ("<https://example.test/#/overview/index>", True),
+    ("https://example.test/#/overview/index，帮我统计本月数据", False),
+    ("请从 https://example.test/#/overview/index 读取公司列", False),
+    ("比较 https://example.test/ 和 https://other.test/", False),
+    ("帮我看下上次发的网页", False),
+])
+def test_url_only_runs_take_the_direct_overview_path(message: str, bound: bool) -> None:
+    """仅匹配用户明确给的单个目标，不替复杂问题决定下一步。"""
+    assert direct_browser_overview_url(message) == ("https://example.test/#/overview/index" if bound else None)
 
 
 @pytest.mark.integration
@@ -92,6 +107,7 @@ async def test_browser_task_sdk_and_resume(
         tool_args = {"url": target + ("这个网站" if explicit else "")}
     else:
         goal += f"{'读取公司列' if read else '填写公司为测试公司并预览'} {target if named_url else '原来那个页面'}"
+    direct_overview = overview and mode == "local"
     needs_clarification = overview and mode == "cloud"
     if needs_clarification:
         goal += "，帮我按分公司汇总"
@@ -109,12 +125,12 @@ async def test_browser_task_sdk_and_resume(
         model_calls += 1
         body = json.loads(request.content)
         tools = {item["function"]["name"] for item in body["tools"]}
-        if model_calls == 1:
+        if model_calls == 1 and not direct_overview:
             assert "run_browser_task" in tools
             return response(name="run_browser_task", arguments=tool_args)
         latest = body["messages"][-1]["content"]
         assert goal in latest and "已核验浏览器任务" in latest and result_value in latest
-        if model_calls == 2:
+        if model_calls == (1 if direct_overview else 2):
             assert "run_browser_task" not in tools
             if needs_clarification:
                 assert "处理页面概览" in latest and "ask_user" in tools
@@ -156,7 +172,7 @@ async def test_browser_task_sdk_and_resume(
     try:
         conversation = await new_conversation(client)
         initial = await settled(client, (await submit(client, conversation, goal))["run"]["id"])
-        assert initial["run"]["status"] == "completed" and model_calls == 1, initial
+        assert initial["run"]["status"] == "completed" and model_calls == (0 if direct_overview else 1), initial
         card = initial["clarification"]
         path = f"/api/browser/tasks/{card['browser_task_id']}"
         queued = (await client.get(path)).json()
@@ -245,7 +261,7 @@ async def test_browser_task_sdk_and_resume(
         duplicate = await client.post(resume, json=answer)
         assert duplicate.json()["run"]["id"] == resumed.json()["run"]["id"]
         final = await settled(client, resumed.json()["run"]["id"])
-        assert final["run"]["status"] == "completed" and model_calls == 2, final
+        assert final["run"]["status"] == "completed" and model_calls == (1 if direct_overview else 2), final
         if needs_clarification:
             next_card = final["clarification"]
             assert next_card["question"] == followup and not next_card.get("browser_task_id")

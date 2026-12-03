@@ -61,6 +61,35 @@ def _bare_page_urls(message: str) -> list[tuple[str, str]]:
     return urls
 
 
+_OVERVIEW_PREFIX = re.compile(
+    rf"(?:\s*(?:请)?(?:使用|用|通过)\s*(?:{_LOCAL}|{_CLOUD})\s*)?"
+    r"(?:请)?(?:帮我)?(?:看下|看一下|看看|看一看|查看|打开|浏览)?\s*"
+)
+_OVERVIEW_SUFFIX = re.compile(r"(?:(?:这个|该)(?:网站|网页|页面|网址|链接|地址))?[。！!.？?]?\s*")
+
+
+def direct_browser_overview_url(message: str) -> str | None:
+    """只有单个裸网址和简单查看请求可直接走概览入口。"""
+    text = message.strip()
+    matches = list(_USER_PAGE_URL.finditer(text))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    raw = match.group()
+    prefix, suffix = text[:match.start()], text[match.end():]
+    if prefix == "<" and suffix == ">":
+        candidate = raw
+    else:
+        candidate = _CHINESE_LINK_SUFFIX.sub("", raw)
+        suffix = raw[len(candidate):] + suffix
+        if not _OVERVIEW_PREFIX.fullmatch(prefix) or not _OVERVIEW_SUFFIX.fullmatch(suffix):
+            return None
+    try:
+        return page_url(candidate)
+    except ApplicationError:
+        return None
+
+
 def _browser_target(value: str, messages: list[str]) -> str:
     """只在用户原话印证时去除模型一并传入的中文说明。"""
     target = page_url(value)

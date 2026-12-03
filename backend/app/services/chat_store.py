@@ -33,7 +33,7 @@ from app.schemas.chat import (
 )
 from app.schemas.report import ReportView
 from app.services.auth import owned_conversations, require_membership
-from app.services.browser_tasks import task_for_clarification
+from app.services.browser_tasks import direct_browser_overview_url, task_for_clarification
 from app.services.chat_attachments import (
     ATTACHMENT_ONLY_QUESTION,
     CHAT_VISION_MODEL,
@@ -572,6 +572,11 @@ class ChatStore:
                 or (row.role == "user" and (row.sequence in successful_inputs or row.sequence == run.input_sequence))
             ]
             history, images = await self._attachment_history(session, run.input_sequence, conversation, eligible)
+            browser_target = None
+            if eligible and not run.clarification_context:
+                current = eligible[-1]
+                if current.sequence == run.input_sequence and current.role == "user" and not current.attachments:
+                    browser_target = direct_browser_overview_url(current.content)
             if run.clarification_context and history:
                 latest = history[-1]
                 continuation = await self._continuation_context(session, conversation, run)
@@ -585,6 +590,7 @@ class ChatStore:
                 eligible[-1].content if eligible else None,
                 images,
                 bool((run.clarification_context or {}).get("browser_task_id")),
+                browser_target,
             )
 
     @staticmethod
