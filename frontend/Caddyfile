@@ -12,6 +12,12 @@
 		file_server
 	}
 
+	handle /downloads/* {
+		root * /srv
+		header Cache-Control "no-cache"
+		file_server
+	}
+
 	handle {
 		root * /srv
 		# 客户端路由共用入口，发布后浏览器需重新检查入口以获取新资源名。
