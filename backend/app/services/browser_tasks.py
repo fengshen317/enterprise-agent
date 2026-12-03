@@ -20,6 +20,7 @@ from app.schemas.browser_task import (
     BrowserDeviceTask,
     BrowserDeviceView,
     BrowserFormPreview,
+    BrowserPageOverview,
     BrowserTaskArgs,
     BrowserTaskDefer,
     BrowserTaskResult,
@@ -36,6 +37,44 @@ _TASK_SCAN_LIMIT = 40
 _URL_SAFE = "/?:%#[]@!$&'()*+,;=-._~"
 _PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 _USER_PAGE_URL = re.compile(r'''https?://[^\s<>"'`，。；、？！【】（）“”]+''', re.IGNORECASE)
+
+
+_CHINESE_LINK_SUFFIX = re.compile(
+    r"(?<=[A-Za-z0-9_~%])(?:这(?:个|一)?|该|的)(?:网站|网页|页面|网址|链接|地址)"
+    r"(?:[\u3400-\u9fff]+)?$"
+    r"|(?<=[A-Za-z0-9_~%])(?:请(?:帮我)?|帮我|麻烦(?:你)?|能(?:不能)?|可以)?"
+    r"(?:看看|查看|看一下|读取|抓取|提取|分析|总结|浏览|打开|获取|访问)[\u3400-\u9fff]*$"
+)
+
+
+def _bare_page_urls(message: str) -> list[tuple[str, str]]:
+    """保留显式链接；裸 URL 后紧贴常用中文说明时识别地址边界。"""
+    urls = []
+    for match in _USER_PAGE_URL.finditer(message):
+        raw = match.group()
+        previous = message[match.start() - 1] if match.start() else ""
+        trimmed = raw.rstrip(".,!?;)]")
+        candidates = (raw,) if previous == "<" or raw == trimmed else (raw, trimmed)
+        for candidate in candidates:
+            clean = candidate if previous and previous in "<([" else _CHINESE_LINK_SUFFIX.sub("", candidate)
+            urls.append((candidate, clean))
+    return urls
+
+
+def _browser_target(value: str, messages: list[str]) -> str:
+    """只在用户原话印证时去除模型一并传入的中文说明。"""
+    target = page_url(value)
+    key = _tab_key(target)
+    for message in messages:
+        for raw, cleaned in _bare_page_urls(message):
+            if raw == cleaned:
+                continue
+            try:
+                if _tab_key(raw) == key:
+                    return page_url(cleaned)
+            except ApplicationError:
+                continue
+    return target
 
 
 def requested_browser_mode(message: str) -> BrowserMode | None:
@@ -63,14 +102,12 @@ def user_named_browser_page(target: str, messages: list[str]) -> bool:
     """只自动打开用户在本次目标中写明的页面，模型发现的链接交给人确认。"""
     expected = _tab_key(target)
     for message in messages:
-        for found in _USER_PAGE_URL.finditer(message):
-            raw = found.group()
-            for candidate in (raw, raw.rstrip(".,!?;)]")):
-                try:
-                    if _tab_key(candidate) == expected:
-                        return True
-                except ApplicationError:
-                    continue
+        for _, candidate in _bare_page_urls(message):
+            try:
+                if _tab_key(candidate) == expected:
+                    return True
+            except ApplicationError:
+                continue
     return False
 
 
@@ -130,7 +167,6 @@ class BrowserTaskService:
         """用可信的用户发言确定执行端，并按原运行幂等创建任务。"""
         if not self.browser.availability().local_enabled:
             raise ApplicationError("BROWSER_DISABLED", "当前部署已停用浏览器连接器", 409)
-        target = page_url(arguments.url)
         lookup = _digest(f"browser-task:{run_id}")
         async with self.browser.factory.begin() as db:
             await self._require_workspace(db, scope)
@@ -146,6 +182,7 @@ class BrowserTaskService:
             messages = list(await db.scalars(select(Message.content).where(
                 Message.conversation_id == conversation_id, Message.sequence.in_(sequences), Message.role == "user",
             ).order_by(Message.sequence.desc())))
+            target = _browser_target(arguments.url, messages)
             mode = next((value for content in messages if (value := requested_browser_mode(content))), None)
             status = "waiting_device" if mode == "local" else "waiting_cloud" if mode == "cloud" else "choose_mode"
             record = BrowserRecord(
@@ -233,6 +270,11 @@ class BrowserTaskService:
                 result: BrowserTaskResult
                 if view.operation == "read":
                     result = await self.browser.read_cloud(scope, session_id)
+                elif view.operation == "overview":
+                    overview = await self.browser.overview_cloud(scope, session_id)
+                    if _tab_key(overview.url) != _tab_key(view.url):
+                        raise ApplicationError("BROWSER_WRONG_PAGE", "云端浏览器已离开任务指定页面", 409)
+                    result = overview.model_copy(update={"url": page_url(overview.url, redact=True)})
                 else:
                     fields = BrowserTaskArgs.model_validate({
                         name: payload[name] for name in ("url", "operation", "columns", "fields")
@@ -267,22 +309,29 @@ class BrowserTaskService:
         async with self.browser.factory() as db:
             return self._device_view(await self.browser.authorized_device(db, token))
 
-    async def device_tasks(self, token: str, url: str) -> list[BrowserDeviceTask]:
+    async def device_tasks(
+        self, token: str, url: str, *, overview_supported: bool = False,
+    ) -> list[BrowserDeviceTask]:
         """用户打开扩展时仅交付匹配其当前标签页的待办。"""
         target = _tab_key(url)
         async with self.browser.factory() as db:
             device = await self.browser.authorized_device(db, token)
             scope = ResourceScope(device.user_id, device.workspace_id)
             await self._require_workspace(db, scope)
-            records = await db.scalars(_active_task(_owned(scope, "task")).where(
+            query = _active_task(_owned(scope, "task")).where(
                 BrowserRecord.payload["status"].astext == "waiting_device",
-            ).order_by(BrowserRecord.created_at.desc()).limit(_TASK_SCAN_LIMIT))
+            )
+            if not overview_supported:
+                query = query.where(BrowserRecord.payload["operation"].astext != "overview")
+            records = await db.scalars(query.order_by(BrowserRecord.created_at.desc()).limit(_TASK_SCAN_LIMIT))
             return [BrowserDeviceTask(
                 id=row.id, url=url, operation=row.payload["operation"],
                 columns=row.payload["columns"], fields=row.payload["fields"],
             ) for row in records if _tab_key(row.payload["url"]) == target]
 
-    async def claim_device_task(self, token: str, identifier: UUID) -> BrowserDeviceTask:
+    async def claim_device_task(
+        self, token: str, identifier: UUID, *, overview_supported: bool = False,
+    ) -> BrowserDeviceTask:
         """自动领取只绑定一个已配对设备、活跃问答和用户明确给出的页面。"""
         async with self.browser.factory.begin() as db:
             device = await self.browser.authorized_device(db, token)
@@ -291,6 +340,8 @@ class BrowserTaskService:
             payload = record.payload
             if payload.get("status") != "waiting_device" or payload.get("automatic_device_id"):
                 raise ApplicationError("BROWSER_TASK_NOT_READY", "这个浏览器任务已领取或不再等候本机", 409)
+            if payload["operation"] == "overview" and not overview_supported:
+                raise ApplicationError("BROWSER_EXTENSION_UPGRADE_REQUIRED", "请更新序列浏览器扩展后重试", 409)
             if payload.get("automatic_target_confirmed"):
                 record.payload = {**payload, "automatic_device_id": str(device.id), "message": ""}
                 return BrowserDeviceTask(
@@ -310,9 +361,12 @@ class BrowserTaskService:
             payload = record.payload
             if payload.get("status") != "waiting_device" or payload.get("automatic_device_id") != str(device.id):
                 raise ApplicationError("BROWSER_TASK_NOT_READY", "此设备没有可续接的浏览器任务", 409)
-            message = "请在刚打开的标签页完成登录，回到目标网页后点击扩展继续。" if body.reason == "navigation" else (
-                "页面暂未找到指定列或表单。请核对页面内容后从扩展继续这项任务。"
-            )
+            if body.reason == "navigation":
+                message = "请在刚打开的标签页完成登录，回到目标网页后点击扩展继续。"
+            elif payload["operation"] == "overview":
+                message = "页面暂未显示可读内容。请确认登录或加载完成，再从扩展继续。"
+            else:
+                message = "页面暂未找到指定列或表单。请核对页面内容后从扩展继续这项任务。"
             record.payload = {**payload, "message": message, "automatic_deferred": True}
             return self._view(record)
 
@@ -333,7 +387,10 @@ class BrowserTaskService:
             fields_match = isinstance(result, BrowserFormPreview) and [
                 field.model_dump() for field in result.fields
             ] == payload["fields"]
-            if not (read_matches if payload["operation"] == "read" else fields_match):
+            result_matches = {
+                "read": read_matches, "fill_preview": fields_match, "overview": isinstance(result, BrowserPageOverview),
+            }
+            if not result_matches[payload["operation"]]:
                 raise ApplicationError("BROWSER_TASK_RESULT_MISMATCH", "执行结果与问答要求的字段不一致", 422)
             saved = result.model_dump(mode="json")
             saved["url"] = page_url(result.url, redact=True)

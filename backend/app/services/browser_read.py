@@ -35,7 +35,7 @@ from app.schemas.browser import (
     page_origin,
     page_url,
 )
-from app.schemas.browser_task import BrowserField, BrowserFormPreview
+from app.schemas.browser_task import BrowserField, BrowserFormPreview, BrowserPageOverview
 
 PAIRING_TTL = timedelta(minutes=5)
 DEVICE_TTL = timedelta(days=7)
@@ -404,6 +404,16 @@ class BrowserReadService:
             result = await self._save_result(db, scope.workspace_id, scope.user_id, snapshot, mode="cloud")
             row.payload = {**row.payload, "title": snapshot.title, "status": "read", "result": str(result.id)}
             return result
+
+    async def overview_cloud(self, scope: ResourceScope, identifier: UUID) -> BrowserPageOverview:
+        """从已授权云端会话读取页面概览，保留完整地址供任务复核。"""
+        async with self.factory() as db:
+            await self._cloud(db, scope, identifier)
+        response = await self._runner("POST", f"/sessions/{identifier}/overview", body={})
+        try:
+            return BrowserPageOverview.model_validate(self._response_data(response))
+        except ValidationError as exc:
+            raise ApplicationError("BROWSER_RUNNER_RESPONSE", "云浏览器概览结果格式异常", 502) from exc
 
     async def preview_cloud(
         self, scope: ResourceScope, identifier: UUID, fields: list[BrowserField],

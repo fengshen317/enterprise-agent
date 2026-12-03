@@ -128,6 +128,12 @@ async def read_columns(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+async def read_overview(request: Request) -> JSONResponse:
+    """读取当前任务页面的可见文字与表头。"""
+    result = await _session_manager(request).use(_session_id(request.path_params["id"]), Session.overview)
+    return JSONResponse(result)
+
+
 async def preview_form(request: Request) -> JSONResponse:
     """验证目标页面的表单字段并返回预览。"""
     payload = await _payload(request)
@@ -178,6 +184,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
             Route("/sessions/{id:uuid}/frame", get_frame, methods=["GET"]),
             Route("/sessions/{id:uuid}/input", input_action, methods=["POST"]),
             Route("/sessions/{id:uuid}/read", read_columns, methods=["POST"]),
+            Route("/sessions/{id:uuid}/overview", read_overview, methods=["POST"]),
             Route("/sessions/{id:uuid}/preview", preview_form, methods=["POST"]),
             Route("/sessions/{id:uuid}/state", get_state, methods=["GET"]),
             Route("/sessions/{id:uuid}", delete_session, methods=["DELETE"]),

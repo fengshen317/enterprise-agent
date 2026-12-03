@@ -81,6 +81,25 @@ _NATIVE_PAGE = """
 <tr hidden><td>2</td><td>隐藏记录</td><td>略</td></tr>
 </tbody></table></main>
 """
+_OVERVIEW_PAGE = f"""
+<!doctype html><meta charset="utf-8"><title>{"题" * 241}</title>
+<nav>页外导航</nav>
+<main data-sequence-account="tester">
+<h1>概览正文</h1><p hidden>隐藏秘密</p>
+<input value="表单输入值">
+<textarea>默认编辑文字</textarea><div contenteditable>编辑区草稿</div>
+<table><thead><tr><th>{"表" * 81}</th><th>{"列" * 80}</th></tr></thead></table>
+<table><thead><tr><th>长度</th></tr></thead><tbody><tr><td>原始行值</td></tr></tbody></table>
+<p>{"字" * 8_001}</p>
+</main>
+<script>
+const report = () => fetch("/form-event");
+new MutationObserver(report).observe(document.querySelector("main"), {{
+  subtree: true, attributes: true, childList: true, characterData: true
+}});
+for (const kind of ["input", "click", "focusin", "submit"]) document.addEventListener(kind, report);
+</script>
+"""
 _WRITE_PAGE = """
 <!doctype html><title>边界</title>
 <button autofocus onclick="fetch('/api/schedules', { method: 'POST' }).catch(() => {})">尝试写入</button>
@@ -186,6 +205,25 @@ def _site() -> Iterator[Site]:
                 self._send(200, _LOGIN_PAGE)
             elif path == "/native":
                 self._send(200, _NATIVE_PAGE)
+            elif path == "/overview":
+                self._send(200, _OVERVIEW_PAGE)
+            elif path == "/overview-private":
+                self._send(200, _NATIVE_PAGE.replace('data-sequence-account="tester"', ""))
+            elif path == "/overview-password":
+                self._send(200, _NATIVE_PAGE.replace("</main>", '<input type="password"></main>'))
+            elif path == "/overview-anchor":
+                self._send(200, _NATIVE_PAGE + """
+<script>
+const redirect = () => history.replaceState(null, "", "#destination");
+window.addEventListener("hashchange", redirect);
+redirect();
+</script>
+""")
+            elif path in {"/overview-moved", "/overview-moved/"}:
+                if path.endswith("/") or self.path.endswith("?different=0"):
+                    self._send(302, Location="/overview-moved?different=1#destination")
+                else:
+                    self._send(200, _NATIVE_PAGE)
             elif path == "/boundary":
                 self._send(200, _WRITE_PAGE.replace("PROBE_URL", site.probe_url))
             elif path == "/redirect":
@@ -338,8 +376,13 @@ def test_live_login_and_storage_restore(chromium_path: str | None) -> None:
         assert frame.content.startswith(b"\xff\xd8")
         assert client.get(session + "/state").json()["code"] == "login_required"
         assert client.post(session + "/read", json={"columns": ["名称"]}).json()["code"] == "login_required"
+        assert client.post(session + "/overview", headers={"Authorization": ""}).status_code == 401
+        assert client.post(session + "/overview").json()["code"] == "login_required"
 
         _manual_login(client, session)
+        overview = _post_when_ready(client, session + "/overview", {})
+        assert overview.status_code == 200, overview.json()
+        assert overview.json()["url"] == f"{target}?return_token=test#fragment"
         selected = _post_when_ready(client, session + "/read", {"columns": ["状态", "名称"]})
         assert selected.status_code == 200, selected.json()
         assert selected.json() == {
@@ -359,6 +402,7 @@ def test_live_login_and_storage_restore(chromium_path: str | None) -> None:
         fresh, response = _open(client, target)
         assert response.status_code == 200, response.json()
         assert client.post(fresh + "/read", json={"columns": ["名称"]}).status_code == 409
+        assert client.post(fresh + "/overview").json()["code"] == "login_required"
         restored, response = _open(client, target, state=state)
         assert response.status_code == 200, response.json()
         assert _post_when_ready(client, restored + "/read", {"columns": ["名称"]}).json()["rows"] == [
@@ -377,6 +421,50 @@ def test_native_table_uses_only_visible_exact_columns(chromium_path: str | None)
         response = client.post(session + "/read", json={"columns": ["状态", "名称"]})
         assert response.status_code == 200, response.json()
         assert response.json()["rows"] == [["待办", "验证归档"]]
+
+
+def test_overview_limits_content_without_interacting(chromium_path: str | None) -> None:
+    """只返回现有可见文字和表头，并在超限时截断结果。"""
+    with _site() as site, _runner(site, chromium_path) as client:
+        target = f"{site.url}/overview?item=1#details"
+        session, created = _open(client, target)
+        assert created.status_code == 200, created.json()
+        response = client.post(session + "/overview")
+        assert response.status_code == 200, response.json()
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {
+            "url": target,
+            "title": "题" * 240,
+            "text": "概览正文 " + "字" * 7_995,
+            "table_headers": [["表" * 80, "列" * 80], ["长度"]],
+            "truncated": True,
+        }
+        assert all(method == "GET" and path != "/form-event" for method, path in site.requests)
+
+
+def test_overview_rejects_redirects_and_unverified_pages(chromium_path: str | None) -> None:
+    """同站重定向必须保留目标地址，显示登录控件时继续人工登录。"""
+    with _site() as site, _runner(site, chromium_path) as client:
+        for path, code in (
+            ("/overview-moved?different=0#destination", "target_unavailable"),
+            ("/overview-moved/?different=1#destination", "target_unavailable"),
+            ("/overview-anchor#start", "target_unavailable"),
+            ("/overview-private", "login_required"),
+            ("/overview-password", "login_required"),
+        ):
+            session, created = _open(client, site.url + path)
+            assert created.status_code == 200, created.json()
+            response = client.post(session + "/overview")
+            assert response.status_code == 409, (path, response.json())
+            assert response.json()["code"] == code
+            assert set(response.json()) == {"code", "detail"}
+            assert client.delete(session).status_code == 204
+
+        session, created = _open(client, f"{site.url}/native?value=" + "A" * 2_048)
+        assert created.status_code == 200, created.json()
+        response = client.post(session + "/overview")
+        assert response.status_code == 422, response.json()
+        assert response.json()["code"] == "overview_url_limit"
 
 
 def test_preview_matches_real_form_without_touching_the_page(chromium_path: str | None) -> None:

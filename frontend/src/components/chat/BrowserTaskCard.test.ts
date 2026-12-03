@@ -22,13 +22,16 @@ function reply(
   requestId: string,
   status: string,
   autoEnabled = true,
-  options: Pick<MessageEventInit, 'origin' | 'source'> = {},
+  options: Pick<MessageEventInit, 'origin' | 'source'> & { overviewSupported?: boolean } = {},
 ): void {
   window.dispatchEvent(new MessageEvent('message', {
     origin: window.location.origin,
     source: window,
     ...options,
-    data: { channel: 'sequence-browser-bridge-response', requestId, status, autoEnabled },
+    data: {
+      channel: 'sequence-browser-bridge-response', requestId, status, autoEnabled,
+      overviewSupported: options.overviewSupported,
+    },
   }))
 }
 
@@ -152,5 +155,37 @@ it('恢复有待处理提示的任务时等待用户重试，服务端拒绝后�
   expect(wrapper.get('[role="alert"]').text()).toBe('请从目标网页手动执行。')
   expect(wrapper.get('a[href="https://example.test/table"]').text()).toContain('打开目标网页')
   expect(post).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('页面概览显示标题正文和分组表头，使用新扩展自动续答', async () => {
+  const overview: BrowserTask = { ...waiting, operation: 'overview' }
+  vi.mocked(getBrowserTask).mockResolvedValueOnce(overview).mockResolvedValue({
+    ...overview, status: 'completed',
+    result: { url: overview.url, title: '设备名录', text: '可见的正文', table_headers: [['名称', '状态']], truncated: false },
+  })
+  const post = vi.spyOn(window, 'postMessage').mockImplementation((message: BridgeMessage) => {
+    reply(message.requestId, message.type === 'status' ? 'ready' : 'done', true, { overviewSupported: true })
+  })
+  const wrapper = mountCard()
+  await flushPromises()
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(wrapper.get('[aria-label="网页概览"]').text()).toContain('设备名录')
+  expect(wrapper.get('[aria-label="检测到的表头"]').text()).toBe('名称 · 状态')
+  expect(wrapper.get('details p').text()).toBe('可见的正文')
+  expect(wrapper.emitted('answer')).toHaveLength(1)
+  wrapper.unmount()
+})
+
+it('旧扩展不会领取页面概览，卡片给出更新提示', async () => {
+  vi.mocked(getBrowserTask).mockResolvedValue({ ...waiting, operation: 'overview' })
+  const post = vi.spyOn(window, 'postMessage').mockImplementation((message: BridgeMessage) => {
+    reply(message.requestId, 'ready')
+  })
+  const wrapper = mountCard()
+  await flushPromises()
+  expect(post).toHaveBeenCalledOnce()
+  expect(wrapper.text()).toContain('页面概览需要序列浏览器扩展 0.4.0')
+  expect(wrapper.emitted('answer')).toBeUndefined()
   wrapper.unmount()
 })

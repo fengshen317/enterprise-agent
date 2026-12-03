@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypedDict, TypeVar, cast
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import SplitResult, quote, urlsplit, urlunsplit
 from uuid import UUID
 
 from playwright.async_api import (
@@ -42,6 +42,23 @@ _MAX_CELL_CHARS = 500
 _MAX_TOTAL_CHARS = 20_000
 _MAX_INPUT_CHARS = 2_000
 _MAX_COLUMN_CHARS = 200
+_OVERVIEW_LIMITS = {
+    "urlCharacters": 2_048,
+    "titleCharacters": 240,
+    "textCharacters": 8_000,
+    "tables": 10,
+    "headersPerTable": 20,
+    "headerCharacters": 80,
+    "totalHeaderCharacters": 4_000,
+}
+_TARGET_UNAVAILABLE = "试点页面未停留在任务初始地址"
+_OVERVIEW_ERRORS = {
+    "login_required": ("请先登录试点站点并打开指定页面", 409),
+    "target_unavailable": (_TARGET_UNAVAILABLE, 409),
+    "overview_url_limit": ("页面地址超出概览长度限制", 422),
+}
+_URL_SAFE = "/?:%#[]@!$&'()*+,;=-._~"
+_PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 _MAX_PREVIEW_FIELDS = 20
 _MAX_PREVIEW_VALUE_CHARS = 2_000
 _MAX_PREVIEW_TOTAL_CHARS = 20_000
@@ -80,6 +97,20 @@ _SAFE_KEYS = frozenset(
     }
 )
 _READ_PAGE = Path(__file__).with_name("read_schedule.js").read_text(encoding="utf-8")
+_COLLECT_OVERVIEW = (
+    Path(__file__).with_name("read_overview.js")
+    .read_text(encoding="utf-8")
+    .replace("export function collectPageOverview(", "function collectPageOverview(", 1)
+)
+# 把登录标记与正文放进同一次 DOM 读取，防止认证状态切换时采集另一页内容。
+_READ_OVERVIEW = f"""
+({{ expectedUrl, limits, accountSelector }}) => {{
+    const login = ({_READ_PAGE})({{ columns: null, accountSelector }});
+    if (login.error) return login;
+    const result = ({_COLLECT_OVERVIEW})(expectedUrl, limits);
+    return {{ ...result, account: login.account }};
+}}
+"""
 _INSPECT_FIELD = Path(__file__).with_name("inspect_form_field.js").read_text(encoding="utf-8")
 T = TypeVar("T")
 
@@ -100,6 +131,16 @@ class PreviewField(TypedDict):
 
     label: str
     value: str
+
+
+class PageOverview(TypedDict):
+    """经同源与完整地址校验的页面概览。"""
+
+    url: str
+    title: str
+    text: str
+    table_headers: list[list[str]]
+    truncated: bool
 
 
 class SelectOption(TypedDict):
@@ -159,6 +200,15 @@ def _value_matches_control(value: str, control: ControlMetadata) -> bool:
     # HTML maxlength 以 UTF-16 代码单元计数，需计入成对的代理代码单元。
     limit = control["max_length"]
     return limit < 0 or len(value.encode("utf-16-le")) // 2 <= limit
+
+
+def _overview_location(url: SplitResult) -> tuple[str, str, str]:
+    """按后端任务地址的规则统一浏览器百分号编码，保留路径、查询和片段。"""
+    path, query, fragment = (
+        _PERCENT_ESCAPE.sub(lambda match: match.group().upper(), quote(part, safe=_URL_SAFE))
+        for part in (url.path or "/", url.query, url.fragment)
+    )
+    return path, query, fragment
 
 
 @dataclass(frozen=True, slots=True)
@@ -440,19 +490,25 @@ class Session:
             raise RunnerError(error, "指定列的数据超出一次读取的行数或文字限制", 422)
         return result
 
-    async def _prepare_target(self) -> None:
+    async def _prepare_target(self, *, exact: bool = False) -> None:
         """Sequence 登录后会进入聊天页，读取前让同一个标签页回到任务目标。"""
         page = self.active_page()
         current = urlsplit(page.url)
         target = urlsplit(self.target_url)
         if current.path.rstrip("/") == self.settings.login_page.rstrip("/"):
             raise RunnerError("login_required", "请先登录试点站点", 409)
-        if (current.path, current.query, current.fragment) != (target.path, target.query, target.fragment):
+        current_location = _overview_location(current) if exact else (current.path, current.query, current.fragment)
+        target_location = _overview_location(target) if exact else (target.path, target.query, target.fragment)
+        if current_location != target_location:
             await page.goto(self.target_url, wait_until="domcontentloaded")
-        current_path = urlsplit(self.active_page().url).path.rstrip("/")
+        current = urlsplit(self.active_page().url)
+        current_path = current.path.rstrip("/")
         if current_path == self.settings.login_page.rstrip("/"):
             raise RunnerError("login_required", "请先登录试点站点", 409)
-        if current_path != target.path.rstrip("/"):
+        if exact:
+            if _overview_location(current) != target_location:
+                raise RunnerError("target_unavailable", _TARGET_UNAVAILABLE, 409)
+        elif current_path != target.path.rstrip("/"):
             raise RunnerError("target_unavailable", "试点页面未加载任务的初始地址", 409)
 
     async def _wait_for_visible(self, selector: str) -> None:
@@ -475,6 +531,36 @@ class Session:
         await self._wait_for_visible("[data-sequence-read-table]:visible, table:visible")
         result = await self._read_page(requested)
         return {**(await self.details()), **result}
+
+    async def overview(self) -> PageOverview:
+        """仅从已登录的原任务页面提取有界的可见文字和表头。"""
+        await self._prepare_target(exact=True)
+        page = self.active_page()
+        expected_url = page.url
+        await self._wait_for_visible(self.settings.account_selector)
+        result = cast(
+            dict[str, Any],
+            await page.evaluate(
+                _READ_OVERVIEW,
+                {
+                    "expectedUrl": expected_url,
+                    "limits": _OVERVIEW_LIMITS,
+                    "accountSelector": self.settings.account_selector,
+                },
+            ),
+        )
+        self.active_page()
+        error = result.get("error")
+        if error in _OVERVIEW_ERRORS:
+            detail, status = _OVERVIEW_ERRORS[error]
+            raise RunnerError(error, detail, status)
+        overview = cast(PageOverview, result["overview"])
+        if (await self._read_page(None))["account"] != result["account"]:
+            detail, status = _OVERVIEW_ERRORS["login_required"]
+            raise RunnerError("login_required", detail, status)
+        if overview["url"] != expected_url or self.active_page().url != expected_url:
+            raise RunnerError("target_unavailable", _TARGET_UNAVAILABLE, 409)
+        return overview
 
     async def _inspect_field(self, label: str) -> ControlMetadata | None:
         """用 Playwright 的原生 label 和可访问名称匹配现有控件。"""

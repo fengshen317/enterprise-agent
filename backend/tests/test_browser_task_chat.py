@@ -37,6 +37,11 @@ def test_browser_execution_mode_from_user_text(text: str, mode: str | None) -> N
     ("请打开 https://example.test/orders?period=month。", False),
     ("请打开 https://example.test/orders?period=week#other。", False),
     ("请打开上次看的网页。", False),
+    ("请打开https://example.test/orders?period=week这个网站", True),
+    ("请打开https://example.test/orders?period=week看看订单", True),
+    ("https://example.test/orders?period=week能读取页面数据吗", True),
+    ("请打开 <https://example.test/orders?period=week这个网站>。", False),
+    ("请打开 https://example.test/orders?period=week路线图。", False),
 ])
 def test_browser_automatic_target_requires_user_page(message: str, confirmed: bool) -> None:
     """全站授权仍由实际用户提供的地址限定每次自动导航。"""
@@ -48,6 +53,8 @@ def test_browser_automatic_target_requires_user_page(message: str, confirmed: bo
     ("local", "read", False, True), ("local", "fill_preview", True, True),
     ("local", "fill_preview", True, False),
     ("cloud", "read", True, True), ("cloud", "fill_preview", False, True),
+    ("local", "overview", False, True), ("local", "overview", True, True),
+    ("cloud", "overview", True, True),
 ])
 async def test_browser_task_sdk_and_resume(
     chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
@@ -70,7 +77,8 @@ async def test_browser_task_sdk_and_resume(
     runtime.provider = DeepSeekProvider(settings)
     app.state.browser_read_service.settings = settings
 
-    target = "https://example.test/orders?period=week"
+    overview = operation == "overview"
+    target = "https://example.test/orders?period=week" + ("#/overview/index" if overview else "")
     display_url = "https://example.test/orders"
     result_value = "测试公司"
     fields = [{"label": "公司", "value": result_value}]
@@ -79,10 +87,21 @@ async def test_browser_task_sdk_and_resume(
         "operation": operation, "url": target, "fields": fields,
     }
     goal = ("请用本地浏览器 " if mode == "local" else "请用远端浏览器 ") if explicit else ""
-    goal += f"{'读取公司列' if read else '填写公司为测试公司并预览'} {target if named_url else '原来那个页面'}"
+    if overview:
+        goal += f"帮我看下{target}这个网站" if explicit else target
+        tool_args = {"url": target + ("这个网站" if explicit else "")}
+    else:
+        goal += f"{'读取公司列' if read else '填写公司为测试公司并预览'} {target if named_url else '原来那个页面'}"
+    needs_clarification = overview and mode == "cloud"
+    if needs_clarification:
+        goal += "，帮我按分公司汇总"
     model_calls = 0
     runner_actions = 0
-    result_data = {"columns": ["公司"], "rows": [[result_value]]} if read else {"fields": fields}
+    followup = "要汇总哪家分公司？"
+    if overview:
+        result_data = {"text": "今日数据来自测试公司。", "table_headers": [["公司", "状态"]], "truncated": False}
+    else:
+        result_data = {"columns": ["公司"], "rows": [[result_value]]} if read else {"fields": fields}
 
     async def transport(request: httpx.Request) -> httpx.Response:
         """以受控模型回执覆盖真实工具装配和原对话上下文。"""
@@ -94,8 +113,17 @@ async def test_browser_task_sdk_and_resume(
             assert "run_browser_task" in tools
             return response(name="run_browser_task", arguments=tool_args)
         latest = body["messages"][-1]["content"]
-        assert model_calls == 2 and goal in latest and "已核验浏览器任务" in latest
-        assert result_value in latest and "run_browser_task" not in tools
+        assert goal in latest and "已核验浏览器任务" in latest and result_value in latest
+        if model_calls == 2:
+            assert "run_browser_task" not in tools
+            if needs_clarification:
+                assert "处理页面概览" in latest and "ask_user" in tools
+                return response(name="ask_user", arguments={
+                    "question": followup, "mode": "single", "options": ["华东", "华南"],
+                    "reason": "页面没有指定需要汇总的分公司。",
+                })
+        else:
+            assert needs_clarification and model_calls == 3 and "华东" in latest
         return response("已根据浏览器任务结果完成原问题。")
 
     def model(**kwargs: Any) -> ChatDeepSeek:
@@ -111,11 +139,16 @@ async def test_browser_task_sdk_and_resume(
         if path == "/sessions":
             assert body["url"] == target
             return httpx.Response(200, json={"title": "订单"})
-        assert path.endswith("/read" if read else "/preview")
-        assert body == ({"columns": ["公司"]} if read else {"fields": fields})
+        if overview:
+            assert path.endswith("/overview") and body == {}
+        else:
+            assert path.endswith("/read" if read else "/preview")
+            assert body == ({"columns": ["公司"]} if read else {"fields": fields})
         runner_actions += 1
         if runner_actions == 1:
             raise ApplicationError("BROWSER_PAGE_NOT_READY", "请在实时画面完成登录", 409)
+        if overview:
+            return httpx.Response(200, json={"url": target, "title": "订单", **result_data})
         return httpx.Response(200, json={"url": display_url, "title": "订单", "account": "user", **result_data})
 
     monkeypatch.setattr("langchain_deepseek.ChatDeepSeek", model)
@@ -128,6 +161,7 @@ async def test_browser_task_sdk_and_resume(
         path = f"/api/browser/tasks/{card['browser_task_id']}"
         queued = (await client.get(path)).json()
         assert queued["mode"] == (mode if explicit else None)
+        assert queued["operation"] == operation and queued["url"] == target
         if not explicit:
             assert queued["status"] == "choose_mode"
             selected = await client.post(f"{path}/mode", json={"mode": mode})
@@ -148,7 +182,10 @@ async def test_browser_task_sdk_and_resume(
             assert (await client.get("/api/browser/devices")).json()[0]["name"] == "Chrome"
             tasks_url = "/api/browser/device/tasks"
             assert (await client.post(tasks_url, headers=headers, json={"url": display_url})).json() == []
-            received = (await client.post(tasks_url, headers=headers, json={"url": target})).json()
+            if overview:
+                assert (await client.post(tasks_url, headers=headers, json={"url": target})).json() == []
+            capability = {"overview_supported": True} if overview else {}
+            received = (await client.post(tasks_url, headers=headers, json={"url": target, **capability})).json()
             assert [entry["id"] for entry in received] == [queued["id"]]
             result_url = f"{tasks_url}/{queued['id']}/result"
             claim_url = f"{tasks_url}/{queued['id']}/claim"
@@ -170,7 +207,10 @@ async def test_browser_task_sdk_and_resume(
                     })
                     assert foreign.status_code == 404
                     assert (await peer.post(claim_url, headers=peer_headers)).status_code == 404
-            claim = await client.post(claim_url, headers=headers, json={})
+            if overview:
+                old_extension = await client.post(claim_url, headers=headers, json={})
+                assert old_extension.json()["error"]["code"] == "BROWSER_EXTENSION_UPGRADE_REQUIRED"
+            claim = await client.post(claim_url, headers=headers, json=capability)
             if named_url:
                 assert claim.status_code == 200 and claim.json() == received[0]
                 assert (await client.post(claim_url, headers=headers, json={})).status_code == 409
@@ -179,7 +219,7 @@ async def test_browser_task_sdk_and_resume(
                                              json={"reason": "navigation"})
                 assert deferred.status_code == 200 and "登录" in deferred.json()["message"]
                 assert (await client.post(f"{path}/retry-local")).status_code == 200
-                assert (await client.post(claim_url, headers=headers, json={})).status_code == 200
+                assert (await client.post(claim_url, headers=headers, json=capability)).status_code == 200
             else:
                 assert claim.status_code == 409
                 assert claim.json()["error"]["code"] == "BROWSER_TASK_CONFIRM_PAGE"
@@ -206,6 +246,18 @@ async def test_browser_task_sdk_and_resume(
         assert duplicate.json()["run"]["id"] == resumed.json()["run"]["id"]
         final = await settled(client, resumed.json()["run"]["id"])
         assert final["run"]["status"] == "completed" and model_calls == 2, final
+        if needs_clarification:
+            next_card = final["clarification"]
+            assert next_card["question"] == followup and not next_card.get("browser_task_id")
+            clarified = await client.post(resume, json={
+                "content": "华东", "idempotency_key": "overview-followup",
+                "clarification_answer": {"question_id": next_card["id"], "selected_options": ["华东"]},
+            })
+            assert clarified.status_code == 202, clarified.text
+            after_answer = await settled(client, clarified.json()["run"]["id"])
+            assert after_answer["run"]["status"] == "completed" and model_calls == 3, after_answer
+        else:
+            assert not final.get("clarification")
     finally:
         async with app.state.database.session_factory.begin() as db:
             await db.execute(delete(BrowserRecord).where(BrowserRecord.workspace_id == scope.workspace_id))

@@ -15,6 +15,7 @@ from playwright.sync_api import BrowserContext, CDPSession, Page, expect, sync_p
 FIXTURE = """<!doctype html>
 <meta charset="utf-8">
 <title>Sequence 浏览器扩展测试</title>
+<h1>页面概览测试</h1>
 <table>
   <thead><tr><th>名称</th><th>内部备注</th><th>状态</th></tr></thead>
   <tbody><tr><td>试点任务</td><td>不应读取的备注</td><td>
@@ -62,6 +63,7 @@ PREVIEW_FIELDS = [
     {"label": "数量", "value": "7"},
     {"label": "工单编号", "value": "AB12"},
 ]
+OVERVIEW_OPT_IN = {"overview_supported": True}
 
 
 class FixtureHandler(SimpleHTTPRequestHandler):
@@ -95,31 +97,35 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             assert self.headers["Authorization"] == "Bearer synthetic-token"
             url = f"http://localhost:{self.server.server_port}/visible.html?token=synthetic#private"
             payload = []
-            if data == {"url": url}:
+            if data == {"url": url, **OVERVIEW_OPT_IN}:
                 payload = [
                     {"id": "queued-read", "url": url, "operation": "read", "columns": ["状态", "名称"], "fields": []},
                     {"id": "queued-preview", "url": url, "operation": "fill_preview", "columns": [],
                      "fields": PREVIEW_FIELDS},
+                    {"id": "queued-overview", "url": url, "operation": "overview", "columns": [], "fields": []},
                 ]
         elif self.path.startswith("/api/browser/device/tasks/"):
             assert self.headers["Authorization"] == "Bearer synthetic-token"
             _, _, _, _, _, task_id, action = self.path.split("/")
             if action == "claim":
-                assert data == {}
+                assert data == OVERVIEW_OPT_IN
                 route = {
                     "auto-read": "/automatic.html", "auto-preview": "/automatic.html",
                     "auto-redirect": "/redirect", "auto-login": "/visible.html", "auto-revoked": "/automatic.html",
+                    "auto-overview": "/automatic.html", "auto-overview-login": "/visible.html",
                 }
                 if task_id not in route:
                     status = 409
                     payload = {}
                 else:
-                    preview = task_id == "auto-preview"
+                    operation = {
+                        "auto-preview": "fill_preview", "auto-overview": "overview", "auto-overview-login": "overview",
+                    }.get(task_id, "read")
                     payload = {
                         "id": task_id, "url": f"http://localhost:{self.server.server_port}{route[task_id]}",
-                        "operation": "fill_preview" if preview else "read",
-                        "columns": [] if preview else ["状态", "名称"],
-                        "fields": PREVIEW_FIELDS if preview else [],
+                        "operation": operation,
+                        "columns": ["状态", "名称"] if operation == "read" else [],
+                        "fields": PREVIEW_FIELDS if operation == "fill_preview" else [],
                     }
             else:
                 assert action in ("result", "defer")
@@ -304,13 +310,71 @@ def verify_form_preview(page: Page, extension: Path) -> None:
     assert_form_unchanged(page)
 
 
+def verify_page_overview(page: Page, extension: Path) -> None:
+    """在 Chromium 验证正文、表头、排除规则、Unicode 限制和登录识别。"""
+    function = (extension / "read-overview.mjs").read_text(encoding="utf-8").replace(
+        "export function collectPageOverview", "function collectPageOverview", 1,
+    )
+    collect = f"""(input) => {{
+      {function}
+      return collectPageOverview(input.url, {{
+        urlCharacters: 2048, titleCharacters: 240, textCharacters: 8000, tables: 10,
+        headersPerTable: 20, headerCharacters: 80, totalHeaderCharacters: 4000, ...input.limits,
+      }});
+    }}"""
+    assert page.evaluate(collect, {"url": page.url + "other"}) == {"error": "target_unavailable"}
+    assert page.evaluate(collect, {"url": page.url}) == {"error": "login_required"}
+    page.set_content("""
+      <title>示例概览</title><aside>非正文</aside>
+      <main>
+        <h1>今天的<strong>公告</strong></h1>
+        <p>滚动区域会显示提示<br>可以继续阅读。</p>
+        <p hidden>隐藏文字</p><p aria-hidden="true">无障碍隐藏文字</p>
+        <p style="opacity:0">透明文字</p>
+        <p style="position:absolute; clip:rect(0px, 0px, 0px, 0px)">裁剪文字</p>
+        <div style="height:0; overflow:hidden">折叠区域文字</div>
+        <details><summary>附录</summary><p>未展开的文字</p></details>
+        <div contenteditable>编辑区文字</div><div role="textbox">模拟控件文字</div>
+        <textarea>字段默认内容</textarea><button>控件文字</button>
+        <input type="password" value="隐藏密码" hidden>
+        <iframe srcdoc="<p>子页文字</p>"></iframe>
+        <table><thead><tr><th>产品</th><th hidden>隐藏表头</th><th>价格</th></tr></thead>
+          <tbody><tr><th>隐式行数据</th><td>单元数据</td></tr></tbody>
+        </table>
+        <div role="grid"><div role="row"><div role="columnheader">地区</div>
+          <div role="gridcell">不读取的记录</div></div></div>
+        <div data-sequence-read-table="隐藏列"><div data-sequence-read-row>标记表格行</div></div>
+      </main>
+    """)
+    result = page.evaluate(collect, {"url": page.url})
+    assert result == {"overview": {
+        "url": page.url, "title": "示例概览", "text": "今天的公告 滚动区域会显示提示 可以继续阅读。 附录",
+        "table_headers": [["产品", "价格"], ["地区"]], "truncated": False,
+    }}, result
+
+    page.set_content("<title>📘" + "页" * 240 + "</title><p>" + "😀" * 8001 + "</p>")
+    result = page.evaluate(collect, {"url": page.url})["overview"]
+    assert result["text"] == "😀" * 8000
+    assert result["title"] == "📘" + "页" * 239
+    assert result["truncated"] is True
+    columns = "".join("<th>" + "😀" * 81 + "</th>" for _ in range(21))
+    page.set_content(("<table><tr>" + columns + "</tr></table>") * 11)
+    result = page.evaluate(collect, {"url": page.url})["overview"]
+    assert result["table_headers"] == [["😀" * 80] * 20] * 2 + [["😀" * 80] * 10]
+    assert result["truncated"] is True
+    page.set_content("<table><tr><th>表头</th></tr></table>" * 11)
+    result = page.evaluate(collect, {"url": page.url})["overview"]
+    assert result["table_headers"] == [["表头"]] * 10
+    assert result["truncated"] is True
+
+
 BRIDGE_REQUEST = """({type, taskId, milliseconds}) => new Promise((resolve) => {
   const requestId = crypto.randomUUID();
   const onMessage = ({data}) => {
     if (data?.channel !== 'sequence-browser-bridge-response' || data.requestId !== requestId) return;
     clearTimeout(timeout);
     window.removeEventListener('message', onMessage);
-    resolve([data.autoEnabled, data.status]);
+    resolve(type === 'status' ? [data.autoEnabled, data.status, data.overviewSupported] : [data.autoEnabled, data.status]);
   };
   const timeout = setTimeout(() => {
     window.removeEventListener('message', onMessage);
@@ -329,7 +393,7 @@ def verify_automatic_access(
     sequence = context.new_page()
     sequence.goto(f"{origin}/visible.html")
     args = {"type": "status", "milliseconds": 3000}
-    assert sequence.evaluate(BRIDGE_REQUEST, args) == [False, "unavailable"]
+    assert sequence.evaluate(BRIDGE_REQUEST, args) == [False, "unavailable", True]
     controls = context.new_page()
     controls.goto(f"{extension_url}/popup.html")
     allow_button = controls.get_by_role("button", name="允许访问所有网站")
@@ -346,7 +410,7 @@ def verify_automatic_access(
     assert controls.evaluate(
         "chrome.scripting.getRegisteredContentScripts().then(s => s.map(x => [x.matches, x.allFrames]))",
     ) == [[[pattern], False]]
-    assert sequence.evaluate(BRIDGE_REQUEST, args) == [True, "ready"]
+    assert sequence.evaluate(BRIDGE_REQUEST, args) == [True, "ready", True]
 
     unrelated = context.new_page()
     unrelated.goto(f"{target_origin}/automatic.html?unrelated")
@@ -357,7 +421,7 @@ def verify_automatic_access(
     target_url = f"{target_origin}/automatic.html"
     assert len(context.pages) == before + 1
     assert server.requests[-2:] == [
-        ("/api/browser/device/tasks/auto-read/claim", {}),
+        ("/api/browser/device/tasks/auto-read/claim", OVERVIEW_OPT_IN),
         ("/api/browser/device/tasks/auto-read/result", {
             "title": "Sequence 浏览器扩展测试", "url": target_url, "columns": ["状态", "名称"],
             "rows": [["正常", "试点任务"]],
@@ -368,14 +432,24 @@ def verify_automatic_access(
     page = next(candidate for candidate in context.pages if candidate.url == target_url)
     assert_form_unchanged(page)
 
-    for task_id, reason in (("auto-redirect", "navigation"), ("auto-login", "page_not_ready")):
+    assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": "auto-overview"}) == [True, "done"]
+    path, overview = server.requests[-1]
+    assert path == "/api/browser/device/tasks/auto-overview/result"
+    assert overview["url"] == target_url
+    assert overview["table_headers"] == [["名称", "内部备注", "状态"]]
+    assert overview["text"].startswith("页面概览测试") and "试点任务" not in overview["text"]
+    assert overview["truncated"] is False
+
+    for task_id, reason in (
+        ("auto-redirect", "navigation"), ("auto-login", "page_not_ready"), ("auto-overview-login", "page_not_ready"),
+    ):
         assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": task_id}) == [True, "waiting"]
         assert server.requests[-2:] == [
-            (f"/api/browser/device/tasks/{task_id}/claim", {}),
+            (f"/api/browser/device/tasks/{task_id}/claim", OVERVIEW_OPT_IN),
             (f"/api/browser/device/tasks/{task_id}/defer", {"reason": reason}),
         ]
     assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": "auto-conflict"}) == [True, "waiting"]
-    assert server.requests[-1] == ("/api/browser/device/tasks/auto-conflict/claim", {})
+    assert server.requests[-1] == ("/api/browser/device/tasks/auto-conflict/claim", OVERVIEW_OPT_IN)
 
     sequence.evaluate(
         f"(args) => {{ window.pendingAutomaticRequest = ({BRIDGE_REQUEST})(args); }}",
@@ -384,7 +458,7 @@ def verify_automatic_access(
     deadline = monotonic() + 3
     while server.requests[-1][0] != "/api/browser/device/tasks/auto-revoked/claim" and monotonic() < deadline:
         sequence.wait_for_timeout(25)
-    assert server.requests[-1] == ("/api/browser/device/tasks/auto-revoked/claim", {})
+    assert server.requests[-1] == ("/api/browser/device/tasks/auto-revoked/claim", OVERVIEW_OPT_IN)
     before = len(context.pages)
     controls.get_by_role("button", name="关闭所有网站访问").click()
     expect(controls.locator("#status")).to_have_text("已关闭所有网站访问。")
@@ -495,7 +569,7 @@ def main() -> None:
                         invoke_browser_button(pid, ("Sequence 浏览器只读助手\n",), prefix=True)
                         action = ActionPopup(session, page, extension_url)
                         action.wait_for_status("设备已配对。")
-                        action.wait_for_tasks(2)
+                        action.wait_for_tasks(3)
                         actual_origins = action.evaluate(
                             "chrome.permissions.getAll().then(p => p.origins ?? [])"
                         )
@@ -504,10 +578,11 @@ def main() -> None:
                             assert not action.evaluate(
                                 f"chrome.permissions.contains({{origins:[{json.dumps(rejected_pattern)}]}})"
                             )
-                        assert server.requests[-1] == ("/api/browser/device/tasks", {"url": page.url})
+                        assert server.requests[-1] == ("/api/browser/device/tasks", {"url": page.url, **OVERVIEW_OPT_IN})
                         visible_tasks = action.evaluate("document.querySelector('#task-list').textContent")
                         assert target_origin in visible_tasks and "读取表格列" in visible_tasks
-                        assert "预览表单填写" in visible_tasks and "token=" not in visible_tasks
+                        assert "预览表单填写" in visible_tasks and "读取页面概览" in visible_tasks
+                        assert "token=" not in visible_tasks
                         action.evaluate("document.querySelector('#task-list button').click()")
                         assert not any(path.endswith("/result") for path, _ in server.requests)
 
@@ -531,7 +606,7 @@ def main() -> None:
                             "columns": ["状态", "名称"],
                             "rows": [["正常", "试点任务"]],
                         })
-                        action.wait_for_tasks(1)
+                        action.wait_for_tasks(2)
                         action.click("#task-list li:first-child button")
                         action.wait_for_status("表单填写预览已回传。")
                         assert server.requests[-1] == ("/api/browser/device/tasks/queued-preview/result", {
@@ -540,6 +615,20 @@ def main() -> None:
                             "fields": PREVIEW_FIELDS,
                         })
                         assert_form_unchanged(page)
+
+                        action.wait_for_tasks(1)
+                        action.click("#task-list li:first-child button")
+                        action.wait_for_status("请登录目标网站后手动执行。")
+                        assert server.requests[-1][0] == "/api/browser/device/tasks/queued-preview/result"
+                        page.add_style_tag(content='input[type="password"] { display: none }')
+                        action.click("#task-list li:first-child button")
+                        action.wait_for_status("页面概览已回传。")
+                        path, overview = server.requests[-1]
+                        assert path == "/api/browser/device/tasks/queued-overview/result"
+                        assert overview["url"] == page.url
+                        assert overview["table_headers"] == [["名称", "内部备注", "状态"]]
+                        assert overview["text"].startswith("页面概览测试") and "试点任务" not in overview["text"]
+                        assert overview["truncated"] is False
 
                         action.evaluate("document.querySelector('#columns').value = '状态,名称'")
                         action.click("#snapshot")
@@ -556,6 +645,7 @@ def main() -> None:
                             "native_pairing": True,
                             "connection_check": True,
                             "device_read_and_preview": True,
+                            "device_page_overview": True,
                             "rejects_changed_tab_url": True,
                             "active_tab_upload": True,
                             "automatic_host_permission_round_trip": True,
@@ -589,11 +679,13 @@ def main() -> None:
                         "truncated": False,
                     }, result
                     verify_form_preview(page, extension)
+                    verify_page_overview(page, extension)
                     print(json.dumps({
                         "chrome": browser.version,
                         "mv3_loaded": True,
                         "visible_dom_read": True,
                         "read_only_form_preview": True,
+                        "read_only_page_overview": True,
                     }))
                 finally:
                     context.close()

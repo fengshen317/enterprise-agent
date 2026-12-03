@@ -29,7 +29,7 @@ const statusLabels: Record<BrowserTask['status'], string> = {
 const pollIntervalMs = 3_000
 const modeNames: Record<BrowserMode, string> = { local: '本机扩展', cloud: '云端浏览器' }
 type Operation = 'refresh' | 'poll' | 'local' | 'retry-local' | 'cloud' | 'execute' | 'input'
-type LocalBridgeState = 'manual' | 'checking' | 'running' | 'waiting' | 'done'
+type LocalBridgeState = 'manual' | 'upgrade' | 'checking' | 'running' | 'waiting' | 'done'
 
 const task = ref<BrowserTask | null>(null)
 const session = ref<CloudBrowserSession | null>(null)
@@ -51,8 +51,10 @@ const sessionId = computed(() => canOperate.value && task.value?.status === 'wai
   ? task.value.cloud_session_id : null)
 const canChooseMode = computed(() => task.value?.status === 'choose_mode' || task.value?.status === 'waiting_device'
   || (task.value?.status === 'waiting_cloud' && !task.value.cloud_session_id))
-const title = computed(() => !task.value ? '浏览器任务'
-  : task.value.operation === 'read' ? '读取网页' : '填写网页表单')
+const operationTitles: Record<BrowserTask['operation'], string> = {
+  overview: '读取网页概览', read: '读取网页', fill_preview: '填写网页表单',
+}
+const title = computed(() => task.value ? operationTitles[task.value.operation] : '浏览器任务')
 const targetPage = computed(() => {
   try {
     const url = new URL(task.value?.url ?? '')
@@ -167,6 +169,10 @@ async function runLocalBridge(): Promise<void> {
   localBridgeState.value = 'checking'
   const extension = await requestBrowserBridge({ type: 'status' }, signal)
   if (!stillPending()) return
+  if (task.value?.operation === 'overview' && !extension?.overviewSupported) {
+    localBridgeState.value = 'upgrade'
+    return
+  }
   if (extension?.status !== 'ready' || !extension.autoEnabled || !task.value?.local_enabled || busy.value === 'cloud') {
     localBridgeState.value = 'manual'
     return
@@ -312,6 +318,12 @@ onBeforeUnmount(() => { alive = false })
             : localBridgeState === 'running' ? '本机扩展正在执行…' : '正在同步执行结果…' }}
         </p>
         <p
+          v-else-if="localBridgeState === 'upgrade'"
+          class="browser-task__hint"
+        >
+          页面概览需要序列浏览器扩展 0.4.0 或更新版本。安装或更新后刷新此对话。
+        </p>
+        <p
           v-else-if="localBridgeState === 'manual'"
           class="browser-task__hint"
         >
@@ -427,6 +439,28 @@ onBeforeUnmount(() => { alive = false })
             </div>
           </dl>
         </section>
+        <section
+          v-else-if="task.result && 'table_headers' in task.result"
+          class="browser-task__preview"
+          aria-label="网页概览"
+        >
+          <strong>{{ task.result.title || '网页概览' }}</strong>
+          <ul
+            v-if="task.result.table_headers.length"
+            aria-label="检测到的表头"
+          >
+            <li
+              v-for="(headings, index) in task.result.table_headers"
+              :key="index"
+            >
+              {{ headings.join(' · ') }}
+            </li>
+          </ul>
+          <details v-if="task.result.text">
+            <summary>查看页面正文{{ task.result.truncated ? '（部分）' : '' }}</summary>
+            <p>{{ task.result.text }}</p>
+          </details>
+        </section>
         <button
           v-if="pending"
           class="browser-task__primary"
@@ -491,6 +525,9 @@ onBeforeUnmount(() => { alive = false })
     border: 1px solid $line;
     border-radius: $control-radius;
     background: $surface;
+    ul { margin: 6px 0; padding-inline-start: 18px; }
+    details { margin-top: 6px; }
+    details p { max-height: 18rem; overflow: auto; white-space: pre-wrap; }
     dl { margin: 6px 0 0; }
     dl > div { display: grid; grid-template-columns: minmax(6ch, 1fr) 2fr; gap: 8px; padding: 6px 0; border-top: 1px solid $line; }
     dt { color: $muted; }

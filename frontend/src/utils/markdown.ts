@@ -1,5 +1,5 @@
 import DOMPurify from 'dompurify'
-import { marked } from 'marked'
+import { marked, Renderer } from 'marked'
 
 // 模型回答可能包含原始 HTML；统一先转 Markdown，再用白名单清洗。
 const FORBID_TAGS = [
@@ -42,9 +42,26 @@ function escapeHtml(value: string): string {
   })
 }
 
-export function renderMarkdown(source: string): string {
+const chineseLinkSuffix = /(?<=[A-Za-z0-9_~%])(?:(?:这(?:个|一)?|该|的)(?:网站|网页|页面|网址|链接|地址)|(?:请(?:帮我)?|帮我|麻烦(?:你)?|能(?:不能)?|可以)?(?:看看|查看|看一下|读取|抓取|提取|分析|总结|浏览|打开|获取|访问))[\u3400-\u9fff]*$/u
+
+// 只调整问答中 GFM 识别的裸链接，保留显式 Markdown 链接中的 Unicode 地址。
+const userMessageRenderer = new Renderer()
+const renderLink = userMessageRenderer.link.bind(userMessageRenderer)
+userMessageRenderer.link = token => {
+  if (!('autolink' in token) || token.raw !== token.href || !/^https?:\/\//iu.test(token.href)) {
+    return renderLink(token)
+  }
+  const suffix = chineseLinkSuffix.exec(token.href)
+  if (!suffix) return renderLink(token)
+  const href = token.href.slice(0, suffix.index)
+  return renderLink({ ...token, href, text: href, tokens: [{ type: 'text', raw: href, text: href }] }) + escapeHtml(suffix[0])
+}
+
+export function renderMarkdown(source: string, userMessage = false): string {
   try {
-    const html = marked.parse(source, { async: false, gfm: true, breaks: true }) as string
+    const html = marked.parse(source, {
+      async: false, gfm: true, breaks: true, ...(userMessage ? { renderer: userMessageRenderer } : {}),
+    }) as string
     return String(DOMPurify.sanitize(html, { USE_PROFILES: { html: true }, FORBID_TAGS, FORBID_ATTR }))
   } catch {
     // 极端情况下退化为纯文本，保证消息仍然可读且不注入 HTML。

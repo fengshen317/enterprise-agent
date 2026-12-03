@@ -1,8 +1,8 @@
 import { readActiveTable } from './read-table.mjs'
-import { previewActiveForm } from './preview-form.mjs'
+import { resolveDeviceTaskReader } from './device-task.mjs'
 import {
   AUTO_ACCESS_ORIGINS, AUTO_ACCESS_STATUS_KEY, DEVICE_TASKS_PATH, PAIRING_STATUS_KEY,
-  PREVIEW_LIMITS, SNAPSHOT_LIMITS, SNAPSHOT_PATH, STORAGE_KEY, PilotError, parseColumns, parseDeviceTasks,
+  SNAPSHOT_LIMITS, SNAPSHOT_PATH, STORAGE_KEY, PilotError, parseColumns, parseDeviceTasks,
   parseServer, postJson,
 } from './settings.mjs'
 
@@ -101,7 +101,7 @@ async function executeInPage(tab, func, args) {
 
 async function verifyTaskPage(expected) {
   const tab = await getActiveHttpTab()
-  if (tab.id !== expected.id || tab.url !== expected.url) {
+  if (tab.id !== expected.id || tab.url !== expected.url || (tab.pendingUrl && tab.pendingUrl !== expected.url)) {
     throw new PilotError('当前页面已切换，请在目标页面重新打开扩展。')
   }
   return tab
@@ -117,9 +117,13 @@ function renderTasks() {
     const source = document.createElement('p')
     source.textContent = url.origin + url.pathname
     const operation = document.createElement('p')
-    operation.textContent = task.operation === 'read'
-      ? `读取表格列：${task.columns.join('、')}`
-      : `预览表单填写：${task.fields.map(({ label }) => label).join('、')}`
+    if (task.operation === 'read') {
+      operation.textContent = `读取表格列：${task.columns.join('、')}`
+    } else if (task.operation === 'overview') {
+      operation.textContent = '读取页面概览'
+    } else {
+      operation.textContent = `预览表单填写：${task.fields.map(({ label }) => label).join('、')}`
+    }
     const button = document.createElement('button')
     button.type = 'button'
     button.textContent = '执行问答任务'
@@ -148,7 +152,7 @@ async function loadTasks() {
     if (url.username || url.password || tab.url.length > SNAPSHOT_LIMITS.urlCharacters) {
       throw new PilotError('当前页面地址无法用于查询问答任务。')
     }
-    const payload = await postJson(target, DEVICE_TASKS_PATH, { url: tab.url }, target.token)
+    const payload = await postJson(target, DEVICE_TASKS_PATH, { url: tab.url, overview_supported: true }, target.token)
     const nextTasks = parseDeviceTasks(payload, tab.url)
     const currentTab = await verifyTaskPage(tab)
     if (target !== pairing) return
@@ -171,13 +175,24 @@ async function executeTask(task) {
   try {
     await requireServicePermission(target)
     const tab = await verifyTaskPage(expected)
-    const read = task.operation === 'read'
-    status.textContent = read ? '正在读取问答指定列。' : '正在校验拟填写的字段。'
-    const result = read
-      ? await executeInPage(tab, readActiveTable, [task.columns, SNAPSHOT_LIMITS])
-      : await executeInPage(tab, previewActiveForm, [task.fields, PREVIEW_LIMITS])
-    const pageData = read ? result?.snapshot : result?.preview
-    if (!pageData) throw new PilotError(result?.error ?? '当前页面未返回问答任务结果。')
+    const { func, args, resultKey } = resolveDeviceTaskReader(task)
+    const processingText = {
+      snapshot: '正在读取问答指定列。',
+      overview: '正在读取页面概览。',
+      preview: '正在校验拟填写的字段。',
+    }
+    status.textContent = processingText[resultKey]
+    const result = await executeInPage(tab, func, args)
+    const pageData = result?.[resultKey]
+    if (!pageData) {
+      const overviewErrors = {
+        target_unavailable: '当前页面已切换，请在目标页面重新打开扩展。',
+        login_required: '请登录目标网站后手动执行。',
+        overview_url_limit: '页面地址超出概览长度限制。',
+      }
+      const error = resultKey === 'overview' ? overviewErrors[result?.error] : result?.error
+      throw new PilotError(error ?? '当前页面未返回问答任务结果。')
+    }
     await verifyTaskPage(expected)
     if (target !== pairing) throw new PilotError('配对设备已更换，请重新查询问答任务。')
 
@@ -189,8 +204,14 @@ async function executeTask(task) {
       taskMessage.textContent = tasks.length ? '' : '当前页面没有待执行的问答任务。'
       renderTasks()
     }
-    const truncated = result?.truncated ? '（达到读取上限）' : ''
-    status.textContent = read ? `已回传 ${pageData.rows.length} 行${truncated}。` : '表单填写预览已回传。'
+    const truncated = (result.truncated || pageData.truncated) ? '（达到读取上限）' : ''
+    if (resultKey === 'snapshot') {
+      status.textContent = `已回传 ${pageData.rows.length} 行${truncated}。`
+    } else if (resultKey === 'overview') {
+      status.textContent = `页面概览已回传${truncated}。`
+    } else {
+      status.textContent = '表单填写预览已回传。'
+    }
   } catch (error) {
     showError(error)
   } finally {

@@ -1,9 +1,22 @@
 import { previewActiveForm } from './preview-form.mjs'
+import { collectPageOverview } from './read-overview.mjs'
 import { readActiveTable } from './read-table.mjs'
-import { DEVICE_TASKS_PATH, PREVIEW_LIMITS, SNAPSHOT_LIMITS, parseDeviceTasks, postJson } from './settings.mjs'
+import {
+  DEVICE_TASKS_PATH, OVERVIEW_LIMITS, PREVIEW_LIMITS, SNAPSHOT_LIMITS, parseDeviceTasks, postJson,
+} from './settings.mjs'
 
 const PAGE_TIMEOUT_MS = 12_000
 const PAGE_CHECK_INTERVAL_MS = 150
+
+export function resolveDeviceTaskReader(task, automatic = false) {
+  if (task.operation === 'read') {
+    return { func: readActiveTable, args: [task.columns, SNAPSHOT_LIMITS, automatic], resultKey: 'snapshot' }
+  }
+  if (task.operation === 'overview') {
+    return { func: collectPageOverview, args: [OVERVIEW_LIMITS], resultKey: 'overview' }
+  }
+  return { func: previewActiveForm, args: [task.fields, PREVIEW_LIMITS, automatic], resultKey: 'preview' }
+}
 
 function parseTaskTarget(task, taskId) {
   if (task?.id !== taskId || typeof task.url !== 'string' || task.url.length > SNAPSHOT_LIMITS.urlCharacters
@@ -54,7 +67,7 @@ export async function runDeviceTask(pairing, taskId, source, canRun, signal) {
   let task
   try {
     // 等待领取回执后再打开页面，停用期间已领取的任务仍可释放给手工流程。
-    task = await postJson(pairing, `${path}/claim`, {}, pairing.token)
+    task = await postJson(pairing, `${path}/claim`, { overview_supported: true }, pairing.token)
   } catch (error) {
     return error?.status === 409 ? 'waiting' : 'unavailable'
   }
@@ -77,16 +90,16 @@ export async function runDeviceTask(pairing, taskId, source, canRun, signal) {
     if (page !== 'ready') return defer(page)
     if (!await canRun()) return defer()
 
-    const read = task.operation === 'read'
+    const { func, args, resultKey } = resolveDeviceTaskReader(task, true)
     const [injected] = await chrome.scripting.executeScript({
       target: { tabId, frameIds: [0] },
       world: 'ISOLATED',
-      func: read ? readActiveTable : previewActiveForm,
-      args: [url.href, read ? task.columns : task.fields, read ? SNAPSHOT_LIMITS : PREVIEW_LIMITS, true],
+      func,
+      args: [url.href, ...args],
     })
     const current = await chrome.tabs.get(tabId)
     if (!hasExpectedPage(current, url.href) || current.status !== 'complete') return defer('navigation')
-    const result = read ? injected?.result?.snapshot : injected?.result?.preview
+    const result = injected?.result?.[resultKey]
     if (!result || !await canRun()) return defer()
 
     // Chromium 的规范化地址用于页面复核，服务端回执使用服务端签发的地址绑定任务。

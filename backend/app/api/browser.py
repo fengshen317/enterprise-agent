@@ -18,6 +18,7 @@ from app.schemas.browser import (
     BrowserSnapshot,
 )
 from app.schemas.browser_task import (
+    BrowserDeviceCapability,
     BrowserDeviceTarget,
     BrowserDeviceTask,
     BrowserDeviceView,
@@ -93,7 +94,9 @@ async def device_tasks(
     body: BrowserDeviceTarget, request: Request, response: Response, authorization: DeviceAuthorization = "",
 ) -> list[BrowserDeviceTask]:
     """只向目标标签页交付已选择本机执行的任务。"""
-    return await BrowserTaskService(service(request, response)).device_tasks(_device_token(authorization), body.url)
+    return await BrowserTaskService(service(request, response)).device_tasks(
+        _device_token(authorization), body.url, overview_supported=body.overview_supported,
+    )
 
 
 @router.post("/device/tasks/{task_id}/result")
@@ -109,9 +112,12 @@ async def device_result(
 @router.post("/device/tasks/{task_id}/claim")
 async def claim_device_task(
     task_id: UUID, request: Request, response: Response, authorization: DeviceAuthorization = "",
+    body: BrowserDeviceCapability | None = None,
 ) -> BrowserDeviceTask:
     """把本机问答任务交给已获用户许可的一次扩展执行。"""
-    return await BrowserTaskService(service(request, response)).claim_device_task(_device_token(authorization), task_id)
+    return await BrowserTaskService(service(request, response)).claim_device_task(
+        _device_token(authorization), task_id, overview_supported=body.overview_supported if body else False,
+    )
 
 
 @router.post("/device/tasks/{task_id}/defer")

@@ -22,6 +22,15 @@ export const PREVIEW_LIMITS = Object.freeze({
   valueCharacters: 500,
   titleCharacters: SNAPSHOT_LIMITS.titleCharacters,
 })
+export const OVERVIEW_LIMITS = Object.freeze({
+  urlCharacters: SNAPSHOT_LIMITS.urlCharacters,
+  titleCharacters: SNAPSHOT_LIMITS.titleCharacters,
+  textCharacters: 8_000,
+  tables: 10,
+  headersPerTable: SNAPSHOT_LIMITS.columns,
+  headerCharacters: SNAPSHOT_LIMITS.columnCharacters,
+  totalHeaderCharacters: 4_000,
+})
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 const REQUEST_TIMEOUT_MS = 15_000
@@ -89,6 +98,10 @@ export function parseDeviceTasks(payload, expectedUrl) {
     ids.add(task.id)
     if (task.operation === 'read') {
       validateColumns(task.columns)
+      continue
+    }
+    if (task.operation === 'overview' && Array.isArray(task.columns) && task.columns.length === 0
+      && Array.isArray(task.fields) && task.fields.length === 0) {
       continue
     }
     if (task.operation !== 'fill_preview' || !Array.isArray(task.fields) || !task.fields.length

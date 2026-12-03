@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
+import { resolveDeviceTaskReader } from '../device-task.mjs'
+import { collectPageOverview } from '../read-overview.mjs'
 import { readActiveTable } from '../read-table.mjs'
-import { SNAPSHOT_LIMITS, parseColumns, parseDeviceTasks, parseServer, postJson } from '../settings.mjs'
+import { OVERVIEW_LIMITS, SNAPSHOT_LIMITS, parseColumns, parseDeviceTasks, parseServer, postJson } from '../settings.mjs'
 
 const page = 'https://name:secret@example.com/items?access_token=secret#account'
 
@@ -104,7 +106,7 @@ function read(columns, tables, { expected = page, limits = SNAPSHOT_LIMITS } = {
 test('manifest 仅声明临时标签页、脚本和扩展存储权限', async () => {
   const manifest = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url), 'utf8'))
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '0.3.0')
+  assert.equal(manifest.version, '0.4.0')
   assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'storage'])
   assert.deepEqual(manifest.optional_host_permissions, [
     'http://*/*', 'https://*/*',
@@ -144,7 +146,8 @@ test('问答任务必须绑定完整页面地址，并通过操作和数据验�
   const preview = { id: 'task-2', url, operation: 'fill_preview', columns: [], fields: [
     { label: '名称', value: '试点任务' }, { label: '备注', value: '' },
   ] }
-  assert.deepEqual(parseDeviceTasks([read, preview], url), [read, preview])
+  const overview = { id: 'task-3', url, operation: 'overview', columns: [], fields: [] }
+  assert.deepEqual(parseDeviceTasks([read, preview, overview], url), [read, preview, overview])
   assert.deepEqual(parseDeviceTasks([], url), [])
   for (const task of [
     { ...read, url: 'https://example.com/items?section=one#other' },
@@ -153,8 +156,18 @@ test('问答任务必须绑定完整页面地址，并通过操作和数据验�
     { ...read, columns: ['状态', '状态'] },
     { ...read, operation: 'submit' },
     { ...preview, fields: [{ label: '备注', value: '字'.repeat(501) }] },
+    { ...overview, columns: ['状态'] },
+    { ...overview, fields: preview.fields },
+    { ...overview, fields: undefined },
   ]) assert.throws(() => parseDeviceTasks([task], url))
   assert.throws(() => parseDeviceTasks([read, read], url))
+})
+
+test('自动执行与弹窗执行使用同一个受限的页面概览读取器', () => {
+  const expected = { func: collectPageOverview, args: [OVERVIEW_LIMITS], resultKey: 'overview' }
+  const task = { operation: 'overview', columns: [], fields: [] }
+  assert.deepEqual(resolveDeviceTaskReader(task, true), expected)
+  assert.deepEqual(resolveDeviceTaskReader(task), expected)
 })
 
 test('配对与上传不会发送浏览器凭据或跟随重定向', async (context) => {

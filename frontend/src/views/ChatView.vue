@@ -642,6 +642,7 @@ onBeforeUnmount(() => {
             <template v-if="message.role === 'user'">
               <MarkdownBody
                 class="chat__body"
+                user-message
                 :content="message.content"
               />
               <small

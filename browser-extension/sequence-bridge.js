@@ -26,6 +26,7 @@
       requestId: request.requestId,
       autoEnabled,
       status,
+      ...(request.type === 'status' ? { overviewSupported: true } : {}),
     }, origin)
   })
 })()

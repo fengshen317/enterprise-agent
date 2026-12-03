@@ -7,6 +7,7 @@ type BrowserBridgeRequest = { type: 'status' } | { type: 'run'; taskId: string }
 
 export interface BrowserBridgeResponse {
   autoEnabled: boolean
+  overviewSupported?: boolean
   status: 'ready' | 'done' | 'waiting' | 'unavailable'
 }
 
@@ -36,7 +37,7 @@ export function requestBrowserBridge(
       const data = event.data as Record<string, unknown>
       if (data.channel !== responseChannel || data.requestId !== requestId || typeof data.autoEnabled !== 'boolean'
         || (data.status !== 'ready' && data.status !== 'done' && data.status !== 'waiting' && data.status !== 'unavailable')) return
-      finish({ autoEnabled: data.autoEnabled, status: data.status })
+      finish({ autoEnabled: data.autoEnabled, status: data.status, overviewSupported: data.overviewSupported === true })
     }
 
     const timer = window.setTimeout(abort, request.type === 'status' ? statusTimeoutMs : executionTimeoutMs)

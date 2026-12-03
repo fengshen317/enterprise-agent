@@ -26,6 +26,14 @@ export interface BrowserTablePreview {
   rows: string[][]
 }
 
+export interface BrowserPageOverview {
+  url: string
+  title: string
+  text: string
+  table_headers: string[][]
+  truncated: boolean
+}
+
 export interface BrowserFillPreview {
   url: string
   title: string
@@ -43,11 +51,11 @@ export type BrowserMode = 'local' | 'cloud'
 export interface BrowserTask extends BrowserCapabilities {
   id: string
   url: string
-  operation: 'read' | 'fill_preview'
+  operation: 'overview' | 'read' | 'fill_preview'
   mode: BrowserMode | null
   status: 'choose_mode' | 'waiting_device' | 'waiting_cloud' | 'completed' | 'cancelled'
   cloud_session_id: string | null
-  result: BrowserTablePreview | BrowserFillPreview | null
+  result: BrowserTablePreview | BrowserFillPreview | BrowserPageOverview | null
   message?: string | null
 }
 
@@ -109,17 +117,27 @@ function parseFillPreview(value: unknown): BrowserFillPreview {
   return { url: value.url, title: value.title, fields }
 }
 
+function parseOverview(value: unknown): BrowserPageOverview {
+  if (!record(value) || typeof value.url !== 'string' || typeof value.title !== 'string'
+    || typeof value.text !== 'string' || typeof value.truncated !== 'boolean'
+    || !Array.isArray(value.table_headers) || !value.table_headers.every(strings)) return invalid()
+  return {
+    url: value.url, title: value.title, text: value.text,
+    table_headers: value.table_headers, truncated: value.truncated,
+  }
+}
+
 function parseTask(value: unknown, id: string): BrowserTask {
   if (!record(value) || value.id !== id || typeof value.url !== 'string'
-    || (value.operation !== 'read' && value.operation !== 'fill_preview')
+    || (value.operation !== 'read' && value.operation !== 'fill_preview' && value.operation !== 'overview')
     || (value.mode !== null && value.mode !== 'local' && value.mode !== 'cloud')
     || (value.status !== 'choose_mode' && value.status !== 'waiting_device' && value.status !== 'waiting_cloud'
       && value.status !== 'completed' && value.status !== 'cancelled')
     || (value.cloud_session_id !== null && typeof value.cloud_session_id !== 'string')
     || !(value.message == null || typeof value.message === 'string')
     || typeof value.local_enabled !== 'boolean' || typeof value.cloud_enabled !== 'boolean') return invalid()
-  const result = value.result == null ? null
-    : value.operation === 'read' ? parseTablePreview(value.result) : parseFillPreview(value.result)
+  const parse = { overview: parseOverview, read: parseTablePreview, fill_preview: parseFillPreview }
+  const result = value.result == null ? null : parse[value.operation](value.result)
   return {
     id, url: value.url, operation: value.operation, mode: value.mode, status: value.status,
     cloud_session_id: value.cloud_session_id, result, local_enabled: value.local_enabled, cloud_enabled: value.cloud_enabled,
