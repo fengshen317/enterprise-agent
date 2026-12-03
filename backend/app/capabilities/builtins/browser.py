@@ -53,7 +53,7 @@ async def _start_task(context: ToolContext, arguments: BaseModel) -> object:
     task = await service.create(context.scope, context.conversation_id, context.run_id, arguments)
     question = {
         "choose_mode": "你想在哪个浏览器执行这次任务？",
-        "waiting_device": "请在目标网页打开序列扩展，执行这次问答任务。",
+        "waiting_device": "正在等待本机浏览器执行任务。",
         "waiting_cloud": "请查看远端浏览器任务，完成登录后继续。",
         "completed": "浏览器任务已完成，正在继续原问题。",
         "cancelled": "浏览器任务已取消。",

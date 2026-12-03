@@ -63,7 +63,10 @@ beforeEach(() => {
   vi.mocked(api.getConnectorAuthStatus).mockResolvedValue(pending)
   vi.mocked(api.testConnector).mockResolvedValue({ ...health, status: 'connected', tool_count: 1, message: '健康' })
 })
-afterEach(() => { vi.useRealTimers() })
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
 
 it('全局持续展示已启用连接器提醒，管理员入口携带连接器参数', async () => {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }, { path: '/admin/plugins', component: { template: '<div />' } }] })
@@ -155,6 +158,19 @@ it('连接器页通过提醒参数打开对应抽屉并显示健康时间', asyn
 
 it('内置浏览器显示安装与配对步骤，并只展示当前工作空间的设备', async () => {
   signIn('member')
+  let extensionGranted = false
+  vi.spyOn(window, 'postMessage').mockImplementation((message: { requestId: string }) => {
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin,
+      source: window,
+      data: {
+        channel: 'sequence-browser-bridge-response',
+        requestId: message.requestId,
+        autoEnabled: extensionGranted,
+        status: extensionGranted ? 'ready' : 'unavailable',
+      },
+    }))
+  })
   vi.mocked(getBrowserCapabilities).mockResolvedValue({ local_enabled: true, cloud_enabled: true })
   vi.mocked(listBrowserDevices).mockResolvedValueOnce([]).mockResolvedValueOnce([
     { id: 'device', name: 'Chrome 测试设备', expires_at: '2099-01-01T00:00:00Z' },
@@ -172,6 +188,12 @@ it('内置浏览器显示安装与配对步骤，并只展示当前工作空间�
   expect(dialog.get('a[download]').attributes('href')).toBe('/downloads/sequence-browser-extension.zip')
   expect(dialog.text()).toContain(window.location.origin)
   expect(dialog.text()).toContain('edge://extensions')
+  expect(dialog.text()).toContain('在扩展中点击「允许访问所有网站」（一次）')
+  expect(dialog.text()).toContain('当前浏览器 · 自动执行未启用')
+  extensionGranted = true
+  await dialog.findAll('button').find(button => button.text() === '检查扩展')!.trigger('click')
+  await flushPromises()
+  expect(dialog.text()).toContain('当前浏览器 · 已开启自动执行')
   await dialog.findAll('button').find(button => button.text() === '生成配对码')!.trigger('click')
   await flushPromises()
   expect(dialog.text()).toContain('SINGLE-USE')

@@ -1,5 +1,5 @@
 // executeScript 会序列化函数，所有 DOM 逻辑都必须保留在函数体内。
-export function readActiveTable(expectedUrl, columns, limits) {
+export function readActiveTable(expectedUrl, columns, limits, automatic = false) {
   if (location.href !== expectedUrl) {
     return { error: '当前页面已切换，请在要读取的页面重新打开扩展。' }
   }
@@ -42,6 +42,12 @@ export function readActiveTable(expectedUrl, columns, limits) {
       && (!parent || isVisible(parent))
     visibility.set(element, shown)
     return shown
+  }
+
+  // 同一地址也可能呈现登录页，自动任务遇到可见密码控件时等待手工操作。
+  if (automatic && [...document.querySelectorAll('input[type="password"]')]
+    .some((input) => isVisible(input) && input.getClientRects().length)) {
+    return { error: '请登录目标网站后手动执行。' }
   }
 
   function visibleText(element, maxCharacters, table, marked) {

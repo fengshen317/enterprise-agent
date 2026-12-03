@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { executeBrowserTask, getBrowserTask, getCloudBrowserFrame, listBrowserDevices, setBrowserTaskMode } from './browser'
+import {
+  executeBrowserTask, getBrowserTask, getCloudBrowserFrame, listBrowserDevices, retryLocalBrowserTask, setBrowserTaskMode,
+} from './browser'
 import { setSecurityContext } from './client'
 import { getSessionSlot } from './sessionSlot'
 
@@ -22,6 +24,7 @@ it('浏览器任务请求编码编号，并校验执行状态与设备数据', a
     .mockResolvedValueOnce(Response.json(waiting))
     .mockResolvedValueOnce(Response.json(completed))
     .mockResolvedValueOnce(Response.json(devices))
+    .mockResolvedValueOnce(Response.json(waiting))
     .mockResolvedValueOnce(Response.json({ ...waiting, id: 'other' }))
   vi.stubGlobal('fetch', fetcher)
   const taskPath = '/api/browser/tasks/task%2Fid'
@@ -29,11 +32,13 @@ it('浏览器任务请求编码编号，并校验执行状态与设备数据', a
   await setBrowserTaskMode(waiting.id, 'cloud')
   expect(await executeBrowserTask(waiting.id)).toEqual(completed)
   expect(await listBrowserDevices()).toEqual(devices)
+  expect(await retryLocalBrowserTask(waiting.id)).toEqual({ ...waiting, result: null })
   expect(fetcher.mock.calls.map(call => call[0])).toEqual([
-    taskPath, taskPath + '/mode', taskPath + '/execute', '/api/browser/devices',
+    taskPath, taskPath + '/mode', taskPath + '/execute', '/api/browser/devices', taskPath + '/retry-local',
   ])
   expect(fetcher.mock.calls[1]?.[1]).toMatchObject({ method: 'POST', body: '{"mode":"cloud"}' })
   expect(fetcher.mock.calls[2]?.[1]).toMatchObject({ method: 'POST', body: '{}' })
+  expect(fetcher.mock.calls[4]?.[1]).toMatchObject({ method: 'POST', body: '{}' })
   await expect(getBrowserTask(waiting.id)).rejects.toMatchObject({ status: 502 })
 })
 

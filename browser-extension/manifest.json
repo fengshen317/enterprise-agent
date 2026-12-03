@@ -1,15 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Sequence 浏览器只读助手",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minimum_chrome_version": "116",
   "description": "向已配对的 Sequence 回传指定表格列，或校验当前页面的表单填写预览。",
   "permissions": ["activeTab", "scripting", "storage"],
   "optional_host_permissions": [
-    "https://*/*",
-    "http://localhost/*",
-    "http://127.0.0.1/*",
-    "http://[::1]/*"
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "pairing-worker.mjs",

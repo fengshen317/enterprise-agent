@@ -21,6 +21,7 @@ from app.schemas.browser_task import (
     BrowserDeviceTarget,
     BrowserDeviceTask,
     BrowserDeviceView,
+    BrowserTaskDefer,
     BrowserTaskModeIn,
     BrowserTaskResult,
     BrowserTaskView,
@@ -105,6 +106,25 @@ async def device_result(
     return await tasks.save_device_result(_device_token(authorization), task_id, body)
 
 
+@router.post("/device/tasks/{task_id}/claim")
+async def claim_device_task(
+    task_id: UUID, request: Request, response: Response, authorization: DeviceAuthorization = "",
+) -> BrowserDeviceTask:
+    """把本机问答任务交给已获用户许可的一次扩展执行。"""
+    return await BrowserTaskService(service(request, response)).claim_device_task(_device_token(authorization), task_id)
+
+
+@router.post("/device/tasks/{task_id}/defer")
+async def defer_device_task(
+    task_id: UUID, body: BrowserTaskDefer, request: Request, response: Response,
+    authorization: DeviceAuthorization = "",
+) -> BrowserTaskView:
+    """在任务卡提示用户处理登录或核对页面后继续。"""
+    return await BrowserTaskService(service(request, response)).defer_device_task(
+        _device_token(authorization), task_id, body,
+    )
+
+
 @router.get("/tasks/{task_id}")
 async def get_task(
     task_id: UUID, request: Request, response: Response, scope: ScopeDependency,
@@ -127,6 +147,14 @@ async def execute_task(
 ) -> BrowserTaskView:
     """从登过录的远端会话继续读取或核对拟填数据。"""
     return await BrowserTaskService(service(request, response)).execute_cloud(scope, task_id)
+
+
+@router.post("/tasks/{task_id}/retry-local")
+async def retry_local_task(
+    task_id: UUID, request: Request, response: Response, scope: ScopeDependency,
+) -> BrowserTaskView:
+    """用户完成登录或核对页面后，允许扩展重新领取任务。"""
+    return await BrowserTaskService(service(request, response)).retry_device_task(scope, task_id)
 
 
 @router.get("/local")

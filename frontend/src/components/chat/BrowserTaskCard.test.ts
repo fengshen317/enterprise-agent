@@ -1,0 +1,156 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { getBrowserTask, retryLocalBrowserTask, type BrowserTask } from '../../api/browser'
+import BrowserTaskCard from './BrowserTaskCard.vue'
+
+vi.mock('../../api/browser', () => ({ getBrowserTask: vi.fn(), retryLocalBrowserTask: vi.fn() }))
+
+const taskId = 'f05c2c8b-321c-4b1c-97ab-b8a1ff83b648'
+const waiting: BrowserTask = {
+  id: taskId, url: 'https://example.test/table', operation: 'read', mode: 'local',
+  status: 'waiting_device', cloud_session_id: null, result: null, local_enabled: true, cloud_enabled: true,
+}
+
+interface BridgeMessage {
+  channel: string
+  type: 'status' | 'run'
+  requestId: string
+  taskId?: string
+}
+
+function reply(
+  requestId: string,
+  status: string,
+  autoEnabled = true,
+  options: Pick<MessageEventInit, 'origin' | 'source'> = {},
+): void {
+  window.dispatchEvent(new MessageEvent('message', {
+    origin: window.location.origin,
+    source: window,
+    ...options,
+    data: { channel: 'sequence-browser-bridge-response', requestId, status, autoEnabled },
+  }))
+}
+
+function mountCard() {
+  return mount(BrowserTaskCard, {
+    props: { taskId, questionId: 'question', pending: true },
+    global: { stubs: ['RouterLink'] },
+  })
+}
+
+beforeEach(() => {
+  vi.mocked(getBrowserTask).mockReset().mockResolvedValue(waiting)
+  vi.mocked(retryLocalBrowserTask).mockReset().mockResolvedValue(waiting)
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
+
+it('已一次授权时自动交接当前任务，并按服务端回执续答', async () => {
+  const completed: BrowserTask = { ...waiting, status: 'completed' }
+  vi.mocked(getBrowserTask).mockResolvedValueOnce(waiting).mockResolvedValue(completed)
+  const post = vi.spyOn(window, 'postMessage').mockImplementation((message: BridgeMessage) => {
+    reply(message.requestId, message.type === 'status' ? 'ready' : 'done')
+  })
+  const wrapper = mountCard()
+  await flushPromises()
+
+  const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+  expect(post.mock.calls).toEqual([
+    [{ channel: 'sequence-browser-bridge', type: 'status', requestId: expect.stringMatching(uuidV4) }, window.location.origin],
+    [{ channel: 'sequence-browser-bridge', type: 'run', requestId: expect.stringMatching(uuidV4), taskId }, window.location.origin],
+  ])
+  expect(post.mock.calls[0]?.[0].requestId).not.toBe(post.mock.calls[1]?.[0].requestId)
+  expect(getBrowserTask).toHaveBeenCalledTimes(2)
+  expect(wrapper.emitted('answer')).toEqual([[
+    { question_id: 'question', selected_options: [], text: '已完成浏览器任务' },
+  ]])
+  wrapper.unmount()
+})
+
+it('扩展未授权时保留手动入口，且不发送任务编号', async () => {
+  const post = vi.spyOn(window, 'postMessage').mockImplementation((message: BridgeMessage) => {
+    reply(message.requestId, 'unavailable', false)
+  })
+  const wrapper = mountCard()
+  await flushPromises()
+
+  expect(post).toHaveBeenCalledOnce()
+  expect(post.mock.calls[0]?.[0]).not.toHaveProperty('taskId')
+  expect(wrapper.text()).toContain('再点击扩展图标执行本任务')
+  expect(wrapper.get('a[href="https://example.test/table"]').text()).toContain('打开目标网页')
+  wrapper.unmount()
+})
+
+it('旧浏览器缺少桥接回复时仍可打开目标页并手动执行', async () => {
+  vi.useFakeTimers()
+  const post = vi.spyOn(window, 'postMessage').mockImplementation(() => {})
+  const wrapper = mountCard()
+  await Promise.resolve()
+  await vi.advanceTimersByTimeAsync(1_000)
+
+  expect(post).toHaveBeenCalledOnce()
+  expect(wrapper.text()).toContain('再点击扩展图标执行本任务')
+  expect(wrapper.findAll('button').some(button => button.text() === '刷新状态')).toBe(true)
+  wrapper.unmount()
+})
+
+it('忽略其他页面或请求的答复，停用卡片后也不交接', async () => {
+  const post = vi.spyOn(window, 'postMessage').mockImplementation(() => {})
+  const wrapper = mountCard()
+  await flushPromises()
+  const requestId = post.mock.calls[0]![0].requestId
+  reply(requestId, 'ready', true, { origin: 'https://other.example.test' })
+  reply(requestId, 'ready', true, { source: null })
+  reply(window.crypto.randomUUID(), 'ready')
+  await flushPromises()
+  expect(wrapper.text()).toContain('正在检查本机扩展')
+  expect(post).toHaveBeenCalledOnce()
+
+  await wrapper.setProps({ disabled: true })
+  reply(requestId, 'ready')
+  await flushPromises()
+  expect(post).toHaveBeenCalledOnce()
+  wrapper.unmount()
+})
+
+it('扩展等待目标页时展示服务端登录提示，用户可重试', async () => {
+  vi.mocked(getBrowserTask).mockResolvedValueOnce(waiting).mockResolvedValueOnce({
+    ...waiting, message: '请登录目标网页，登录后重试。',
+  })
+  const post = vi.spyOn(window, 'postMessage').mockImplementation((message: BridgeMessage) => {
+    reply(message.requestId, message.type === 'status' ? 'ready' : 'waiting')
+  })
+  const wrapper = mountCard()
+  await flushPromises()
+
+  expect(wrapper.text()).toContain('请登录目标网页，登录后重试。')
+  expect(wrapper.emitted('answer')).toBeUndefined()
+  expect(retryLocalBrowserTask).not.toHaveBeenCalled()
+  await wrapper.findAll('button').find(button => button.text() === '重试自动执行')!.trigger('click')
+  await flushPromises()
+  expect(retryLocalBrowserTask).toHaveBeenCalledExactlyOnceWith(taskId)
+  expect(vi.mocked(retryLocalBrowserTask).mock.invocationCallOrder[0]).toBeLessThan(post.mock.invocationCallOrder[2]!)
+  expect(post.mock.calls.filter(([message]) => message.type === 'run')).toHaveLength(2)
+  wrapper.unmount()
+})
+
+it('恢复有待处理提示的任务时等待用户重试，服务端拒绝后保留手动入口', async () => {
+  vi.mocked(getBrowserTask).mockResolvedValue({
+    ...waiting, message: '请登录目标网页，登录后重试。',
+  })
+  vi.mocked(retryLocalBrowserTask).mockRejectedValue(new Error('请从目标网页手动执行。'))
+  const post = vi.spyOn(window, 'postMessage').mockImplementation(() => {})
+  const wrapper = mountCard()
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '重试自动执行')!.trigger('click')
+  await flushPromises()
+
+  expect(wrapper.get('[role="alert"]').text()).toBe('请从目标网页手动执行。')
+  expect(wrapper.get('a[href="https://example.test/table"]').text()).toContain('打开目标网页')
+  expect(post).not.toHaveBeenCalled()
+  wrapper.unmount()
+})

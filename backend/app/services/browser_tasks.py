@@ -21,6 +21,7 @@ from app.schemas.browser_task import (
     BrowserDeviceView,
     BrowserFormPreview,
     BrowserTaskArgs,
+    BrowserTaskDefer,
     BrowserTaskResult,
     BrowserTaskView,
 )
@@ -34,6 +35,7 @@ _DEVICE_LIMIT = 10
 _TASK_SCAN_LIMIT = 40
 _URL_SAFE = "/?:%#[]@!$&'()*+,;=-._~"
 _PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
+_USER_PAGE_URL = re.compile(r'''https?://[^\s<>"'`，。；、？！【】（）“”]+''', re.IGNORECASE)
 
 
 def requested_browser_mode(message: str) -> BrowserMode | None:
@@ -55,6 +57,21 @@ def _tab_key(value: str) -> tuple[tuple[str, str | None, int], str, str, str]:
         for part in (url.path or "/", url.query, url.fragment)
     )
     return page_origin(value), path, query, fragment
+
+
+def user_named_browser_page(target: str, messages: list[str]) -> bool:
+    """只自动打开用户在本次目标中写明的页面，模型发现的链接交给人确认。"""
+    expected = _tab_key(target)
+    for message in messages:
+        for found in _USER_PAGE_URL.finditer(message):
+            raw = found.group()
+            for candidate in (raw, raw.rstrip(".,!?;)]")):
+                try:
+                    if _tab_key(candidate) == expected:
+                        return True
+                except ApplicationError:
+                    continue
+    return False
 
 
 def _active_task(query: Select[tuple[BrowserRecord]]) -> Select[tuple[BrowserRecord]]:
@@ -126,16 +143,17 @@ class BrowserTaskService:
                 return self._view(existing)
             goal_sequence = (run.clarification_context or {}).get("goal_sequence")
             sequences = [run.input_sequence] + ([goal_sequence] if isinstance(goal_sequence, int) else [])
-            messages = await db.scalars(select(Message.content).where(
+            messages = list(await db.scalars(select(Message.content).where(
                 Message.conversation_id == conversation_id, Message.sequence.in_(sequences), Message.role == "user",
-            ).order_by(Message.sequence.desc()))
+            ).order_by(Message.sequence.desc())))
             mode = next((value for content in messages if (value := requested_browser_mode(content))), None)
             status = "waiting_device" if mode == "local" else "waiting_cloud" if mode == "cloud" else "choose_mode"
             record = BrowserRecord(
                 workspace_id=scope.workspace_id, user_id=scope.user_id, kind="task", lookup=lookup,
                 expires_at=_now() + READ_TTL,
                 payload={**arguments.model_dump(mode="json"), "url": target, "mode": mode, "status": status,
-                         "run_id": str(run_id), "conversation_id": str(conversation_id)},
+                         "run_id": str(run_id), "conversation_id": str(conversation_id),
+                         "automatic_target_confirmed": user_named_browser_page(target, messages)},
             )
             db.add(record)
             await db.flush()
@@ -179,6 +197,20 @@ class BrowserTaskService:
                               "status": "waiting_device" if mode == "local" else "waiting_cloud", "message": ""}
             view = self._view(record)
         return await self.execute_cloud(scope, identifier) if mode == "cloud" else view
+
+    async def retry_device_task(self, scope: ResourceScope, identifier: UUID) -> BrowserTaskView:
+        """用户明确续接时才让已暂停的任务重新等待自动执行。"""
+        async with self.browser.factory.begin() as db:
+            record = await self._get(db, scope, identifier, active=True, lock=True)
+            payload = record.payload
+            if not payload.get("automatic_target_confirmed"):
+                raise ApplicationError("BROWSER_TASK_CONFIRM_PAGE", "请先打开目标网页后从扩展继续", 409)
+            if payload.get("status") != "waiting_device" or (
+                payload.get("automatic_device_id") and not payload.get("automatic_deferred")
+            ):
+                raise ApplicationError("BROWSER_TASK_NOT_READY", "这项任务还在执行或已完成", 409)
+            record.payload = {**payload, "automatic_device_id": None, "automatic_deferred": False, "message": ""}
+            return self._view(record)
 
     async def execute_cloud(
         self, scope: ResourceScope, identifier: UUID, *, before_card: bool = False,
@@ -250,6 +282,40 @@ class BrowserTaskService:
                 columns=row.payload["columns"], fields=row.payload["fields"],
             ) for row in records if _tab_key(row.payload["url"]) == target]
 
+    async def claim_device_task(self, token: str, identifier: UUID) -> BrowserDeviceTask:
+        """自动领取只绑定一个已配对设备、活跃问答和用户明确给出的页面。"""
+        async with self.browser.factory.begin() as db:
+            device = await self.browser.authorized_device(db, token)
+            scope = ResourceScope(device.user_id, device.workspace_id)
+            record = await self._get(db, scope, identifier, active=True, lock=True)
+            payload = record.payload
+            if payload.get("status") != "waiting_device" or payload.get("automatic_device_id"):
+                raise ApplicationError("BROWSER_TASK_NOT_READY", "这个浏览器任务已领取或不再等候本机", 409)
+            if payload.get("automatic_target_confirmed"):
+                record.payload = {**payload, "automatic_device_id": str(device.id), "message": ""}
+                return BrowserDeviceTask(
+                    id=record.id, url=payload["url"], operation=payload["operation"],
+                    columns=payload["columns"], fields=payload["fields"],
+                )
+            # 先提交卡片提示，让用户知道需要确认这次任务的目标页面。
+            record.payload = {**payload, "message": "请先打开任务所列的目标网页，再从扩展继续任务。"}
+        raise ApplicationError("BROWSER_TASK_CONFIRM_PAGE", "确认目标网页后再继续", 409)
+
+    async def defer_device_task(self, token: str, identifier: UUID, body: BrowserTaskDefer) -> BrowserTaskView:
+        """本机需要登录或页面未就绪时保留任务，交给用户处理。"""
+        async with self.browser.factory.begin() as db:
+            device = await self.browser.authorized_device(db, token)
+            scope = ResourceScope(device.user_id, device.workspace_id)
+            record = await self._get(db, scope, identifier, active=True, lock=True)
+            payload = record.payload
+            if payload.get("status") != "waiting_device" or payload.get("automatic_device_id") != str(device.id):
+                raise ApplicationError("BROWSER_TASK_NOT_READY", "此设备没有可续接的浏览器任务", 409)
+            message = "请在刚打开的标签页完成登录，回到目标网页后点击扩展继续。" if body.reason == "navigation" else (
+                "页面暂未找到指定列或表单。请核对页面内容后从扩展继续这项任务。"
+            )
+            record.payload = {**payload, "message": message, "automatic_deferred": True}
+            return self._view(record)
+
     async def save_device_result(self, token: str, identifier: UUID, result: BrowserTaskResult) -> BrowserTaskView:
         """校验设备归属、页面及计划，重复上传同一结果保持幂等。"""
         async with self.browser.factory.begin() as db:
@@ -271,5 +337,5 @@ class BrowserTaskService:
                 raise ApplicationError("BROWSER_TASK_RESULT_MISMATCH", "执行结果与问答要求的字段不一致", 422)
             saved = result.model_dump(mode="json")
             saved["url"] = page_url(result.url, redact=True)
-            record.payload = {**payload, "status": "completed", "result": saved}
+            record.payload = {**payload, "status": "completed", "result": saved, "message": ""}
             return self._view(record)

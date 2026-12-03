@@ -104,9 +104,10 @@ function read(columns, tables, { expected = page, limits = SNAPSHOT_LIMITS } = {
 test('manifest 仅声明临时标签页、脚本和扩展存储权限', async () => {
   const manifest = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url), 'utf8'))
   assert.equal(manifest.manifest_version, 3)
+  assert.equal(manifest.version, '0.3.0')
   assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'storage'])
   assert.deepEqual(manifest.optional_host_permissions, [
-    'https://*/*', 'http://localhost/*', 'http://127.0.0.1/*', 'http://[::1]/*',
+    'http://*/*', 'https://*/*',
   ])
   assert.deepEqual(manifest.background, { service_worker: 'pairing-worker.mjs', type: 'module' })
   for (const key of ['host_permissions', 'content_scripts', 'externally_connectable']) {

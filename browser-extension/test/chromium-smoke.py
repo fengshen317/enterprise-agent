@@ -6,11 +6,11 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic
 from typing import Any
 
-from playwright.sync_api import CDPSession, Page, expect, sync_playwright
+from playwright.sync_api import BrowserContext, CDPSession, Page, expect, sync_playwright
 
 FIXTURE = """<!doctype html>
 <meta charset="utf-8">
@@ -67,9 +67,19 @@ PREVIEW_FIELDS = [
 class FixtureHandler(SimpleHTTPRequestHandler):
     """提供扩展端到端测试的假网页和回执接口。"""
 
+    def do_GET(self) -> None:
+        """用跳转到登录页的测试站点模拟目标页面尚未可用。"""
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/visible.html")
+            self.end_headers()
+            return
+        super().do_GET()
+
     def do_POST(self) -> None:
         """记录测试上传的 JSON，并返回固定回执。"""
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        status = 200
         if self.path == "/api/browser/pairing/claim":
             assert data == {"code": "synthetic", "name": "Sequence 浏览器扩展"}
             assert "Authorization" not in self.headers
@@ -91,15 +101,37 @@ class FixtureHandler(SimpleHTTPRequestHandler):
                     {"id": "queued-preview", "url": url, "operation": "fill_preview", "columns": [],
                      "fields": PREVIEW_FIELDS},
                 ]
-        elif self.path in ("/api/browser/device/tasks/queued-read/result", "/api/browser/device/tasks/queued-preview/result"):
+        elif self.path.startswith("/api/browser/device/tasks/"):
             assert self.headers["Authorization"] == "Bearer synthetic-token"
-            payload = {"accepted": True}
+            _, _, _, _, _, task_id, action = self.path.split("/")
+            if action == "claim":
+                assert data == {}
+                route = {
+                    "auto-read": "/automatic.html", "auto-preview": "/automatic.html",
+                    "auto-redirect": "/redirect", "auto-login": "/visible.html", "auto-revoked": "/automatic.html",
+                }
+                if task_id not in route:
+                    status = 409
+                    payload = {}
+                else:
+                    preview = task_id == "auto-preview"
+                    payload = {
+                        "id": task_id, "url": f"http://localhost:{self.server.server_port}{route[task_id]}",
+                        "operation": "fill_preview" if preview else "read",
+                        "columns": [] if preview else ["状态", "名称"],
+                        "fields": PREVIEW_FIELDS if preview else [],
+                    }
+            else:
+                assert action in ("result", "defer")
+                payload = {"accepted": True}
         else:
             self.send_error(404)
             return
         self.server.requests.append((self.path, data))
+        if self.path == "/api/browser/device/tasks/auto-revoked/claim":
+            assert self.server.release_claim.wait(timeout=8)
         body = json.dumps(payload).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -206,6 +238,13 @@ class ActionPopup:
 
     def click(self, selector: str) -> None:
         """通过 Chromium 的输入事件向弹出页发出可信点击。"""
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            if self.evaluate(f"document.querySelector({json.dumps(selector)})?.matches(':enabled')"):
+                break
+            self.page.wait_for_timeout(25)
+        else:
+            raise AssertionError(f"扩展弹出页按钮尚未启用 {selector}")
         x, y = self.evaluate(
             f"(() => {{const r = document.querySelector({json.dumps(selector)}).getBoundingClientRect();"
             "return [r.x + r.width / 2, r.y + r.height / 2];})()"
@@ -265,6 +304,102 @@ def verify_form_preview(page: Page, extension: Path) -> None:
     assert_form_unchanged(page)
 
 
+BRIDGE_REQUEST = """({type, taskId, milliseconds}) => new Promise((resolve) => {
+  const requestId = crypto.randomUUID();
+  const onMessage = ({data}) => {
+    if (data?.channel !== 'sequence-browser-bridge-response' || data.requestId !== requestId) return;
+    clearTimeout(timeout);
+    window.removeEventListener('message', onMessage);
+    resolve([data.autoEnabled, data.status]);
+  };
+  const timeout = setTimeout(() => {
+    window.removeEventListener('message', onMessage);
+    resolve(null);
+  }, milliseconds);
+  window.addEventListener('message', onMessage);
+  window.postMessage({channel: 'sequence-browser-bridge', type, requestId, taskId}, location.origin);
+})"""
+
+
+def verify_automatic_access(
+    context: BrowserContext, extension_url: str, pid: int,
+    server: ThreadingHTTPServer, origin: str, target_origin: str, pattern: str,
+) -> None:
+    """通过可信点击授予和撤销网站权限，验证动态桥及任务领取。"""
+    sequence = context.new_page()
+    sequence.goto(f"{origin}/visible.html")
+    args = {"type": "status", "milliseconds": 3000}
+    assert sequence.evaluate(BRIDGE_REQUEST, args) == [False, "unavailable"]
+    controls = context.new_page()
+    controls.goto(f"{extension_url}/popup.html")
+    allow_button = controls.get_by_role("button", name="允许访问所有网站")
+    expect(allow_button).to_be_enabled()
+    allow_button.evaluate("(button) => button.click()")
+    assert controls.evaluate("chrome.permissions.getAll().then(p => p.origins)") == [pattern]
+    allow_button.click()
+    controls.wait_for_timeout(500)
+    invoke_browser_button(pid, ("允许", "Allow"))
+    expect(controls.locator("#status")).to_have_text("已允许访问所有网站。")
+    assert set(controls.evaluate("chrome.permissions.getAll().then(p => p.origins)")) == {
+        pattern, "http://*/*", "https://*/*",
+    }
+    assert controls.evaluate(
+        "chrome.scripting.getRegisteredContentScripts().then(s => s.map(x => [x.matches, x.allFrames]))",
+    ) == [[[pattern], False]]
+    assert sequence.evaluate(BRIDGE_REQUEST, args) == [True, "ready"]
+
+    unrelated = context.new_page()
+    unrelated.goto(f"{target_origin}/automatic.html?unrelated")
+    assert unrelated.evaluate(BRIDGE_REQUEST, {**args, "milliseconds": 400}) is None
+    before = len(context.pages)
+    args = {"type": "run", "milliseconds": 8000}
+    assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": "auto-read"}) == [True, "done"]
+    target_url = f"{target_origin}/automatic.html"
+    assert len(context.pages) == before + 1
+    assert server.requests[-2:] == [
+        ("/api/browser/device/tasks/auto-read/claim", {}),
+        ("/api/browser/device/tasks/auto-read/result", {
+            "title": "Sequence 浏览器扩展测试", "url": target_url, "columns": ["状态", "名称"],
+            "rows": [["正常", "试点任务"]],
+        }),
+    ]
+    assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": "auto-preview"}) == [True, "done"]
+    assert len(context.pages) == before + 1
+    page = next(candidate for candidate in context.pages if candidate.url == target_url)
+    assert_form_unchanged(page)
+
+    for task_id, reason in (("auto-redirect", "navigation"), ("auto-login", "page_not_ready")):
+        assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": task_id}) == [True, "waiting"]
+        assert server.requests[-2:] == [
+            (f"/api/browser/device/tasks/{task_id}/claim", {}),
+            (f"/api/browser/device/tasks/{task_id}/defer", {"reason": reason}),
+        ]
+    assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": "auto-conflict"}) == [True, "waiting"]
+    assert server.requests[-1] == ("/api/browser/device/tasks/auto-conflict/claim", {})
+
+    sequence.evaluate(
+        f"(args) => {{ window.pendingAutomaticRequest = ({BRIDGE_REQUEST})(args); }}",
+        {**args, "taskId": "auto-revoked"},
+    )
+    deadline = monotonic() + 3
+    while server.requests[-1][0] != "/api/browser/device/tasks/auto-revoked/claim" and monotonic() < deadline:
+        sequence.wait_for_timeout(25)
+    assert server.requests[-1] == ("/api/browser/device/tasks/auto-revoked/claim", {})
+    before = len(context.pages)
+    controls.get_by_role("button", name="关闭所有网站访问").click()
+    expect(controls.locator("#status")).to_have_text("已关闭所有网站访问。")
+    assert controls.evaluate("chrome.permissions.getAll().then(p => p.origins)") == [pattern]
+    server.release_claim.set()
+    assert sequence.evaluate("window.pendingAutomaticRequest") == [False, "waiting"]
+    assert len(context.pages) == before
+    assert server.requests[-1] == ("/api/browser/device/tasks/auto-revoked/defer", {"reason": "page_not_ready"})
+    controls.locator("#connection").click()
+    expect(controls.locator("#status")).to_have_text("设备已连接。")
+    before_requests = len(server.requests)
+    assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": "auto-read"}) == [False, "unavailable"]
+    assert len(server.requests) == before_requests
+
+
 def main() -> None:
     """加载真实 MV3 扩展并验证服务权限缺省关闭和实际布局文本。"""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -275,23 +410,28 @@ def main() -> None:
         type=Path,
         help="Chrome 可执行文件",
     )
+    parser.add_argument("--edge", action="store_true", help="使用本机默认安装路径的 Edge")
     parser.add_argument("--native", action="store_true", help="使用 Windows UI Automation 测试工具栏和权限弹窗")
     args = parser.parse_args()
+    executable = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe") if args.edge else args.chrome
 
     extension = Path(__file__).resolve().parents[1]
     with TemporaryDirectory(ignore_cleanup_errors=True) as fixture, sync_playwright() as playwright:
         fixture_dir = Path(fixture)
         (fixture_dir / "visible.html").write_text(FIXTURE, encoding="utf-8")
+        automatic = "\n".join(line for line in FIXTURE.splitlines() if 'type="password"' not in line)
+        (fixture_dir / "automatic.html").write_text(automatic, encoding="utf-8")
         handler = partial(FixtureHandler, directory=fixture_dir)
         with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
             server.requests = []
+            server.release_claim = Event()
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
                 origin = f"http://127.0.0.1:{server.server_port}"
                 context = playwright.chromium.launch_persistent_context(
                     user_data_dir=fixture_dir / "profile",
-                    executable_path=args.chrome,
+                    executable_path=executable,
                     headless=not args.native,
                     timeout=12000,
                     args=["--enable-unsafe-extension-debugging"],
@@ -322,9 +462,21 @@ def main() -> None:
                     target_origin = f"http://localhost:{server.server_port}"
                     page.goto(f"{target_origin}/visible.html?token=synthetic#private")
                     if args.native:
-                        popup.close()
                         processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
                         pid = next(process["id"] for process in processes if process["type"] == "browser")
+                        if args.edge:
+                            # 隔离 Edge 默认收起扩展图标，直接加载同一扩展页测试浏览器权限弹窗。
+                            popup.bring_to_front()
+                            popup.locator("#server").fill(origin)
+                            popup.locator("#code").fill("synthetic")
+                            popup.locator("#pair").click()
+                            popup.wait_for_timeout(500)
+                            invoke_browser_button(pid, ("允许", "Allow"))
+                            expect(popup.locator("#status")).to_have_text("设备已配对。")
+                            verify_automatic_access(context, extension_url, pid, server, origin, target_origin, pattern)
+                            print(json.dumps({"edge": browser.version, "automatic_host_permission_round_trip": True}))
+                            return
+                        popup.close()
                         page.bring_to_front()
                         invoke_browser_button(pid, ("Sequence 浏览器只读助手\n",), prefix=True)
                         action = ActionPopup(session, page, extension_url)
@@ -398,6 +550,7 @@ def main() -> None:
                             "columns": ["状态", "名称"],
                             "rows": [["正常", "试点任务"]],
                         })
+                        verify_automatic_access(context, extension_url, pid, server, origin, target_origin, pattern)
                         print(json.dumps({
                             "chrome": browser.version,
                             "native_pairing": True,
@@ -405,6 +558,7 @@ def main() -> None:
                             "device_read_and_preview": True,
                             "rejects_changed_tab_url": True,
                             "active_tab_upload": True,
+                            "automatic_host_permission_round_trip": True,
                         }))
                         return
                     script = (extension / "read-table.mjs").read_text(encoding="utf-8")

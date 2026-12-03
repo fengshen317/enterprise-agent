@@ -14,7 +14,7 @@ def package() -> bytes:
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:
         for file in sorted(DIRECTORY.iterdir()):
-            if file.name == "manifest.json" or file.suffix in {".mjs", ".css", ".html"}:
+            if file.name == "manifest.json" or file.suffix in {".js", ".mjs", ".css", ".html"}:
                 entry = ZipInfo(file.name)
                 entry.compress_type = ZIP_DEFLATED
                 archive.writestr(entry, file.read_bytes().replace(b"\r\n", b"\n"))

@@ -27,18 +27,23 @@ form {
   margin: 0 0 14px;
 }
 
-#tasks, #snapshot-form {
+#auto-access, #tasks, #snapshot-form {
   padding-top: 14px;
   border-top: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
 }
 
-#tasks {
+#auto-access, #tasks {
   margin-bottom: 14px;
 }
 
-#tasks h2 {
+#auto-access h2, #tasks h2 {
   margin: 0 0 6px;
   font-size: 14px;
+}
+
+#auto-access-toggle {
+  width: 100%;
+  margin-top: 8px;
 }
 
 #task-list {
@@ -83,7 +88,7 @@ p {
   overflow-wrap: anywhere;
 }
 
-#destination, #task-message, #task-list p {
+#destination, #auto-access-explanation, #task-message, #task-list p {
   font-size: 12px;
 }
 

@@ -173,6 +173,11 @@ export async function setBrowserTaskMode(id: string, mode: BrowserMode): Promise
   return parseTask(value, id)
 }
 
+export async function retryLocalBrowserTask(id: string): Promise<BrowserTask> {
+  const value = await requestJson(taskPath(id) + '/retry-local', { method: 'POST', body: '{}' })
+  return parseTask(value, id)
+}
+
 export async function executeBrowserTask(id: string): Promise<BrowserTask> {
   const value = await requestJson(taskPath(id) + '/execute', { method: 'POST', body: '{}' }, cloudRequestTimeoutMs)
   return parseTask(value, id)

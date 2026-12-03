@@ -19,6 +19,11 @@
         <button id="pair" type="submit" disabled>配对设备</button>
         <button id="connection" type="button" hidden disabled>连接状态</button>
       </form>
+      <section id="auto-access" aria-labelledby="auto-access-title" hidden>
+        <h2 id="auto-access-title">问答自动执行</h2>
+        <p id="auto-access-explanation">允许后，序列可在本机浏览器打开问答指定的网页，读取指定列或检查表单填写预览。</p>
+        <button id="auto-access-toggle" type="button" aria-describedby="auto-access-explanation" disabled>允许访问所有网站</button>
+      </section>
       <section id="tasks" aria-labelledby="tasks-title" hidden>
         <h2 id="tasks-title">当前页面的问答任务</h2>
         <p id="task-message" aria-live="polite"></p>

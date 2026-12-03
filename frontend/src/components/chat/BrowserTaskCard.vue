@@ -2,9 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
-  executeBrowserTask, getBrowserTask, getCloudBrowserSession, sendCloudBrowserInput, setBrowserTaskMode,
+  executeBrowserTask, getBrowserTask, getCloudBrowserSession, retryLocalBrowserTask, sendCloudBrowserInput, setBrowserTaskMode,
   type BrowserMode, type BrowserTask, type CloudBrowserInput, type CloudBrowserSession,
 } from '../../api/browser'
+import { requestBrowserBridge } from '../../api/browserBridge'
 import type { ClarificationAnswer } from '../../api/chat'
 import { getWorkspaceId } from '../../api/client'
 import BrowserResultTable from './BrowserResultTable.vue'
@@ -27,7 +28,8 @@ const statusLabels: Record<BrowserTask['status'], string> = {
 }
 const pollIntervalMs = 3_000
 const modeNames: Record<BrowserMode, string> = { local: '本机扩展', cloud: '云端浏览器' }
-type Operation = 'refresh' | 'poll' | 'local' | 'cloud' | 'execute' | 'input'
+type Operation = 'refresh' | 'poll' | 'local' | 'retry-local' | 'cloud' | 'execute' | 'input'
+type LocalBridgeState = 'manual' | 'checking' | 'running' | 'waiting' | 'done'
 
 const task = ref<BrowserTask | null>(null)
 const session = ref<CloudBrowserSession | null>(null)
@@ -35,11 +37,16 @@ const sessionRevision = ref(0)
 const busy = ref<Operation | null>(null)
 const error = ref('')
 const sessionError = ref('')
+const localBridgeState = ref<LocalBridgeState>('manual')
 const scope = getWorkspaceId()
 let alive = true
 let automaticallyContinued = false
+let automaticDeviceRunStarted = false
+let localBridgeController: AbortController | null = null
 const current = () => alive && scope === getWorkspaceId()
 const canOperate = computed(() => props.pending && !props.disabled)
+const pendingDeviceTaskId = computed(() => canOperate.value && task.value?.status === 'waiting_device'
+  && task.value.id === props.taskId ? task.value.id : null)
 const sessionId = computed(() => canOperate.value && task.value?.status === 'waiting_cloud'
   ? task.value.cloud_session_id : null)
 const canChooseMode = computed(() => task.value?.status === 'choose_mode' || task.value?.status === 'waiting_device'
@@ -77,19 +84,19 @@ watch([sessionId, sessionRevision], ([id], _, onCleanup) => {
   })
 })
 
-async function update(operation: Operation, work: () => Promise<BrowserTask>): Promise<void> {
-  if (busy.value || !current()) return
+async function update(operation: Operation, work: () => Promise<BrowserTask>): Promise<boolean> {
+  if (busy.value || !current()) return false
   busy.value = operation
   if (operation !== 'poll') error.value = ''
   try {
     const value = await work()
-    if (current()) {
-      task.value = value
-      if (operation === 'execute' && value.cloud_session_id && !session.value) sessionRevision.value++
-      if (operation !== 'poll' || value.status === 'completed' || value.status === 'cancelled') error.value = ''
-    }
+    if (!current()) return false
+    task.value = value
+    if (operation === 'execute' && value.cloud_session_id && !session.value) sessionRevision.value++
+    if (operation !== 'poll' || value.status === 'completed' || value.status === 'cancelled') error.value = ''
+    return true
   } catch (reason) {
-    if (!current() || operation === 'poll') return
+    if (!current() || operation === 'poll') return false
     error.value = browserError(reason)
     // 云端请求可能已创建会话。读取已持久化的状态后即可恢复画面。
     if (operation !== 'refresh') {
@@ -98,6 +105,7 @@ async function update(operation: Operation, work: () => Promise<BrowserTask>): P
         if (current()) task.value = value
       } catch { /* 保留触发原操作时的错误。 */ }
     }
+    return false
   } finally {
     if (current()) busy.value = null
   }
@@ -109,6 +117,7 @@ function refresh(): void {
 
 function chooseMode(mode: BrowserMode): void {
   if (!canOperate.value || !canChooseMode.value || !task.value || task.value.mode === mode
+    || localBridgeState.value === 'running'
     || !(mode === 'local' ? task.value.local_enabled : task.value.cloud_enabled)) return
   void update(mode, () => setBrowserTaskMode(props.taskId, mode))
 }
@@ -148,12 +157,62 @@ watch(() => canOperate.value && !busy.value && task.value?.status === 'completed
   if (ready && !automaticallyContinued) continueAnswer()
 })
 
-watch(() => canOperate.value && task.value?.status === 'waiting_device', (waiting, _, onCleanup) => {
-  if (!waiting) return
+async function runLocalBridge(): Promise<void> {
+  const signal = localBridgeController?.signal
+  const taskId = pendingDeviceTaskId.value
+  if (!signal || !taskId || !current() || !task.value?.local_enabled
+    || localBridgeState.value === 'checking' || localBridgeState.value === 'running') return
+  const stillPending = () => !signal.aborted && current() && pendingDeviceTaskId.value === taskId
+
+  localBridgeState.value = 'checking'
+  const extension = await requestBrowserBridge({ type: 'status' }, signal)
+  if (!stillPending()) return
+  if (extension?.status !== 'ready' || !extension.autoEnabled || !task.value?.local_enabled || busy.value === 'cloud') {
+    localBridgeState.value = 'manual'
+    return
+  }
+
+  automaticDeviceRunStarted = true
+  localBridgeState.value = 'running'
+  const result = await requestBrowserBridge({ type: 'run', taskId }, signal)
+  if (!stillPending()) return
+  localBridgeState.value = result?.status === 'done' || result?.status === 'waiting' ? result.status : 'manual'
+  if (result?.status === 'done' || result?.status === 'waiting') {
+    // 服务端回执决定是否续答，并提供目标网页尚未就绪的提示。
+    void update('poll', () => getBrowserTask(taskId))
+  }
+}
+
+async function retryLocalBridge(): Promise<void> {
+  const taskId = pendingDeviceTaskId.value
+  if (!taskId || localBridgeState.value !== 'waiting' || busy.value || !current()) return
+  if (task.value?.message && !await update('retry-local', () => retryLocalBrowserTask(taskId))) return
+  if (pendingDeviceTaskId.value === taskId) await runLocalBridge()
+}
+
+watch(pendingDeviceTaskId, (taskId, _, onCleanup) => {
+  if (!taskId || !current()) {
+    if (task.value?.status !== 'waiting_device') {
+      automaticDeviceRunStarted = false
+      localBridgeState.value = 'manual'
+    }
+    return
+  }
+  const controller = new AbortController()
+  localBridgeController = controller
+  if (!automaticDeviceRunStarted) {
+    if (task.value?.message) localBridgeState.value = 'waiting'
+    else void runLocalBridge()
+  }
   const timer = window.setInterval(() => {
-    void update('poll', () => getBrowserTask(props.taskId))
+    void update('poll', () => getBrowserTask(taskId))
   }, pollIntervalMs)
-  onCleanup(() => window.clearInterval(timer))
+  onCleanup(() => {
+    controller.abort()
+    localBridgeController = null
+    window.clearInterval(timer)
+    if (localBridgeState.value === 'checking' || localBridgeState.value === 'running') localBridgeState.value = 'manual'
+  })
 })
 onMounted(refresh)
 onBeforeUnmount(() => { alive = false })
@@ -237,8 +296,32 @@ onBeforeUnmount(() => { alive = false })
         </p>
       </template>
       <template v-else-if="pending && task.status === 'waiting_device'">
-        <p class="browser-task__hint">
+        <p
+          v-if="task.message"
+          class="browser-task__hint"
+          role="status"
+        >
+          {{ task.message }}
+        </p>
+        <p
+          v-if="localBridgeState === 'checking' || localBridgeState === 'running' || localBridgeState === 'done'"
+          class="browser-task__hint"
+          role="status"
+        >
+          {{ localBridgeState === 'checking' ? '正在检查本机扩展…'
+            : localBridgeState === 'running' ? '本机扩展正在执行…' : '正在同步执行结果…' }}
+        </p>
+        <p
+          v-else-if="localBridgeState === 'manual'"
+          class="browser-task__hint"
+        >
           安装并配对扩展。切到已打开的目标网页，或从这里打开网页，再点击扩展图标执行本任务。
+        </p>
+        <p
+          v-else-if="!task.message"
+          class="browser-task__hint"
+        >
+          请打开目标网页，完成登录并等页面加载后重试。
         </p>
         <div class="browser-task__actions">
           <a
@@ -260,9 +343,17 @@ onBeforeUnmount(() => { alive = false })
             {{ busy === 'refresh' ? '刷新中…' : '刷新状态' }}
           </button>
           <button
-            v-if="task.cloud_enabled"
+            v-if="localBridgeState === 'waiting'"
             type="button"
             :disabled="disabled || !!busy"
+            @click="retryLocalBridge"
+          >
+            {{ busy === 'retry-local' ? '正在准备重试…' : '重试自动执行' }}
+          </button>
+          <button
+            v-if="task.cloud_enabled"
+            type="button"
+            :disabled="disabled || !!busy || localBridgeState === 'running'"
             @click="chooseMode('cloud')"
           >
             {{ busy === 'cloud' ? '正在切换…' : '切换到云端' }}

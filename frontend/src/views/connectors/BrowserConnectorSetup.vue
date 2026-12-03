@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { createBrowserPairing, type BrowserDevice, type BrowserPairing } from '../../api/browser'
+import { requestBrowserBridge, type BrowserBridgeResponse } from '../../api/browserBridge'
 import ChatDialog from '../../components/chat/ChatDialog.vue'
 import { browserError } from '../../components/chat/useCloudBrowserPreview'
 
@@ -17,7 +18,17 @@ const origin = window.location.origin
 const pairing = ref<BrowserPairing | null>(null)
 const pairingBusy = ref(false)
 const pairingError = ref('')
+const extensionStatus = ref<BrowserBridgeResponse | null>(null)
+const checkingExtension = ref(false)
+const extensionCheck = new AbortController()
 let alive = true
+const extensionLabel = computed(() => {
+  if (checkingExtension.value) return '正在检查…'
+  if (!extensionStatus.value) return '未检测到扩展连接'
+  return extensionStatus.value.status === 'ready' && extensionStatus.value.autoEnabled
+    ? '已开启自动执行'
+    : '自动执行未启用'
+})
 
 function timeLabel(stamp: string): string {
   const date = new Date(stamp)
@@ -38,7 +49,21 @@ async function pair(): Promise<void> {
   }
 }
 
-onBeforeUnmount(() => { alive = false })
+async function checkExtension(): Promise<void> {
+  if (checkingExtension.value) return
+  checkingExtension.value = true
+  const value = await requestBrowserBridge({ type: 'status' }, extensionCheck.signal)
+  if (alive) {
+    extensionStatus.value = value
+    checkingExtension.value = false
+  }
+}
+
+onMounted(checkExtension)
+onBeforeUnmount(() => {
+  alive = false
+  extensionCheck.abort()
+})
 </script>
 
 <template>
@@ -94,6 +119,23 @@ onBeforeUnmount(() => { alive = false })
           role="alert"
         >
           {{ pairingError }}
+        </p>
+      </section>
+      <section class="browser-setup__section">
+        <h3>本机自动执行</h3>
+        <p>配对后，在扩展中点击「允许访问所有网站」（一次），以后序列可以自动将浏览器任务交给当前浏览器。</p>
+        <div class="browser-setup__actions">
+          <button
+            type="button"
+            :disabled="checkingExtension"
+            @click="checkExtension"
+          >
+            检查扩展
+          </button>
+          <span role="status">当前浏览器 · {{ extensionLabel }}</span>
+        </div>
+        <p v-if="!checkingExtension && !extensionStatus">
+          首次安装或配对后，可以刷新序列页面再检查。
         </p>
       </section>
       <section class="browser-setup__section">

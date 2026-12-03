@@ -9,6 +9,9 @@ export const SNAPSHOT_LIMITS = Object.freeze({
 })
 export const STORAGE_KEY = 'sequenceBrowserPairing'
 export const PAIRING_STATUS_KEY = 'sequenceBrowserPairingStatus'
+export const AUTO_ACCESS_KEY = 'sequenceBrowserAutoAccessOrigin'
+export const AUTO_ACCESS_STATUS_KEY = 'sequenceBrowserAutoAccessStatus'
+export const AUTO_ACCESS_ORIGINS = Object.freeze(['http://*/*', 'https://*/*'])
 export const PAIR_PATH = '/api/browser/pairing/claim'
 export const SNAPSHOT_PATH = '/api/browser/local/snapshot'
 export const DEVICE_STATUS_PATH = '/api/browser/device/status'
@@ -23,7 +26,12 @@ export const PREVIEW_LIMITS = Object.freeze({
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 const REQUEST_TIMEOUT_MS = 15_000
 
-export class PilotError extends Error {}
+export class PilotError extends Error {
+  constructor(message, status) {
+    super(message)
+    this.status = status
+  }
+}
 
 export function parseServer(input) {
   let url
@@ -67,12 +75,15 @@ function validateColumns(columns) {
   }
 }
 
+export function isTaskId(id) {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/u.test(id)
+}
+
 export function parseDeviceTasks(payload, expectedUrl) {
   if (!Array.isArray(payload)) throw new PilotError('Sequence 服务返回的问答任务格式无效。')
   const ids = new Set()
   for (const task of payload) {
-    if (typeof task?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/u.test(task.id)
-      || ids.has(task.id) || task.url !== expectedUrl) {
+    if (!isTaskId(task?.id) || ids.has(task.id) || task.url !== expectedUrl) {
       throw new PilotError('Sequence 服务返回的问答任务与当前页面不一致。')
     }
     ids.add(task.id)
@@ -92,7 +103,7 @@ export function parseDeviceTasks(payload, expectedUrl) {
   return payload
 }
 
-export async function postJson(server, path, body, token) {
+export async function postJson(server, path, body, token, signal) {
   const headers = { 'Content-Type': 'application/json' }
   if (token) headers.Authorization = `Bearer ${token}`
 
@@ -106,21 +117,24 @@ export async function postJson(server, path, body, token) {
       cache: 'no-store',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+        : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
   } catch {
     throw new PilotError('未收到 Sequence 服务回执，请检查服务地址和网络。')
   }
   if (!response.ok) {
-    const message = path.endsWith('/claim')
+    const message = path === PAIR_PATH
       ? '设备配对失败，请检查配对码或重新生成。'
       : response.status === 401 || response.status === 403
         ? '设备未获授权，请重新配对。'
         : path === SNAPSHOT_PATH
           ? 'Sequence 服务未接受本次快照。'
           : 'Sequence 服务未接受本次浏览器请求。'
-    throw new PilotError(`${message}（HTTP ${response.status}）`)
+    throw new PilotError(`${message}（HTTP ${response.status}）`, response.status)
   }
+  if (response.status === 204) return
   try {
     return await response.json()
   } catch {

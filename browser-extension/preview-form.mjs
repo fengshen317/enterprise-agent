@@ -1,5 +1,5 @@
 // executeScript 会序列化函数，因此页面识别和校验逻辑都保留在函数内。
-export function previewActiveForm(expectedUrl, fields, limits) {
+export function previewActiveForm(expectedUrl, fields, limits, automatic = false) {
   if (location.href !== expectedUrl || !['http:', 'https:'].includes(location.protocol)) {
     return { error: '当前页面已切换，请在目标页面重新打开扩展。' }
   }
@@ -24,6 +24,11 @@ export function previewActiveForm(expectedUrl, fields, limits) {
         || emptyClip || /^(?:inset\((?:50|100)%|circle\(0px)/u.test(style.clipPath)) return false
     }
     return true
+  }
+
+  // 同一地址也可能呈现登录页，自动任务遇到可见密码控件时等待手工操作。
+  if (automatic && [...document.querySelectorAll('input[type="password"]')].some(isVisible)) {
+    return { error: '请登录目标网站后手动执行。' }
   }
 
   function isHiddenForName(element) {

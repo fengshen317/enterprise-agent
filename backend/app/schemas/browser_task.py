@@ -85,6 +85,13 @@ class BrowserTaskModeIn(BaseModel):
     mode: BrowserMode
 
 
+class BrowserTaskDefer(BaseModel):
+    """扩展只上报需要人为处理的原因，避免带回跳转后的隐私地址。"""
+
+    model_config = ConfigDict(extra="forbid")
+    reason: Literal["navigation", "page_not_ready"]
+
+
 class BrowserDeviceTarget(BaseModel):
     """扩展使用浏览器返回的真实标签页地址匹配任务。"""
 

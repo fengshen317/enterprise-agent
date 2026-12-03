@@ -1,8 +1,9 @@
 import { readActiveTable } from './read-table.mjs'
 import { previewActiveForm } from './preview-form.mjs'
 import {
-  DEVICE_TASKS_PATH, PAIRING_STATUS_KEY, PREVIEW_LIMITS, SNAPSHOT_LIMITS, SNAPSHOT_PATH, STORAGE_KEY,
-  PilotError, parseColumns, parseDeviceTasks, parseServer, postJson,
+  AUTO_ACCESS_ORIGINS, AUTO_ACCESS_STATUS_KEY, DEVICE_TASKS_PATH, PAIRING_STATUS_KEY,
+  PREVIEW_LIMITS, SNAPSHOT_LIMITS, SNAPSHOT_PATH, STORAGE_KEY, PilotError, parseColumns, parseDeviceTasks,
+  parseServer, postJson,
 } from './settings.mjs'
 
 const pairForm = document.querySelector('#pair-form')
@@ -12,6 +13,8 @@ const codeInput = document.querySelector('#code')
 const columnsInput = document.querySelector('#columns')
 const pairButton = document.querySelector('#pair')
 const connectionButton = document.querySelector('#connection')
+const autoAccessSection = document.querySelector('#auto-access')
+const autoAccessToggle = document.querySelector('#auto-access-toggle')
 const snapshotButton = document.querySelector('#snapshot')
 const destination = document.querySelector('#destination')
 const status = document.querySelector('#status')
@@ -20,6 +23,8 @@ const taskMessage = document.querySelector('#task-message')
 const taskList = document.querySelector('#task-list')
 
 let pairing
+let hasBroadAccess = false
+let serviceAllowed = false
 let ready = false
 let busy = false
 let taskPage
@@ -29,6 +34,7 @@ function setBusy(value) {
   busy = value
   pairButton.disabled = !ready || busy
   connectionButton.disabled = !ready || busy || !pairing
+  autoAccessToggle.disabled = !ready || busy || !pairing
   snapshotButton.disabled = !ready || busy || !pairing
   for (const button of taskList.querySelectorAll('button')) button.disabled = !ready || busy
 }
@@ -43,7 +49,22 @@ function renderPairing() {
     pairButton.textContent = '配对设备'
   }
   connectionButton.hidden = !pairing
+  autoAccessSection.hidden = !pairing
   tasksSection.hidden = !pairing
+}
+
+async function refreshAutoAccess() {
+  const target = pairing
+  const [granted, servicePermission] = await Promise.all([
+    chrome.permissions.getAll(),
+    target ? chrome.permissions.contains({ origins: [target.pattern] }) : false,
+  ])
+  if (target !== pairing) return
+  hasBroadAccess = granted.origins?.some((origin) => AUTO_ACCESS_ORIGINS.includes(origin)) ?? false
+  serviceAllowed = servicePermission
+  autoAccessToggle.textContent = hasBroadAccess ? '关闭所有网站访问'
+    : serviceAllowed ? '允许访问所有网站' : '恢复序列站点权限'
+  setBusy(busy)
 }
 
 function showError(error, output = status) {
@@ -190,12 +211,30 @@ connectionButton.addEventListener('click', async (event) => {
   }
 })
 
+autoAccessToggle.addEventListener('click', async (event) => {
+  if (!event.isTrusted || !ready || busy || !pairing || autoAccessToggle.disabled) return
+  setBusy(true)
+  try {
+    const type = hasBroadAccess ? 'sequence-auto-disable'
+      : serviceAllowed ? 'sequence-auto-enable' : 'sequence-service-restore'
+    status.textContent = await chrome.runtime.sendMessage({ type, origin: pairing.origin })
+    await refreshAutoAccess()
+  } catch (error) {
+    showError(error)
+  } finally {
+    setBusy(false)
+  }
+})
+
 pairForm.addEventListener('submit', async (event) => {
   event.preventDefault()
   if (!event.isTrusted || busy || !ready) return
 
   try {
     const server = parseServer(serverInput.value)
+    if (hasBroadAccess && server.origin !== pairing?.origin) {
+      throw new PilotError('更换序列服务前，请先关闭所有网站访问。')
+    }
     const code = codeInput.value.trim()
     if (!code) throw new PilotError('请输入一次性配对码。')
     codeInput.value = ''
@@ -254,20 +293,33 @@ chrome.storage.onChanged.addListener((changes, area) => {
     loadPairing(changes[STORAGE_KEY].newValue)
     if (ready) void loadTasks()
   }
+  if (area === 'local' && changes[STORAGE_KEY]) {
+    void refreshAutoAccess().catch(() => {})
+  }
   if (area === 'session' && changes[PAIRING_STATUS_KEY] && !busy) {
     status.textContent = changes[PAIRING_STATUS_KEY].newValue ?? ''
   }
+  if (area === 'session' && changes[AUTO_ACCESS_STATUS_KEY] && !busy) {
+    status.textContent = changes[AUTO_ACCESS_STATUS_KEY].newValue ?? ''
+  }
 })
+
+function refreshBrowserPermissions() {
+  void refreshAutoAccess().catch(() => {})
+}
+chrome.permissions.onAdded.addListener(refreshBrowserPermissions)
+chrome.permissions.onRemoved.addListener(refreshBrowserPermissions)
 
 try {
   // local 默认还对内容脚本开放，设备令牌只允许扩展自身页面访问。
   await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
   const [stored, session] = await Promise.all([
     chrome.storage.local.get(STORAGE_KEY),
-    chrome.storage.session.get(PAIRING_STATUS_KEY),
+    chrome.storage.session.get([PAIRING_STATUS_KEY, AUTO_ACCESS_STATUS_KEY]),
   ])
   loadPairing(stored[STORAGE_KEY])
-  status.textContent = session[PAIRING_STATUS_KEY] ?? ''
+  status.textContent = session[AUTO_ACCESS_STATUS_KEY] ?? session[PAIRING_STATUS_KEY] ?? ''
+  await refreshAutoAccess()
   ready = true
   setBusy(false)
   void loadTasks()

@@ -14,7 +14,7 @@ from app.core.errors import ApplicationError
 from app.models.browser import BrowserRecord
 from app.models.identity import Workspace
 from app.services.browser_read import BrowserReadService
-from app.services.browser_tasks import requested_browser_mode
+from app.services.browser_tasks import requested_browser_mode, user_named_browser_page
 from tests.auth_helpers import add_identity
 from tests.test_chat_agent_integration import response
 from tests.test_chat_integration import ControlledProvider, new_conversation, settled, submit
@@ -31,14 +31,27 @@ def test_browser_execution_mode_from_user_text(text: str, mode: str | None) -> N
     assert requested_browser_mode(text) == mode
 
 
+@pytest.mark.parametrize(("message", "confirmed"), [
+    ("请打开 https://example.test/orders?period=week，读取公司。", True),
+    ("请打开 [订单](https://example.test/orders?period=week)。", True),
+    ("请打开 https://example.test/orders?period=month。", False),
+    ("请打开 https://example.test/orders?period=week#other。", False),
+    ("请打开上次看的网页。", False),
+])
+def test_browser_automatic_target_requires_user_page(message: str, confirmed: bool) -> None:
+    """全站授权仍由实际用户提供的地址限定每次自动导航。"""
+    assert user_named_browser_page("https://example.test/orders?period=week", [message]) is confirmed
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize(("mode", "operation", "explicit"), [
-    ("local", "read", False), ("local", "fill_preview", True),
-    ("cloud", "read", True), ("cloud", "fill_preview", False),
+@pytest.mark.parametrize(("mode", "operation", "explicit", "named_url"), [
+    ("local", "read", False, True), ("local", "fill_preview", True, True),
+    ("local", "fill_preview", True, False),
+    ("cloud", "read", True, True), ("cloud", "fill_preview", False, True),
 ])
 async def test_browser_task_sdk_and_resume(
     chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
-    mode: str, operation: str, explicit: bool,
+    mode: str, operation: str, explicit: bool, named_url: bool,
 ) -> None:
     """同一问答内跨刷新选端和等待登录，再用核对后的结果继续原任务。"""
     from langchain_deepseek import ChatDeepSeek
@@ -66,7 +79,7 @@ async def test_browser_task_sdk_and_resume(
         "operation": operation, "url": target, "fields": fields,
     }
     goal = ("请用本地浏览器 " if mode == "local" else "请用远端浏览器 ") if explicit else ""
-    goal += f"{'读取公司列' if read else '填写公司为测试公司并预览'} {target}"
+    goal += f"{'读取公司列' if read else '填写公司为测试公司并预览'} {target if named_url else '原来那个页面'}"
     model_calls = 0
     runner_actions = 0
     result_data = {"columns": ["公司"], "rows": [[result_value]]} if read else {"fields": fields}
@@ -138,6 +151,7 @@ async def test_browser_task_sdk_and_resume(
             received = (await client.post(tasks_url, headers=headers, json={"url": target})).json()
             assert [entry["id"] for entry in received] == [queued["id"]]
             result_url = f"{tasks_url}/{queued['id']}/result"
+            claim_url = f"{tasks_url}/{queued['id']}/claim"
             if read:
                 async with app.state.database.session_factory() as db:
                     slug = await db.scalar(select(Workspace.slug).where(Workspace.id == scope.workspace_id))
@@ -155,6 +169,21 @@ async def test_browser_task_sdk_and_resume(
                         "url": target, "title": "订单", **result_data,
                     })
                     assert foreign.status_code == 404
+                    assert (await peer.post(claim_url, headers=peer_headers)).status_code == 404
+            claim = await client.post(claim_url, headers=headers, json={})
+            if named_url:
+                assert claim.status_code == 200 and claim.json() == received[0]
+                assert (await client.post(claim_url, headers=headers, json={})).status_code == 409
+                assert (await client.post(f"{path}/retry-local")).status_code == 409
+                deferred = await client.post(f"{tasks_url}/{queued['id']}/defer", headers=headers,
+                                             json={"reason": "navigation"})
+                assert deferred.status_code == 200 and "登录" in deferred.json()["message"]
+                assert (await client.post(f"{path}/retry-local")).status_code == 200
+                assert (await client.post(claim_url, headers=headers, json={})).status_code == 200
+            else:
+                assert claim.status_code == 409
+                assert claim.json()["error"]["code"] == "BROWSER_TASK_CONFIRM_PAGE"
+                assert "先打开" in (await client.get(path)).json()["message"]
             wrong = await client.post(result_url, headers=headers, json={
                 "url": display_url, "title": "订单", **result_data,
             })
