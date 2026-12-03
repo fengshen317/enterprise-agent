@@ -19,6 +19,9 @@ services:
     shm_size: 256m
     cap_drop:
       - ALL
+    # 官方 seccomp 按 capability 开启 chroot，Chromium 的用户命名空间沙箱需要该系统调用。
+    cap_add:
+      - SYS_CHROOT
     security_opt:
       - no-new-privileges:true
       - seccomp=${EA_BROWSER_SECCOMP_PROFILE:?请配置匹配 Playwright 版本的 seccomp JSON}

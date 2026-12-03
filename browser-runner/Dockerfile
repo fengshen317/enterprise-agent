@@ -1,15 +1,14 @@
 FROM mcr.microsoft.com/playwright/python:v1.60.0-noble
 
-ENV VIRTUAL_ENV=/opt/browser-runner-venv
-ENV PATH="/opt/browser-runner-venv/bin:$PATH" \
+ENV PYTHONPATH=/opt/browser-runner-deps \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     BROWSER_BIND_HOST=0.0.0.0
 
 WORKDIR /app
 COPY requirements.txt .
-RUN python -m venv "$VIRTUAL_ENV" \
-    && pip install --no-cache-dir -r requirements.txt
+# 基础镜像自带 pip，但没有 ensurepip；用独立目录保留应用的依赖版本。
+RUN python -m pip install --no-cache-dir --target "$PYTHONPATH" -r requirements.txt
 
 COPY --chown=pwuser:pwuser server.py sessions.py egress.py read_schedule.js .
 USER pwuser
