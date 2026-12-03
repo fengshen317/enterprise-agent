@@ -185,7 +185,15 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', positionPanel)
   window.removeEventListener('scroll', positionPanel, true)
 })
-defineExpose({ focus })
+function appendDraft(text: string): boolean {
+  const separator = props.modelValue && !props.modelValue.endsWith('\n') ? '\n' : ''
+  const next = props.modelValue + separator + text
+  if (next.length > LIMIT) return false
+  emit('update:modelValue', next)
+  return true
+}
+
+defineExpose({ focus, appendDraft })
 </script>
 
 <template>

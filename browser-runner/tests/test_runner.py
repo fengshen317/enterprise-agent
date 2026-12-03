@@ -1,0 +1,363 @@
+"""通过实际 Chromium 验证接管、只读和恢复流程。"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from egress import Origin, OriginProxy
+from server import create_app
+from sessions import Settings
+
+_TOKEN = "browser-runner-fixture-token"
+_SLOT = "42" * 16
+_HEADERS = {"Authorization": f"Bearer {_TOKEN}"}
+_LOGIN_PAGE = """
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>排程试点</title>
+<style>
+  #username, #password { position:absolute; left:50px; width:240px; height:28px; }
+  #username { top:45px; }
+  #password { top:90px; }
+</style>
+<form id="login"><input id="username"><input type="password" id="password"><button>登录</button></form>
+<main id="schedule"></main>
+<script>
+  const slot = sessionStorage.getItem("ea-session-slot") ?? "SLOT_VALUE";
+  sessionStorage.setItem("ea-session-slot", slot);
+  const headers = { "X-Session-Slot": slot };
+  const login = document.getElementById("login");
+  const schedule = document.getElementById("schedule");
+  const render = async () => {
+    const response = await fetch("/api/auth/me", { headers });
+    if (!response.ok) return;
+    const authenticated = await response.json();
+    login.hidden = true;
+    if (location.pathname === "/login") {
+      history.replaceState(null, "", "/chat");
+      return;
+    }
+    schedule.dataset.sequenceAccount = authenticated.user.username;
+    schedule.innerHTML = '<div data-sequence-read-table="名称,状态,备注">'
+      + '<div data-sequence-read-row><b data-sequence-read-column="名称">晨会整理</b>'
+      + '<span data-sequence-read-column="状态">已暂停</span>'
+      + '<span data-sequence-read-column="备注">不应返回</span></div>'
+      + '<div data-sequence-read-row><b data-sequence-read-column="名称">资料检查</b>'
+      + '<span data-sequence-read-column="状态">已暂停</span>'
+      + '<span data-sequence-read-column="备注">不应返回</span></div>'
+      + '</div>';
+  };
+  login.onsubmit = async event => {
+    event.preventDefault();
+    await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: document.getElementById("username").value,
+        password: document.getElementById("password").value,
+      }),
+    });
+    await render();
+  };
+  void render();
+</script>
+""".replace("SLOT_VALUE", _SLOT)
+_NATIVE_PAGE = """
+<!doctype html><meta charset="utf-8"><title>表格</title>
+<main data-sequence-account="tester">
+<table><thead><tr><th>序号</th><th>名称</th><th>状态</th></tr></thead><tbody>
+<tr><td>1</td><td>验证归档</td><td>待办</td></tr>
+<tr hidden><td>2</td><td>隐藏记录</td><td>略</td></tr>
+</tbody></table></main>
+"""
+_WRITE_PAGE = """
+<!doctype html><title>边界</title>
+<button autofocus onclick="fetch('/api/schedules', { method: 'POST' }).catch(() => {})">尝试写入</button>
+<img src="PROBE_URL/not-allowed">
+"""
+
+
+@dataclass
+class Site:
+    """测试站点记录请求方法和路径，避免收集输入内容。"""
+
+    url: str = ""
+    probe_url: str = ""
+    redirect_login: bool = False
+    requests: list[tuple[str, str]] = field(default_factory=list)
+
+
+@contextmanager
+def _site() -> Iterator[Site]:
+    """启动一个隔离的回环测试站点。"""
+    site = Site()
+
+    class Handler(BaseHTTPRequestHandler):
+        """提供最小的站点登录和排程页面。"""
+
+        def log_message(self, *_: object) -> None:
+            """关闭访问日志，使测试覆盖真实的静默调用方式。"""
+
+        def _send(
+            self,
+            status: int,
+            content: str = "",
+            *,
+            kind: str = "text/html",
+            **headers: str,
+        ) -> None:
+            """发送带明确长度的测试响应。"""
+            body = content.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", f"{kind}; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            for name, value in headers.items():
+                self.send_header(name.replace("_", "-"), value)
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            """返回页面、登录标记或重定向目标。"""
+            path = self.path.partition("?")[0]
+            site.requests.append(("GET", path))
+            if path == "/schedules":
+                if f"sequence_session_{_SLOT}=test-session" in self.headers.get("Cookie", ""):
+                    self._send(200, _LOGIN_PAGE)
+                else:
+                    self._send(302, Location="/login?return_token=test")
+            elif path == "/login":
+                self._send(200, _LOGIN_PAGE)
+            elif path == "/native":
+                self._send(200, _NATIVE_PAGE)
+            elif path == "/boundary":
+                self._send(200, _WRITE_PAGE.replace("PROBE_URL", site.probe_url))
+            elif path == "/redirect":
+                self._send(302, Location=f"{site.probe_url}/not-allowed")
+            elif path == "/api/auth/me":
+                cookie = self.headers.get("Cookie", "")
+                if self.headers.get("X-Session-Slot") == _SLOT and f"sequence_session_{_SLOT}=test-session" in cookie:
+                    self._send(200, '{"user":{"username":"tester"}}', kind="application/json")
+                else:
+                    self._send(401)
+            else:
+                self._send(404)
+
+        def do_POST(self) -> None:
+            """仅正确的测试登录输入才获取 HttpOnly 会话 Cookie。"""
+            site.requests.append(("POST", self.path))
+            if self.path == "/api/auth/login":
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                if site.redirect_login:
+                    self._send(307, Location="/api/schedules")
+                elif self.headers.get("X-Session-Slot") == _SLOT and body == {
+                    "username": "tester",
+                    "password": "test-only-password",
+                }:
+                    self._send(
+                        200,
+                        "{}",
+                        kind="application/json",
+                        Set_Cookie=f"sequence_session_{_SLOT}=test-session; HttpOnly; Path=/",
+                    )
+                else:
+                    self._send(401)
+            else:
+                self._send(204)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    site.url = f"http://127.0.0.1:{server.server_port}"
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield site
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+
+
+@pytest.fixture
+def chromium_path() -> str | None:
+    """选用环境配置、Windows 上的 Chrome 或 Playwright 自带浏览器。"""
+    executable = os.environ.get("BROWSER_CHROMIUM_EXECUTABLE")
+    if executable:
+        return executable
+    windows_chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    if windows_chrome.is_file():
+        return str(windows_chrome)
+    return None
+
+
+@contextmanager
+def _runner(site: Site, browser: str | None, *, idle: float = 60, capacity: int = 4) -> Iterator[TestClient]:
+    """启动与生产使用相同 ASGI 接口的浏览器运行器。"""
+    config = Settings(
+        origin=Origin.from_setting(site.url),
+        token=_TOKEN,
+        max_sessions=capacity,
+        idle_seconds=idle,
+        executable_path=browser,
+        chromium_sandbox=os.environ.get("BROWSER_CHROMIUM_SANDBOX", "1") == "1",
+    )
+    with TestClient(create_app(config), headers=_HEADERS) as client:
+        yield client
+
+
+def _open(
+    client: TestClient,
+    url: str,
+    *,
+    state: object = None,
+) -> tuple[str, httpx.Response]:
+    """提交带随机 UUID 的会话创建命令。"""
+    identifier = str(uuid4())
+    reply = client.post("/sessions", json={"id": identifier, "url": url, "storage_state": state})
+    return f"/sessions/{identifier}", reply
+
+
+def _manual_login(client: TestClient, session: str) -> None:
+    """通过真实的截图坐标、文字和 Enter 提交测试页面登录表单。"""
+    for payload in (
+        {"kind": "click", "x": 0.08, "y": 0.07},
+        {"kind": "text", "text": "tester"},
+        {"kind": "click", "x": 0.08, "y": 0.13},
+        {"kind": "text", "text": "test-only-password"},
+        {"kind": "key", "key": "Enter"},
+    ):
+        assert client.post(session + "/input", json=payload).status_code == 200
+
+
+def _read_when_ready(client: TestClient, session: str, columns: list[str]) -> httpx.Response:
+    """等待测试站点的异步登录检测和排程加载。"""
+    deadline = time.monotonic() + 3
+    while True:
+        reply = client.post(session + "/read", json={"columns": columns})
+        if reply.status_code != 409 or time.monotonic() > deadline:
+            return reply
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://pilot.test/schedules",
+        "https://pilot.test:444/schedules",
+        "https://elsewhere.test/schedules",
+        "https://pilot.test@another.test/schedules",
+        "https://pilot.test\\@another.test/schedules",
+        "https://%70ilot.test/schedules",
+        "https://pilot.test:0/schedules",
+        "ftp://pilot.test/schedules",
+    ],
+)
+def test_origin_rejects_different_or_ambiguous_authorities(url: str) -> None:
+    """只允许相同协议、主机名和有效端口。"""
+    origin = Origin.from_setting("https://pilot.test")
+    assert origin.allows("https://pilot.test:443/schedules")
+    assert not origin.allows(url)
+
+
+def test_tls_proxy_only_tunnels_its_known_destination() -> None:
+    """代理的 CONNECT 不允许更换站点、端口或协议。"""
+    proxy = OriginProxy(Origin.from_setting("https://pilot.test"))
+    assert proxy._allowed_request(b"CONNECT pilot.test:443 HTTP/1.1\r\n\r\n") == b""
+    assert proxy._allowed_request(b"CONNECT pilot.test:80 HTTP/1.1\r\n\r\n") is None
+    assert proxy._allowed_request(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n") is None
+    assert proxy._allowed_request(b"GET https://pilot.test HTTP/1.1\r\n\r\n") is None
+
+
+def test_live_login_and_storage_restore(chromium_path: str | None) -> None:
+    """验证私有画面、人工登录、列白名单和跨进程登录状态恢复。"""
+    with _site() as site, _runner(site, chromium_path) as client:
+        target = f"{site.url}/schedules"
+        session, created = _open(client, f"{target}?return_token=test#fragment")
+        assert created.status_code == 200, created.json()
+        assert created.json() == {"url": f"{site.url}/login", "title": "排程试点"}
+        assert client.get(session + "/frame", headers={"Authorization": ""}).status_code == 401
+        frame = client.get(session + "/frame")
+        assert frame.status_code == 200
+        assert frame.headers["content-type"] == "image/jpeg"
+        assert frame.headers["cache-control"] == "no-store"
+        assert frame.content.startswith(b"\xff\xd8")
+        assert client.get(session + "/state").json()["code"] == "login_required"
+        assert client.post(session + "/read", json={"columns": ["名称"]}).json()["code"] == "login_required"
+
+        _manual_login(client, session)
+        selected = _read_when_ready(client, session, ["状态", "名称"])
+        assert selected.status_code == 200, selected.json()
+        assert selected.json() == {
+            "url": target,
+            "title": "排程试点",
+            "account": "tester",
+            "columns": ["状态", "名称"],
+            "rows": [["已暂停", "晨会整理"], ["已暂停", "资料检查"]],
+        }
+        assert client.post(session + "/read", json={"columns": ["名"]}).json()["code"] == "unreadable_table"
+        assert client.post(session + "/read", json={"columns": ["名称", "名称"]}).json()["code"] == "invalid_columns"
+        assert client.post(session + "/input", json={"kind": "key", "key": "Control+L"}).status_code == 422
+
+        state = client.get(session + "/state").json()["storage_state"]
+        assert state["session_storage"] == {"ea-session-slot": _SLOT}
+        assert any(cookie["name"] == f"sequence_session_{_SLOT}" and cookie["httpOnly"] for cookie in state["cookies"])
+        fresh, response = _open(client, target)
+        assert response.status_code == 200, response.json()
+        assert client.post(fresh + "/read", json={"columns": ["名称"]}).status_code == 409
+        restored, response = _open(client, target, state=state)
+        assert response.status_code == 200, response.json()
+        assert _read_when_ready(client, restored, ["名称"]).json()["rows"] == [["晨会整理"], ["资料检查"]]
+        assert client.delete(session).status_code == 204
+        assert client.delete(session).status_code == 204
+        assert client.get(session + "/frame").status_code == 404
+
+
+def test_native_table_uses_only_visible_exact_columns(chromium_path: str | None) -> None:
+    """读取普通表格时保留指定顺序并跳过隐藏记录。"""
+    with _site() as site, _runner(site, chromium_path) as client:
+        session, created = _open(client, f"{site.url}/native")
+        assert created.status_code == 200, created.json()
+        response = client.post(session + "/read", json={"columns": ["状态", "名称"]})
+        assert response.status_code == 200, response.json()
+        assert response.json()["rows"] == [["待办", "验证归档"]]
+
+
+def test_redirect_subresource_and_schedule_write_are_blocked(chromium_path: str | None) -> None:
+    """真实浏览器不能通过其他回环端口加载内容，或向排程写接口发请求。"""
+    with _site() as site, _site() as probe, _runner(site, chromium_path) as client:
+        site.probe_url = probe.url
+        assert _open(client, f"{probe.url}/not-allowed")[1].json()["code"] == "origin_blocked"
+        assert _open(client, f"{site.url}/redirect")[1].json()["code"] == "origin_blocked"
+        session, created = _open(client, f"{site.url}/boundary")
+        assert created.status_code == 200, created.json()
+        assert client.post(session + "/input", json={"kind": "key", "key": "Enter"}).status_code == 200
+        site.redirect_login = True
+        login, created = _open(client, f"{site.url}/schedules")
+        assert created.status_code == 200, created.json()
+        _manual_login(client, login)
+        time.sleep(0.2)
+        assert ("POST", "/api/auth/login") in site.requests
+        assert ("POST", "/api/schedules") not in site.requests
+        assert not probe.requests
+
+
+def test_capacity_and_idle_expiry(chromium_path: str | None) -> None:
+    """确认达到容量时拒绝新会话，已有会话空闲后释放容量。"""
+    with _site() as site, _runner(site, chromium_path, idle=1, capacity=1) as client:
+        target = f"{site.url}/native"
+        session, created = _open(client, target)
+        assert created.status_code == 200, created.json()
+        assert _open(client, target)[1].status_code == 429
+        time.sleep(2)
+        assert client.get(session + "/frame").status_code == 404
+        assert _open(client, target)[1].status_code == 200

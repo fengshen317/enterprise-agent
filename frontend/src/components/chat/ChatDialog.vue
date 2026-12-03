@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, useId } from 'vue'
-defineProps<{ title: string }>()
+defineProps<{ title: string; wide?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement | null>(null)
 const titleId = useId()
@@ -20,6 +20,7 @@ onBeforeUnmount(() => {
   <dialog
     ref="dialog"
     class="chat-dialog"
+    :class="{ 'chat-dialog--wide': wide }"
     :aria-labelledby="titleId"
     @cancel.prevent="emit('close')"
     @click.self="emit('close')"
@@ -47,6 +48,7 @@ onBeforeUnmount(() => {
   position: fixed; inset: 0; margin: auto; padding: 0; border: 1px solid $line; border-radius: 14px;
   width: min(448px, calc(100vw - 28px)); max-height: 80dvh; color: $ink; background: $surface;
   box-shadow: 0 20px 64px rgba($ink, .16);
+  &--wide { width: min(880px, calc(100vw - 28px)); max-height: 91dvh; }
   &::backdrop { background: rgba(20, 36, 28, .33); }
   &__body { padding: 22px; }
   header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 15px; }

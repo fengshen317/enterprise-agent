@@ -26,7 +26,8 @@ export interface Activity {
 const labels: Record<string, string> = {
   get_my_run_stats: '查询运行统计', search_knowledge_base: '检索知识库', auto_knowledge_retrieval: '系统自动检索（旧版）',
   list_knowledge_bases: '查看知识库目录', inspect_analysis_data: '检查报表数据', run_python_analysis: '生成分析报表',
-  read_web_page: '读取网页', github_list_files: '浏览源码目录', github_read_file: '读取源码文件',
+  read_web_page: '读取网页', read_browser_result: '读取浏览器结果',
+  github_list_files: '浏览源码目录', github_read_file: '读取源码文件',
   load_skill: '加载技能', search_uploaded_materials: '查找个人材料', read_uploaded_material: '读取个人材料',
   list_scheduled_tasks: '查询定时任务', get_scheduled_task: '读取定时任务', update_plan: '更新工作计划',
   delegate_tasks: '分派子任务', delegate_agent: '执行子任务', ask_user: '询问用户', report_progress: '更新进展',
@@ -332,6 +333,11 @@ function completedRow(call: ToolCall, data: Record<string, unknown>): Partial<Ac
     case 'update_plan': return { title: '已更新工作计划' }
     case 'delegate_agent': return { title: '已完成子任务', detail: typeof data.title === 'string' ? data.title : undefined }
     case 'read_web_page': return { title: '已读取网页', detail: typeof data.url === 'string' ? data.url : undefined }
+    case 'read_browser_result': {
+      const environment = data.mode === 'local' ? '本地浏览器' : '云端浏览器'
+      const rows = typeof data.row_count === 'number' ? data.row_count : 0
+      return { title: '已读取浏览器结果', detail: `${environment} · ${rows} 条数据` }
+    }
     case 'github_read_file': return { title: '已读取源码文件', detail: typeof data.path === 'string' ? data.path : undefined }
     default: return {}
   }

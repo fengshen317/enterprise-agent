@@ -38,6 +38,20 @@ export class ApiError extends Error {
   }
 }
 
+async function responseError(response: Response, path: string): Promise<ApiError> {
+  if (response.status === 401 && !path.startsWith('/api/auth/')) notifyUnauthorized()
+  // 只展示后端定义的公开错误，避免直接回显代理页或服务器异常文本。
+  let message = '服务暂时不可用'
+  try {
+    const body: unknown = await response.json()
+    if (typeof body === 'object' && body !== null && 'error' in body) {
+      const error = body.error
+      if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') message = error.message
+    }
+  } catch { /* 非 JSON 错误使用统一提示。 */ }
+  return new ApiError(message, response.status, response.headers.get('X-Request-ID'))
+}
+
 export async function requestJson(path: string, init: RequestInit = {}, timeoutMs?: number): Promise<unknown> {
   const controller = new AbortController()
   const method = (init.method ?? 'GET').toUpperCase()
@@ -53,19 +67,7 @@ export async function requestJson(path: string, init: RequestInit = {}, timeoutM
       headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...securityHeaders(), ...init.headers },
     })
     requestId = response.headers.get('X-Request-ID')
-    if (!response.ok) {
-      if (response.status === 401 && !path.startsWith('/api/auth/')) notifyUnauthorized()
-      // 只展示后端定义的公开错误，不直接回显代理页或服务器异常文本。
-      let message = '服务暂时不可用'
-      try {
-        const body: unknown = await response.json()
-        if (typeof body === 'object' && body !== null && 'error' in body) {
-          const error = body.error
-          if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') message = error.message
-        }
-      } catch { /* 非 JSON 错误使用统一提示。 */ }
-      throw new ApiError(message, response.status, requestId)
-    }
+    if (!response.ok) throw await responseError(response, path)
     if (response.status === 204) return null
     return await response.json() as unknown
   } catch (error) {
@@ -79,6 +81,30 @@ export async function requestJson(path: string, init: RequestInit = {}, timeoutM
 
 export async function getJson(path: string): Promise<unknown> {
   return requestJson(path)
+}
+
+export async function requestJpeg(path: string, signal: AbortSignal): Promise<Blob> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), READ_TIMEOUT_MS)
+  try {
+    const response = await fetch(API_BASE_URL + path, {
+      credentials: 'include',
+      cache: 'no-store',
+      signal: AbortSignal.any([signal, controller.signal]),
+      headers: { Accept: 'image/jpeg', ...securityHeaders() },
+    })
+    if (!response.ok) throw await responseError(response, path)
+    if (response.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase() !== 'image/jpeg') {
+      throw new ApiError('浏览器画面格式不正确', 502)
+    }
+    return await response.blob()
+  } catch (error) {
+    if (signal.aborted || error instanceof ApiError) throw error
+    if (controller.signal.aborted) throw new ApiError('读取浏览器画面超时', HTTP_TIMEOUT_STATUS)
+    throw new ApiError('无法连接服务，请稍后重试', 0)
+  } finally {
+    clearTimeout(timeout)
+  }
 }
 
 const FORM_TIMEOUT_MS = 60000
@@ -98,18 +124,7 @@ export async function requestForm(path: string, form: FormData): Promise<unknown
         ...securityHeaders(),
       },
     })
-    if (!response.ok) {
-      if (response.status === 401 && !path.startsWith('/api/auth/')) notifyUnauthorized()
-      let message = '服务暂时不可用'
-      try {
-        const body: unknown = await response.json()
-        if (typeof body === 'object' && body !== null && 'error' in body) {
-          const error = body.error
-          if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') message = error.message
-        }
-      } catch { /* 非 JSON 错误使用统一提示。 */ }
-      throw new ApiError(message, response.status, response.headers.get('X-Request-ID'))
-    }
+    if (!response.ok) throw await responseError(response, path)
     if (response.status === 204) return null
     return await response.json() as unknown
   } catch (error) {

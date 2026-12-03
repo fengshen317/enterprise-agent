@@ -5,6 +5,7 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import SchedulesView from './SchedulesView.vue'
 import * as api from '../api/schedules'
 import * as chat from '../api/chat'
+import { useAuthStore } from '../stores/auth'
 
 vi.mock(import('../api/schedules'), async original => ({ ...await original(), listSchedules: vi.fn(), getSchedule: vi.fn(), createSchedule: vi.fn(), updateSchedule: vi.fn(), updateScheduleEnabled: vi.fn(), updateScheduleWeChatPush: vi.fn(), deleteSchedule: vi.fn(), runScheduleNow: vi.fn() }))
 vi.mock('../api/chat', () => ({ listConversations: vi.fn(), createConversation: vi.fn() }))
@@ -48,7 +49,12 @@ beforeEach(() => {
 async function setup(path = '/schedules') {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/schedules', component: SchedulesView }, { path: '/chat/:id', component: { template: '<div>问答</div>' } }] })
   await router.push(path)
-  const wrapper = mount(SchedulesView, { global: { plugins: [createPinia(), router] } })
+  const pinia = createPinia()
+  useAuthStore(pinia).session = {
+    user: { id: 'u1', username: 'schedule-user', display_name: '用户' },
+    workspaces: [], csrf_token: '', expires_at: '',
+  }
+  const wrapper = mount(SchedulesView, { global: { plugins: [pinia, router] } })
   await flushPromises()
   return wrapper
 }
@@ -59,6 +65,10 @@ it('读取并展示当前用户的定时任务', async () => {
   expect(wrapper.text()).toContain('每日工作')
   expect(wrapper.text()).toContain('0 9 * * *')
   expect(wrapper.text()).toContain('已启用')
+  expect(wrapper.get('.schedules').attributes('data-sequence-account')).toBe('schedule-user')
+  const row = wrapper.get('[data-sequence-read-table="名称,状态"] [data-sequence-read-row]')
+  expect(row.get('[data-sequence-read-column="名称"]').text()).toBe('晨报')
+  expect(row.get('[data-sequence-read-column="状态"]').text()).toBe('已启用')
   wrapper.unmount()
 })
 

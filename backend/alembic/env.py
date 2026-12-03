@@ -11,6 +11,7 @@ from app.models.admin_audit import AdminAudit
 from app.models.agent import AgentCapability, AgentProfile, WorkspaceToolPolicy
 from app.models.approval import Approval, ApprovalEvent
 from app.models.base import Base
+from app.models.browser import BrowserRecord
 from app.models.channel import (
     ChannelAccount,
     ChannelApp,
@@ -49,6 +50,7 @@ assert all(
         Workspace,
         WorkspaceMembership,
         AuthSession,
+        BrowserRecord,
         LoginLimit,
         ToolCall,
         ScheduledTask,

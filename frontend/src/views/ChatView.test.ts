@@ -4,6 +4,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import ChatView from './ChatView.vue'
 import * as composerApi from '../api/chatComposer'
+import { createBrowserPairing, getBrowserCapabilities, listLocalBrowserResults } from '../api/browser'
 import { getConnector, savePersonalAccount, type ConnectorDetail } from '../api/connectors'
 import { listPersonalModels } from '../api/personalModels'
 
@@ -18,6 +19,7 @@ import { getToolCalls, type ToolCall } from '../api/tools'
 import { useAuthStore } from '../stores/auth'
 
 vi.mock('../api/agents', () => ({ listAgents: vi.fn() }))
+vi.mock('../api/browser', () => ({ createBrowserPairing: vi.fn(), getBrowserCapabilities: vi.fn(), listLocalBrowserResults: vi.fn() }))
 vi.mock('../api/connectors', async original => ({
   ...await original<typeof import('../api/connectors')>(), getConnector: vi.fn(), savePersonalAccount: vi.fn(),
 }))
@@ -111,6 +113,38 @@ it('从 QQ 邮箱进入问答只预填草稿，且不覆盖正在编辑的内容
   await router.push('/chat?plugin=qq_mail')
   await flushPromises()
   expect(composer.element.value).toBe('保留这条草稿')
+  expect(api.createRun).not.toHaveBeenCalled()
+  expect(api.createConversation).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('通过聊天工具配对本机扩展，并把读取结果追加到现有草稿', async () => {
+  const id = '580ef5af-1810-47f5-a10a-9e218ec10a1b'
+  vi.mocked(getBrowserCapabilities).mockResolvedValue({ local_enabled: true, cloud_enabled: false })
+  vi.mocked(createBrowserPairing).mockResolvedValue({ code: 'TEST-CODE', expires_at: '2026-12-02T15:00:00Z' })
+  vi.mocked(listLocalBrowserResults).mockResolvedValue([{
+    id, url: 'https://example.test/schedules', title: '<script>读取页面</script>',
+    columns: ['状态'], rows: [['已启用']], mode: 'local', created_at: '2026-12-02T14:00:00Z',
+  }])
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  const composer = wrapper.get<HTMLTextAreaElement>('.chat-composer textarea')
+  await composer.setValue('已有问题')
+  await wrapper.get('[aria-label="更多功能"]').trigger('click')
+  await wrapper.get('.chat-composer__panel button[aria-haspopup="dialog"]').trigger('click')
+  await flushPromises()
+  const panel = wrapper.get('dialog')
+  expect(panel.get('td').text()).toBe('已启用')
+  expect(panel.find('script').exists()).toBe(false)
+  await panel.findAll('button').find(button => button.text() === '生成配对码')!.trigger('click')
+  await flushPromises()
+  expect(panel.text()).toContain('TEST-CODE')
+  await panel.get('.browser-read__primary').trigger('click')
+  await flushPromises()
+  expect(wrapper.find('dialog').exists()).toBe(false)
+  expect(composer.element.value).toBe('已有问题\n请读取浏览器结果并概括表格内容（浏览器结果编号：' + id + '）')
   expect(api.createRun).not.toHaveBeenCalled()
   expect(api.createConversation).not.toHaveBeenCalled()
   wrapper.unmount()

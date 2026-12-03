@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import CronBuilder from '../components/CronBuilder.vue'
+import { useAuthStore } from '../stores/auth'
 import { createConversation, listConversations, type Conversation } from '../api/chat'
 import {
   createSchedule, deleteSchedule, getSchedule, listSchedules, runScheduleNow, scheduleCalendars,
@@ -12,6 +13,7 @@ const pageSize = 20
 const excerptLength = 120
 
 const route = useRoute()
+const auth = useAuthStore()
 const items = ref<Schedule[]>([])
 const conversations = ref<Conversation[]>([])
 const loading = ref(false)
@@ -219,7 +221,10 @@ onBeforeUnmount(() => { alive = false; revision++ })
 </script>
 
 <template>
-  <section class="schedules">
+  <section
+    class="schedules"
+    :data-sequence-account="auth.session?.user.username"
+  >
     <header class="schedules__heading">
       <div>
         <h1>定时任务</h1><p class="schedules__description">
@@ -413,18 +418,23 @@ onBeforeUnmount(() => { alive = false; revision++ })
       <div
         class="schedules__results"
         :aria-busy="loading"
+        :data-sequence-read-table="!loading && !error ? '名称,状态' : undefined"
       >
         <article
           v-for="item in items"
           :key="item.id"
           class="schedules__item"
+          data-sequence-read-row
         >
           <div class="schedules__item-main">
             <div class="schedules__identity">
               <div class="schedules__item-heading">
-                <h3>{{ item.name }}</h3>
+                <h3 data-sequence-read-column="名称">
+                  {{ item.name }}
+                </h3>
                 <span
                   class="schedules__state"
+                  data-sequence-read-column="状态"
                   :class="{
                     'schedules__state--on': item.enabled && !item.calendar_waiting_year,
                     'schedules__state--waiting': item.calendar_waiting_year,

@@ -1,0 +1,65 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  font-size: 14px;
+}
+
+body {
+  margin: 0;
+  min-width: 310px;
+  color: CanvasText;
+  background: Canvas;
+}
+
+main {
+  padding: 18px;
+}
+
+h1 {
+  margin: 0 0 16px;
+  font-size: 17px;
+}
+
+form {
+  display: grid;
+  gap: 7px;
+  margin: 0 0 14px;
+}
+
+form + form {
+  padding-top: 14px;
+  border-top: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+}
+
+input, button {
+  box-sizing: border-box;
+  padding: 8px;
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, CanvasText 35%, transparent);
+  border-radius: 5px;
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+p {
+  margin: 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#destination {
+  font-size: 12px;
+}
+
+#status:not(:empty) {
+  border-inline-start: 3px solid currentColor;
+  padding-inline-start: 8px;
+}

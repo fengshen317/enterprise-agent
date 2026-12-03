@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Sequence 浏览器只读助手</title>
+    <link rel="stylesheet" href="popup.css">
+    <script type="module" src="popup.mjs"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Sequence 浏览器只读助手</h1>
+      <form id="pair-form">
+        <label for="server">Sequence 服务地址</label>
+        <input id="server" type="url" placeholder="https://sequence.example.com"
+          autocomplete="off" required maxlength="2048">
+        <label for="code">一次性配对码</label>
+        <input id="code" type="password" autocomplete="off" required maxlength="128">
+        <button id="pair" type="submit" disabled>配对设备</button>
+      </form>
+      <form id="snapshot-form">
+        <label for="columns">要读取的列名</label>
+        <input id="columns" type="text" placeholder="名称，状态" autocomplete="off"
+          spellcheck="false" required maxlength="1620">
+        <p id="destination">配对后可上传当前标签页的标题、页面地址和指定列。</p>
+        <button id="snapshot" type="submit" disabled>读取并上传</button>
+      </form>
+      <p id="status" role="status" aria-live="polite"></p>
+    </main>
+  </body>
+</html>

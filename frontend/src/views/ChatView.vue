@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
+import type { BrowserResult } from '../api/browser'
 import { listAgents, type Agent } from '../api/agents'
 import type { Approval } from '../api/approvals'
 import ChatDialog from '../components/chat/ChatDialog.vue'
@@ -12,6 +13,7 @@ import AnswerMessage from '../components/chat/AnswerMessage.vue'
 import ApprovalCard from '../components/chat/ApprovalCard.vue'
 import CapabilityDrawer from '../components/chat/CapabilityDrawer.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
+import BrowserReadPanel from '../components/chat/BrowserReadPanel.vue'
 import ConnectorConfigDialog from './connectors/ConnectorConfigDialog.vue'
 import ChatFileCard from '../components/chat/ChatFileCard.vue'
 import type { SourceChunk } from '../components/chat/ChunkSourceCard.vue'
@@ -41,6 +43,7 @@ const approval = ref<Approval | null>(null)
 const selectedAgentId = ref<string | null>(null)
 const drawerOpen = ref(false)
 const mailDialogOpen = ref(false)
+const browserPanelOpen = ref(false)
 const meetingQuestion = '请在我的 QQ 邮箱里找到最近一封项目会议通知，读取正文并告诉我会议时间。'
 const loading = ref(false)
 const submitting = ref(false)
@@ -257,6 +260,19 @@ async function resumeMailQuestion(): Promise<void> {
   mailDialogOpen.value = false
   if (!input.value.trim()) writeDraft(meetingQuestion)
   await nextTick()
+  void composer.value?.focus()
+}
+function insertBrowserResult(result: BrowserResult): boolean {
+  // 页面文字来自外部站点，草稿只引用服务端保存的结果编号。
+  const reference = '（浏览器结果编号：' + result.id + '）'
+  if (input.value.includes(reference)) return true
+  const wasEmpty = !input.value.trim()
+  const added = composer.value?.appendDraft('请读取浏览器结果并概括表格内容' + reference) ?? false
+  if (added && wasEmpty && pendingQuestion.value) newTopic.value = true
+  return added
+}
+function closeBrowserPanel(): void {
+  browserPanelOpen.value = false
   void composer.value?.focus()
 }
 const sourceSelection = ref<{ chunks: SourceChunk[]; index: number | null } | null>(null)
@@ -496,7 +512,10 @@ watch(sendModeKey, key => {
   catch { sendMode.value = 'enter' }
 }, { immediate: true })
 watch(currentId, loadConversation, { immediate: true })
-watch(fileDraftKey, () => { mailDialogOpen.value = false }, { flush: 'sync' })
+watch(fileDraftKey, () => {
+  mailDialogOpen.value = false
+  browserPanelOpen.value = false
+}, { flush: 'sync' })
 watch(() => route.query.history, async value => {
   if (value !== '1') return
   dialog.value = 'history'
@@ -870,6 +889,14 @@ onBeforeUnmount(() => {
             >
               查邮箱里的会议通知
             </button>
+            <button
+              type="button"
+              :disabled="active || loading || submitting"
+              aria-haspopup="dialog"
+              @click="close(); browserPanelOpen = true"
+            >
+              浏览器读取
+            </button>
             <RouterLink
               class="chat__material-link"
               to="/materials"
@@ -1077,6 +1104,11 @@ onBeforeUnmount(() => {
         {{ controls.compressing ? '正在压缩…' : '压缩上下文' }}
       </button>
     </ChatDialog>
+    <BrowserReadPanel
+      v-if="browserPanelOpen"
+      :use-result="insertBrowserResult"
+      @close="closeBrowserPanel"
+    />
     <ConnectorConfigDialog
       v-if="mailDialogOpen"
       connector-key="qq_mail"

@@ -1,0 +1,504 @@
+"""管理固定站点上的独立 Chromium 会话。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, TypeVar, cast
+from urllib.parse import urlsplit, urlunsplit
+from uuid import UUID
+
+from playwright.async_api import (
+    Browser,
+    BrowserType,
+    Error,
+    Frame,
+    Page,
+    Request,
+    Route,
+    StorageState,
+    ViewportSize,
+    WebSocketRoute,
+)
+
+from egress import Origin
+
+_VIEWPORT: ViewportSize = {"width": 1280, "height": 800}
+_ACTION_TIMEOUT = 7.5
+_START_TIMEOUT = 8
+_CLOSE_TIMEOUT = 3
+_LOCK_TIMEOUT = 2
+_PAGE_READY_TIMEOUT_MS = 2500
+_MAX_COLUMNS = 20
+_MAX_ROWS = 100
+_MAX_CELL_CHARS = 500
+_MAX_TOTAL_CHARS = 20_000
+_MAX_INPUT_CHARS = 2_000
+_MAX_COLUMN_CHARS = 200
+_SLOT_KEY = "ea-session-slot"
+_SLOT_FORMAT = re.compile(r"[0-9a-f]{32}")
+_SAFE_ACTIVITIES = {"GET", "HEAD", "OPTIONS"}
+_SAFE_KEYS = frozenset(
+    {
+        "Enter",
+        "Tab",
+        "Shift+Tab",
+        "Backspace",
+        "Delete",
+        "Escape",
+        "Space",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+        "Control+A",
+        "Meta+A",
+        "ControlOrMeta+A",
+    }
+)
+_READ_PAGE = Path(__file__).with_name("read_schedule.js").read_text(encoding="utf-8")
+T = TypeVar("T")
+
+
+class RunnerError(Exception):
+    """向内部调用者返回预定义错误，避免泄露 Playwright 的原始异常。"""
+
+    def __init__(self, code: str, detail: str, status: int) -> None:
+        """记录可对外返回的固定消息及状态码。"""
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.status = status
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """由部署方配置的固定站点、授权和资源限制。"""
+
+    origin: Origin
+    token: str = field(repr=False)
+    account_selector: str = "[data-sequence-account]"
+    login_path: str = "/api/auth/login"
+    login_page: str = "/login"
+    max_sessions: int = 4
+    idle_seconds: float = 900
+    executable_path: str | None = None
+    chromium_sandbox: bool = True
+
+    @classmethod
+    def from_environment(cls) -> Settings:
+        """解析运行器环境变量并拒绝空的关键配置。"""
+        token = os.environ.get("BROWSER_RUNNER_TOKEN", "")
+        if not token or any(not 33 <= ord(character) <= 126 for character in token):
+            raise ValueError("需要配置有效的 BROWSER_RUNNER_TOKEN")
+        origin = Origin.from_setting(os.environ.get("BROWSER_ALLOWED_ORIGIN", ""))
+        login_path = os.environ.get("BROWSER_LOGIN_PATH", "/api/auth/login")
+        login_page = os.environ.get("BROWSER_LOGIN_PAGE", "/login")
+        for path in (login_path, login_page):
+            if not path.startswith("/") or path.startswith("//") or any(character in path for character in "?#\\%"):
+                raise ValueError("BROWSER_LOGIN_PATH 和 BROWSER_LOGIN_PAGE 需要配置为同源绝对路径")
+        account_selector = os.environ.get("BROWSER_ACCOUNT_SELECTOR", "[data-sequence-account]")
+        max_sessions = int(os.environ.get("BROWSER_MAX_SESSIONS", "4"))
+        idle_seconds = int(os.environ.get("BROWSER_IDLE_SECONDS", "900"))
+        sandbox = os.environ.get("BROWSER_CHROMIUM_SANDBOX", "1")
+        if not account_selector.strip() or not 1 <= max_sessions <= 20 or not 1 <= idle_seconds <= 3600:
+            raise ValueError("浏览器选择器、会话数量或空闲时长配置不合法")
+        if sandbox not in {"0", "1"}:
+            raise ValueError("BROWSER_CHROMIUM_SANDBOX 需要为 0 或 1")
+        return cls(
+            origin=origin,
+            token=token,
+            account_selector=account_selector,
+            login_path=login_path,
+            login_page=login_page,
+            max_sessions=max_sessions,
+            idle_seconds=idle_seconds,
+            executable_path=os.environ.get("BROWSER_CHROMIUM_EXECUTABLE") or None,
+            chromium_sandbox=sandbox == "1",
+        )
+
+
+def _state_for_origin(
+    state: object,
+    origin: Origin,
+) -> tuple[StorageState | None, dict[str, str]]:
+    """仅恢复站点 Cookie、同源 LocalStorage 和 Sequence 标签页槽位。"""
+    if state is None:
+        return None, {}
+    if not isinstance(state, dict):
+        raise RunnerError("invalid_state", "登录状态格式无效", 422)
+    cookies = state.get("cookies")
+    origins = state.get("origins")
+    session_storage = state.get("session_storage", {})
+    if (
+        not isinstance(cookies, list)
+        or not isinstance(origins, list)
+        or not isinstance(session_storage, dict)
+        or any(not isinstance(cookie, dict) for cookie in cookies)
+        or any(not isinstance(item, dict) for item in origins)
+    ):
+        raise RunnerError("invalid_state", "登录状态格式无效", 422)
+    saved_cookies = []
+    for cookie in cookies:
+        domain = cookie.get("domain")
+        if not isinstance(domain, str):
+            continue
+        domain = domain.lower()
+        if domain == origin.host or (
+            domain.startswith(".") and (origin.host == domain[1:] or origin.host.endswith(domain))
+        ):
+            saved_cookies.append(cookie)
+    saved_origins = [
+        {"origin": origin.url, "localStorage": item["localStorage"]}
+        for item in origins
+        if item.get("origin") == origin.url and isinstance(item.get("localStorage"), list)
+    ]
+    slot = session_storage.get(_SLOT_KEY)
+    saved_session = {_SLOT_KEY: slot} if isinstance(slot, str) and _SLOT_FORMAT.fullmatch(slot) else {}
+    return cast(StorageState, {"cookies": saved_cookies, "origins": saved_origins}), saved_session
+
+
+# Playwright 在回调对象上缓存绑定方法的包装器，因此这里保留实例字典。
+@dataclass
+class Session:
+    """每个会话拥有各自的 Chromium 进程和运行锁。"""
+
+    settings: Settings
+    browser: Browser | None = None
+    page: Page | None = None
+    target_url: str = ""
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_used: float = field(default_factory=time.monotonic)
+    closed: bool = False
+    blocked_navigation: bool = False
+
+    async def start(self, chromium: BrowserType, proxy_url: str, url: str, state: object) -> dict[str, str]:
+        """启动浏览器，安装出站约束后进入配置的试点站点。"""
+        self.target_url = url
+        storage_state, session_storage = _state_for_origin(state, self.settings.origin)
+        self.browser = await chromium.launch(
+            executable_path=self.settings.executable_path,
+            headless=True,
+            chromium_sandbox=self.settings.chromium_sandbox,
+            proxy={"server": proxy_url, "bypass": "<-loopback>"},
+            env={key: value for key, value in os.environ.items() if key != "BROWSER_RUNNER_TOKEN"},
+            args=[
+                "--disable-quic",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            ],
+            timeout=_START_TIMEOUT * 1000,
+        )
+        context = await self.browser.new_context(
+            storage_state=storage_state,
+            service_workers="block",
+            accept_downloads=False,
+            viewport=_VIEWPORT,
+            device_scale_factor=1,
+        )
+        await context.route("**/*", self._route_request)
+        await context.route_web_socket("**/*", self._close_websocket)
+        context.set_default_timeout(_ACTION_TIMEOUT * 1000)
+        if session_storage:
+            # 在站点脚本读取标签页槽位前恢复，且只注入到该站点的顶层文档。
+            origin_js = json.dumps(self.settings.origin.url)
+            slot_key = json.dumps(_SLOT_KEY)
+            slot_value = json.dumps(session_storage[_SLOT_KEY])
+            await context.add_init_script(
+                f"if (top === self && location.origin === {origin_js} && !sessionStorage.getItem({slot_key})) "
+                f"sessionStorage.setItem({slot_key}, {slot_value});"
+            )
+        self.page = await context.new_page()
+        self.page.on("request", self._observe_navigation)
+        self.page.on("framenavigated", self._check_main_frame)
+        context.on("page", self._close_popup)
+        await self.page.goto(url, wait_until="domcontentloaded")
+        return await self.details()
+
+    async def _route_request(self, route: Route) -> None:
+        """阻止访问其他站点并只放行配置的登录写请求。"""
+        request = route.request
+        if not self.settings.origin.allows(request.url):
+            self._observe_navigation(request)
+            await route.abort("blockedbyclient")
+            return
+        if request.method in _SAFE_ACTIVITIES:
+            await route.continue_()
+            return
+        if request.method != "POST" or urlsplit(request.url).path != self.settings.login_path:
+            await route.abort("blockedbyclient")
+            return
+        # 登录接口只预期返回 JSON。跟随 307/308 会把登录正文提交到其他路径。
+        try:
+            response = await route.fetch(max_redirects=0, timeout=_ACTION_TIMEOUT * 1000)
+        except Error:
+            await route.abort("failed")
+            return
+        try:
+            if 300 <= response.status < 400:
+                await route.abort("blockedbyclient")
+            else:
+                await route.fulfill(response=response)
+        finally:
+            await response.dispose()
+
+    def _observe_navigation(self, request: Request) -> None:
+        """记录顶层重定向，涵盖 Playwright 路由回调只触发一次的链路。"""
+        if self.page is None or not request.is_navigation_request() or self.settings.origin.allows(request.url):
+            return
+        try:
+            if request.frame == self.page.main_frame:
+                self.blocked_navigation = True
+        except Error:
+            # 某些 Chromium 导航请求先于帧创建，此时由代理和帧事件继续校验。
+            pass
+
+    def _check_main_frame(self, frame: Frame) -> None:
+        """拒绝显示离开站点的顶层文档，包括浏览器内建错误页。"""
+        if self.page is not None and frame == self.page.main_frame and not self.settings.origin.allows(frame.url):
+            self.blocked_navigation = True
+
+    @staticmethod
+    async def _close_websocket(socket: WebSocketRoute) -> None:
+        """禁止打开可双向发送消息的 WebSocket 通道。"""
+        await socket.close(code=1008, reason="Read-only browser pilot")
+
+    @staticmethod
+    async def _close_popup(page: Page) -> None:
+        """只允许操作创建时的主界面，避免登录输入落到另一个窗口。"""
+        try:
+            await page.close()
+        except Error:
+            pass
+
+    def active_page(self) -> Page:
+        """读取当前主页面，确认页面和会话仍可用。"""
+        if self.blocked_navigation:
+            raise RunnerError("origin_blocked", "页面跳转到了试点站点之外，请重新打开会话", 422)
+        if self.closed or self.page is None or self.page.is_closed():
+            raise RunnerError("session_gone", "浏览器会话已结束", 404)
+        if not self.settings.origin.allows(self.page.url):
+            raise RunnerError("origin_blocked", "页面跳转到了试点站点之外，请重新打开会话", 422)
+        return self.page
+
+    async def details(self) -> dict[str, str]:
+        """给出页面标题和去除查询串、片段的同源地址。"""
+        page = self.active_page()
+        title = (await page.title())[:300]
+        url = urlsplit(self.active_page().url)
+        return {"url": urlunsplit((url.scheme, url.netloc, url.path, "", "")), "title": title}
+
+    async def frame(self) -> bytes:
+        """从批准页面获取和输入坐标对应的 JPEG。"""
+        page = self.active_page()
+        frame = await page.screenshot(type="jpeg", quality=65, timeout=_ACTION_TIMEOUT * 1000)
+        self.active_page()
+        return frame
+
+    async def input(self, payload: dict[str, Any]) -> dict[str, str]:
+        """将人工指令转成固定的鼠标、键盘或纯文字输入。"""
+        page = self.active_page()
+        kind = payload.get("kind")
+        if kind == "click":
+            x, y = payload.get("x"), payload.get("y")
+            if (
+                not isinstance(x, (int, float))
+                or not isinstance(y, (int, float))
+                or isinstance(x, bool)
+                or isinstance(y, bool)
+                or not (0 <= x <= 1 and 0 <= y <= 1)
+            ):
+                raise RunnerError("invalid_input", "点击位置必须为 0 到 1 的归一化坐标", 422)
+            width, height = _VIEWPORT["width"], _VIEWPORT["height"]
+            await page.mouse.click(min(math.floor(x * width), width - 1), min(math.floor(y * height), height - 1))
+        elif kind == "key":
+            key = payload.get("key")
+            if not isinstance(key, str) or key not in _SAFE_KEYS:
+                raise RunnerError("invalid_input", "此按键不在接管范围内", 422)
+            await page.keyboard.press(key)
+        elif kind == "text":
+            text = payload.get("text")
+            if not isinstance(text, str) or not text or len(text) > _MAX_INPUT_CHARS:
+                raise RunnerError("invalid_input", "输入文字长度无效", 422)
+            await page.keyboard.insert_text(text)
+        else:
+            raise RunnerError("invalid_input", "接管操作类型无效", 422)
+        return await self.details()
+
+    async def _read_page(self, columns: list[str] | None) -> dict[str, Any]:
+        """以固定脚本验证登录标记并按需提取可见列。"""
+        result = cast(
+            dict[str, Any],
+            await self.active_page().evaluate(
+                _READ_PAGE,
+                {
+                    "columns": columns,
+                    "accountSelector": self.settings.account_selector,
+                    "rowLimit": _MAX_ROWS,
+                    "cellLimit": _MAX_CELL_CHARS,
+                    "textLimit": _MAX_TOTAL_CHARS,
+                },
+            ),
+        )
+        self.active_page()
+        error = result.get("error")
+        if error == "login_required":
+            raise RunnerError(error, "请先登录试点站点并打开指定页面", 409)
+        if error == "unreadable_table":
+            raise RunnerError(error, "页面未找到包含指定列的唯一可读表格", 422)
+        if error == "read_limit":
+            raise RunnerError(error, "指定列的数据超出一次读取的行数或文字限制", 422)
+        return result
+
+    async def _prepare_target(self) -> None:
+        """Sequence 登录后会进入聊天页，读取前让同一个标签页回到任务目标。"""
+        page = self.active_page()
+        current = urlsplit(page.url)
+        target = urlsplit(self.target_url)
+        if current.path.rstrip("/") == self.settings.login_page.rstrip("/"):
+            raise RunnerError("login_required", "请先登录试点站点", 409)
+        if (current.path, current.query, current.fragment) != (target.path, target.query, target.fragment):
+            await page.goto(self.target_url, wait_until="domcontentloaded")
+        current_path = urlsplit(self.active_page().url).path.rstrip("/")
+        if current_path == self.settings.login_page.rstrip("/"):
+            raise RunnerError("login_required", "请先登录试点站点", 409)
+        if current_path != target.path.rstrip("/"):
+            raise RunnerError("target_unavailable", "试点页面未加载任务的初始地址", 409)
+
+    async def _wait_for_visible(self, selector: str) -> None:
+        """为页面异步认证或排程刷新保留短暂等待窗口。"""
+        try:
+            await self.active_page().locator(selector).first.wait_for(state="visible", timeout=_PAGE_READY_TIMEOUT_MS)
+        except Error:
+            self.active_page()
+
+    async def read(self, requested: object) -> dict[str, Any]:
+        """读取请求声明的列并保留列顺序，列名必须精确匹配页面。"""
+        if (
+            not isinstance(requested, list)
+            or not 1 <= len(requested) <= _MAX_COLUMNS
+            or any(not isinstance(item, str) or not item.strip() or len(item) > _MAX_COLUMN_CHARS for item in requested)
+            or len(set(requested)) != len(requested)
+        ):
+            raise RunnerError("invalid_columns", "请指定 1 到 20 个有效且不重复的列名", 422)
+        await self._prepare_target()
+        await self._wait_for_visible("[data-sequence-read-table]:visible, table:visible")
+        result = await self._read_page(requested)
+        return {**(await self.details()), **result}
+
+    async def state(self) -> dict[str, Any]:
+        """仅在确认登录的页面导出该站点登录状态。"""
+        await self._prepare_target()
+        await self._wait_for_visible(self.settings.account_selector)
+        await self._read_page(None)
+        page = self.active_page()
+        slot = await page.evaluate("(key) => sessionStorage.getItem(key)", _SLOT_KEY)
+        state = cast(dict[str, Any], await page.context.storage_state())
+        state["session_storage"] = {_SLOT_KEY: slot}
+        filtered, session_storage = _state_for_origin(state, self.settings.origin)
+        await self._read_page(None)
+        return {"storage_state": {**(filtered or {}), "session_storage": session_storage}}
+
+    async def close(self) -> None:
+        """正常回收会话进程，并限制等待时间。"""
+        self.closed = True
+        if self.browser is not None:
+            try:
+                await asyncio.wait_for(self.browser.close(), _CLOSE_TIMEOUT)
+            except (Error, TimeoutError):
+                pass
+
+
+class Sessions:
+    """管理进程内会话配额、串行调用和空闲回收。"""
+
+    def __init__(self, settings: Settings, chromium: BrowserType, proxy_url: str) -> None:
+        """初始化单工作进程的会话索引。"""
+        self.settings = settings
+        self.chromium = chromium
+        self.proxy_url = proxy_url
+        self._sessions: dict[UUID, Session] = {}
+
+    async def create(self, identifier: UUID, url: str, state: object) -> dict[str, str]:
+        """启动指定 ID 的新会话，预留配额以避免并发超量。"""
+        if identifier in self._sessions:
+            raise RunnerError("duplicate_session", "浏览器会话已存在", 409)
+        if len(self._sessions) >= self.settings.max_sessions:
+            raise RunnerError("session_limit", "当前云浏览器会话已满", 429)
+        if not self.settings.origin.allows(url):
+            raise RunnerError("origin_blocked", "起始地址超出配置的试点站点", 422)
+        session = Session(self.settings)
+        self._sessions[identifier] = session
+        started = False
+        try:
+            async with session.lock:
+                async with asyncio.timeout(_START_TIMEOUT):
+                    result = await session.start(self.chromium, self.proxy_url, url, state)
+                    started = True
+                    return result
+        except (Error, TimeoutError):
+            if session.blocked_navigation:
+                raise RunnerError("origin_blocked", "起始页跳转到了试点站点之外", 422) from None
+            raise RunnerError("browser_start_failed", "浏览器或试点页面暂时无法打开", 502) from None
+        finally:
+            session.last_used = time.monotonic()
+            if not started:
+                await self.close(identifier)
+
+    async def use(self, identifier: UUID, operation: Callable[[Session], Awaitable[T]]) -> T:
+        """串行执行同会话的访问，超时返回可预期的固定错误。"""
+        session = self._sessions.get(identifier)
+        if session is None:
+            raise RunnerError("session_gone", "浏览器会话已结束", 404)
+        try:
+            await asyncio.wait_for(session.lock.acquire(), timeout=_LOCK_TIMEOUT)
+        except TimeoutError:
+            raise RunnerError("session_busy", "浏览器正在处理上一项操作", 409) from None
+        try:
+            session.active_page()
+            async with asyncio.timeout(_ACTION_TIMEOUT):
+                return await operation(session)
+        except (Error, TimeoutError):
+            session.active_page()
+            raise RunnerError("browser_action_failed", "页面尚未可用或浏览器操作超时", 409) from None
+        finally:
+            session.last_used = time.monotonic()
+            session.lock.release()
+
+    async def close(self, identifier: UUID, *, idle_before: float | None = None) -> None:
+        """回收指定会话，重复关闭可以安全重试。"""
+        session = self._sessions.get(identifier)
+        if session is None:
+            return
+        async with session.lock:
+            if self._sessions.get(identifier) is session and (idle_before is None or session.last_used <= idle_before):
+                await session.close()
+                self._sessions.pop(identifier, None)
+
+    async def close_all(self) -> None:
+        """在服务退出前回收全部进程。"""
+        await asyncio.gather(*(self.close(identifier) for identifier in tuple(self._sessions)))
+
+    async def expire_idle(self) -> None:
+        """周期性关闭不在处理操作的空闲会话。"""
+        interval = min(self.settings.idle_seconds / 2, 5.0)
+        while True:
+            await asyncio.sleep(interval)
+            idle_before = time.monotonic() - self.settings.idle_seconds
+            expired = [
+                identifier
+                for identifier, session in self._sessions.items()
+                if not session.lock.locked() and session.last_used <= idle_before
+            ]
+            await asyncio.gather(*(self.close(identifier, idle_before=idle_before) for identifier in expired))
