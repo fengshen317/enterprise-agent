@@ -1,9 +1,16 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { getBrowserTask, retryLocalBrowserTask, type BrowserTask } from '../../api/browser'
+import {
+  executeBrowserTask, getBrowserTask, getCloudBrowserFrame, getCloudBrowserSession, retryLocalBrowserTask,
+  sendCloudBrowserInput, type BrowserTask, type CloudBrowserSession,
+} from '../../api/browser'
 import BrowserTaskCard from './BrowserTaskCard.vue'
+import CloudBrowserControl from './CloudBrowserControl.vue'
 
-vi.mock('../../api/browser', () => ({ getBrowserTask: vi.fn(), retryLocalBrowserTask: vi.fn() }))
+vi.mock('../../api/browser', () => ({
+  executeBrowserTask: vi.fn(), getBrowserTask: vi.fn(), getCloudBrowserSession: vi.fn(),
+  getCloudBrowserFrame: vi.fn(), retryLocalBrowserTask: vi.fn(), sendCloudBrowserInput: vi.fn(),
+}))
 
 const taskId = 'f05c2c8b-321c-4b1c-97ab-b8a1ff83b648'
 const waiting: BrowserTask = {
@@ -45,6 +52,10 @@ function mountCard() {
 beforeEach(() => {
   vi.mocked(getBrowserTask).mockReset().mockResolvedValue(waiting)
   vi.mocked(retryLocalBrowserTask).mockReset().mockResolvedValue(waiting)
+  vi.mocked(executeBrowserTask).mockReset()
+  vi.mocked(getCloudBrowserSession).mockReset()
+  vi.mocked(getCloudBrowserFrame).mockReset()
+  vi.mocked(sendCloudBrowserInput).mockReset()
 })
 
 afterEach(() => {
@@ -187,5 +198,57 @@ it('旧扩展不会领取页面概览，卡片给出更新提示', async () => {
   expect(post).toHaveBeenCalledOnce()
   expect(wrapper.text()).toContain('页面概览需要序列浏览器扩展 0.4.0')
   expect(wrapper.emitted('answer')).toBeUndefined()
+  wrapper.unmount()
+})
+
+it('云端登录卡等待同一会话就绪，检测通过后只继续一次原问答', async () => {
+  vi.useFakeTimers()
+  const locked = {
+    ...waiting, mode: 'cloud', status: 'waiting_cloud', cloud_session_id: 'same-session',
+    blocker: 'login_required', message: '请在云端浏览器完成站点登录',
+  } satisfies BrowserTask
+  vi.mocked(getBrowserTask).mockResolvedValue(locked)
+  vi.mocked(getCloudBrowserSession).mockRejectedValue(new Error('测试画面暂不可用'))
+  vi.mocked(executeBrowserTask).mockResolvedValueOnce(locked)
+    .mockResolvedValue({ ...locked, status: 'completed', blocker: null, message: '' })
+  const wrapper = mountCard()
+  await flushPromises()
+  expect(wrapper.text()).toContain('等待你登录')
+  expect(wrapper.text()).toContain('请在云端浏览器完成站点登录')
+  await vi.advanceTimersByTimeAsync(3_000)
+  expect(executeBrowserTask).toHaveBeenLastCalledWith(taskId, true)
+  expect(wrapper.emitted('answer')).toBeUndefined()
+  await vi.advanceTimersByTimeAsync(6_000)
+  expect(executeBrowserTask).toHaveBeenCalledTimes(2)
+  expect(wrapper.emitted('answer')).toHaveLength(1)
+  wrapper.unmount()
+})
+
+it('自动检查登录期间点击画面，检查结束后向原会话发送一次点击', async () => {
+  vi.useFakeTimers()
+  const active = { id: 'cloud-session', status: 'active' } as CloudBrowserSession
+  const locked: BrowserTask = {
+    ...waiting, mode: 'cloud', status: 'waiting_cloud', cloud_session_id: active.id, blocker: 'login_required',
+  }
+  vi.mocked(getBrowserTask).mockResolvedValue(locked)
+  vi.mocked(getCloudBrowserSession).mockResolvedValue(active)
+  vi.mocked(getCloudBrowserFrame).mockResolvedValue(new Blob())
+  vi.mocked(sendCloudBrowserInput).mockResolvedValue(active)
+  let finishCheck: (value: BrowserTask) => void = () => { throw new Error('登录检查尚未启动') }
+  vi.mocked(executeBrowserTask).mockImplementation(() => new Promise(resolve => { finishCheck = resolve }))
+  const wrapper = mountCard()
+  await flushPromises()
+  await vi.advanceTimersByTimeAsync(3_000)
+
+  const control = wrapper.getComponent(CloudBrowserControl)
+  expect(control.props('disabled')).toBe(false)
+  const click = { kind: 'click', x: 0.5, y: 0.5 } as const
+  const forwarded = control.props('sendInput')(click)
+  expect(sendCloudBrowserInput).not.toHaveBeenCalled()
+
+  finishCheck(locked)
+  await forwarded
+  await flushPromises()
+  expect(sendCloudBrowserInput).toHaveBeenCalledExactlyOnceWith(active.id, click)
   wrapper.unmount()
 })

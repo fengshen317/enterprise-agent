@@ -327,7 +327,9 @@ class ChatRuntime:
                     approval_service=self.approval_service,
                     schedule_store=self.schedule_store,
                     interactive=not scheduled,
-                    browser_interactive=not text_channel and not state.browser_result_ready,
+                    browser_interactive=not text_channel and (
+                        not state.browser_result_ready or state.browser_workflow_active
+                    ),
                 )
                 if state.direct_browser_target and BROWSER_TASK_TOOL in executor.assembly.tool_keys and (
                     not isinstance(choice, dict) or not choice.get("connectors")

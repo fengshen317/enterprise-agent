@@ -7,6 +7,7 @@ on:
     paths:
       - .github/workflows/production-release.yml
       - backend/**
+      - browser-runner/**
       - frontend/**
       - compose*.yaml
       - deploy/production/**
@@ -43,17 +44,17 @@ jobs:
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           release_dir="$RUNNER_TEMP/release"
           mkdir -p "$release_dir/deploy"
-          cp compose.yaml compose.funnel.yaml compose.report.yaml compose.release.yaml "$release_dir/"
+          cp compose.yaml compose.funnel.yaml compose.report.yaml compose.release.yaml compose.browser.yaml "$release_dir/"
           cp deploy/init-service-passwords.py "$release_dir/deploy/"
           cp -R deploy/ragflow "$release_dir/deploy/"
           printf '%s\n' "$GITHUB_SHA" > "$release_dir/source-revision"
 
-          for service in api web; do
-            if [[ "$service" == api ]]; then
-              context=backend
-            else
-              context=frontend
-            fi
+          for service in api web browser-runner; do
+            case "$service" in
+              api) context=backend ;;
+              web) context=frontend ;;
+              browser-runner) context=browser-runner ;;
+            esac
             image="ghcr.io/${GITHUB_REPOSITORY,,}-release-test-$service"
             tag="$image:main-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
             metadata="$RUNNER_TEMP/$service-image.json"
@@ -62,7 +63,8 @@ jobs:
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --metadata-file "$metadata" "$context"
             digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")"
-            printf 'EA_RELEASE_%s_IMAGE=%s@%s\n' "${service^^}" "$image" "$digest" >> "$release_dir/release.env"
+            key="${service^^}"
+            printf 'EA_RELEASE_%s_IMAGE=%s@%s\n' "${key//-/_}" "$image" "$digest" >> "$release_dir/release.env"
           done
           bash deploy/production/base-fingerprint.sh > "$release_dir/deployment-base"
           tar -czf "$RUNNER_TEMP/production-release.tar.gz" -C "$release_dir" .

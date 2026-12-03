@@ -33,7 +33,7 @@ from app.schemas.chat import (
 )
 from app.schemas.report import ReportView
 from app.services.auth import owned_conversations, require_membership
-from app.services.browser_tasks import direct_browser_overview_url, task_for_clarification
+from app.services.browser_tasks import direct_browser_overview_url, task_for_clarification, workflow_evidence
 from app.services.chat_attachments import (
     ATTACHMENT_ONLY_QUESTION,
     CHAT_VISION_MODEL,
@@ -355,12 +355,15 @@ class ChatStore:
         if not latest or not card or card.id != answer.question_id or card.status != "pending":
             raise ApplicationError("CLARIFICATION_NOT_PENDING", "问题已处理或不属于当前对话，请刷新后查看", 409)
         browser_overview: dict[str, str] | None = None
+        browser_workflow_id: str | None = None
         if card.browser_task_id is not None:
             task = await task_for_clarification(session, conversation, card.browser_task_id, card.id)
             if task is None or task.payload.get("status") != "completed":
                 raise ApplicationError("BROWSER_TASK_NOT_READY", "请先完成浏览器卡片中的任务", 409)
             if task.payload.get("operation") == "overview":
                 browser_overview = {"task_id": str(task.id), "question_id": str(card.id)}
+            if task.payload.get("operation") == "workflow":
+                browser_workflow_id = str(task.id)
         chosen = set(answer.selected_options)
         if (
             chosen.difference(card.options)
@@ -372,6 +375,9 @@ class ChatStore:
             Message.conversation_id == conversation.id, Message.sequence == previous.input_sequence,
         ))).one()
         previous_context = previous.clarification_context or {}
+        previous_workflow_id = previous_context.get("browser_workflow_id")
+        if browser_workflow_id is None and isinstance(previous_workflow_id, str):
+            browser_workflow_id = previous_workflow_id
         goal_sequence = previous_context.get("goal_sequence", previous.input_sequence)
         inherited_overview = previous_context.get("browser_overview")
         if browser_overview is None and isinstance(inherited_overview, dict):
@@ -385,6 +391,7 @@ class ChatStore:
             "submitted_attachment_ids": [str(value) for value in submitted_ids],
             **({"browser_task_id": str(card.browser_task_id)} if card.browser_task_id is not None else {}),
             **({"browser_overview": browser_overview} if browser_overview else {}),
+            **({"browser_workflow_id": browser_workflow_id} if browser_workflow_id else {}),
         }, [UUID(str(item["id"])) for item in original.attachments]
 
     async def attachment(self, scope: ResourceScope, conversation_id: UUID, attachment_id: UUID) -> ChatAttachment:
@@ -591,6 +598,7 @@ class ChatStore:
                 images,
                 bool((run.clarification_context or {}).get("browser_task_id")),
                 browser_target,
+                bool((run.clarification_context or {}).get("browser_workflow_id")),
             )
 
     @staticmethod
@@ -634,6 +642,16 @@ class ChatStore:
             }
             if task.payload["operation"] == "overview":
                 details["处理页面概览"] = "先根据已读内容回答。只在有具体缺项且影响结果时用 ask_user 提问。"
+            if task.payload["operation"] == "workflow":
+                details["浏览器任务起始地址"] = task.payload["url"]
+                details["已经查询的步骤"] = await workflow_evidence(session, task)
+                details["下一步"] = (
+                    "根据原任务和最新可见控件判断下一步。需要切换栏目、筛选或翻页时继续使用 "
+                    "run_browser_task 的 workflow 操作，沿用起始地址，并且只操作最新结果中的唯一控件。"
+                    "用户指定指标时在后续读取中保留 table_focus，区分指标值、目标值和异常明细。"
+                    "如 step_issue 有值，先依据当前页面判断动作是否完成，再选必要的下一步。"
+                    "信息已足够时结合各页结果作答，避免反复查询。"
+                )
 
         return "用户回复了上一轮的询问；依照最新消息继续或调整原任务。\n" + json.dumps(details, ensure_ascii=False)
 

@@ -63,7 +63,34 @@ PREVIEW_FIELDS = [
     {"label": "数量", "value": "7"},
     {"label": "工单编号", "value": "AB12"},
 ]
-OVERVIEW_OPT_IN = {"overview_supported": True}
+OVERVIEW_OPT_IN = {"overview_supported": True, "workflow_supported": True}
+WORKFLOW_REPORT = """<!doctype html><meta charset="utf-8"><title>早会日报</title>
+<div id="signin"><input type="password" aria-label="测试登录">
+  <button type="button" onclick="sessionStorage.setItem('logged-in', 'this-tab'); location.reload()">登录</button></div>
+<main hidden>
+  <button role="tab" onclick="document.querySelector('section').hidden = false">设备运转率</button>
+  <section hidden>
+    <label for="date">日期</label><input id="date" type="date">
+    <table><thead><tr><th>设备</th><th>实际值</th></tr></thead>
+    <tbody><tr><td id="name">一号设备</td><td>72%</td></tr></tbody></table>
+    <div _echarts_instance_="test" style="width:400px;height:160px"><canvas></canvas></div>
+    <button type="button" onclick="document.querySelector('#name').textContent = '二号设备'">下一页</button>
+  </section>
+</main>
+<script>
+window.echarts = { getInstanceByDom: () => ({ getOption: () => ({
+  xAxis: [{type: 'category', name: '设备', data: ['一号设备', '二号设备']}],
+  yAxis: [{axisLabel: {formatter: '{value}%'}}],
+  legend: [{selected: {隐藏目标运转率: false}}],
+  dataZoom: [{xAxisIndex: [0], startValue: 1, endValue: 1}],
+  series: [{type: 'line', name: '目标运转率', data: [75, 80]},
+    {type: 'line', name: '隐藏目标运转率', data: [60, 55]}],
+}) }) };
+</script>
+<script>if (sessionStorage.getItem('logged-in') === 'this-tab') {
+  document.querySelector('#signin').hidden = true;
+  document.querySelector('main').hidden = false;
+}</script>"""
 
 
 class FixtureHandler(SimpleHTTPRequestHandler):
@@ -108,11 +135,14 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             assert self.headers["Authorization"] == "Bearer synthetic-token"
             _, _, _, _, _, task_id, action = self.path.split("/")
             if action == "claim":
-                assert data == OVERVIEW_OPT_IN
+                assert {key: value for key, value in data.items() if key != "resume_login"} == OVERVIEW_OPT_IN
                 route = {
                     "auto-read": "/automatic.html", "auto-preview": "/automatic.html",
                     "auto-redirect": "/redirect", "auto-login": "/visible.html", "auto-revoked": "/automatic.html",
                     "auto-overview": "/automatic.html", "auto-overview-login": "/visible.html",
+                    "workflow-first": "/workflow.html", "workflow-tab": "/workflow.html",
+                    "workflow-filter": "/workflow.html", "workflow-page": "/workflow.html",
+                    "workflow-chart": "/workflow.html",
                 }
                 if task_id not in route:
                     status = 409
@@ -127,6 +157,18 @@ class FixtureHandler(SimpleHTTPRequestHandler):
                         "columns": ["状态", "名称"] if operation == "read" else [],
                         "fields": PREVIEW_FIELDS if operation == "fill_preview" else [],
                     }
+                    workflow = {
+                        "workflow-first": (1, None),
+                        "workflow-tab": (2, {"kind": "click", "label": "设备运转率"}),
+                        "workflow-filter": (3, {"kind": "filter", "label": "日期", "value": "2026-12-03"}),
+                        "workflow-page": (4, {"kind": "click", "label": "下一页"}),
+                        "workflow-chart": (5, None),
+                    }.get(task_id)
+                    if workflow:
+                        payload.update(operation="workflow", columns=[], workflow_id="test-workflow",
+                                       workflow_step=workflow[0], action=workflow[1])
+                    if task_id == "workflow-chart":
+                        payload["table_focus"] = ["目标运转率"]
             else:
                 assert action in ("result", "defer")
                 payload = {"accepted": True}
@@ -441,15 +483,38 @@ def verify_automatic_access(
     assert overview["truncated"] is False
 
     for task_id, reason in (
-        ("auto-redirect", "navigation"), ("auto-login", "page_not_ready"), ("auto-overview-login", "page_not_ready"),
+        ("auto-redirect", "login_required"), ("auto-login", "login_required"), ("auto-overview-login", "login_required"),
     ):
         assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": task_id}) == [True, "waiting"]
         assert server.requests[-2:] == [
             (f"/api/browser/device/tasks/{task_id}/claim", OVERVIEW_OPT_IN),
             (f"/api/browser/device/tasks/{task_id}/defer", {"reason": reason}),
-        ]
+        ], server.requests[-2:]
     assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": "auto-conflict"}) == [True, "waiting"]
     assert server.requests[-1] == ("/api/browser/device/tasks/auto-conflict/claim", OVERVIEW_OPT_IN)
+
+    assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": "workflow-first"}) == [True, "waiting"]
+    assert server.requests[-1] == (
+        "/api/browser/device/tasks/workflow-first/defer", {"reason": "login_required"},
+    )
+    report = next(page for page in context.pages if page.url == f"{target_origin}/workflow.html")
+    assert sequence.evaluate(BRIDGE_REQUEST, {**args, "type": "focus", "taskId": "workflow-first"}) == [True, "ready"]
+    assert sequence.evaluate(BRIDGE_REQUEST, {**args, "type": "resume", "taskId": "workflow-first"}) == [True, "waiting"]
+    report.get_by_role("button", name="登录").click()
+    expect(report.get_by_role("tab", name="设备运转率")).to_be_visible()
+    assert sequence.evaluate(BRIDGE_REQUEST, {**args, "type": "resume", "taskId": "workflow-first"}) == [True, "done"]
+    before = len(context.pages)
+    for task_id in ("workflow-tab", "workflow-filter", "workflow-page"):
+        assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": task_id}) == [True, "done"]
+    assert len(context.pages) == before
+    assert report.locator("#date").input_value() == "2026-12-03"
+    assert report.locator("#name").inner_text() == "二号设备"
+    assert server.requests[-1][1]["tables"][0]["rows"] == [["二号设备", "72%"]]
+    assert sequence.evaluate(BRIDGE_REQUEST, {**args, "taskId": "workflow-chart"}) == [True, "done"]
+    assert len(context.pages) == before
+    chart = server.requests[-1][1]["tables"][0]
+    assert chart["columns"] == ["设备", "目标运转率"]
+    assert chart["rows"] == [["二号设备", "80%"]]
 
     sequence.evaluate(
         f"(args) => {{ window.pendingAutomaticRequest = ({BRIDGE_REQUEST})(args); }}",
@@ -495,6 +560,7 @@ def main() -> None:
         (fixture_dir / "visible.html").write_text(FIXTURE, encoding="utf-8")
         automatic = "\n".join(line for line in FIXTURE.splitlines() if 'type="password"' not in line)
         (fixture_dir / "automatic.html").write_text(automatic, encoding="utf-8")
+        (fixture_dir / "workflow.html").write_text(WORKFLOW_REPORT, encoding="utf-8")
         handler = partial(FixtureHandler, directory=fixture_dir)
         with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
             server.requests = []

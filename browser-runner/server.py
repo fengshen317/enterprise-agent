@@ -134,6 +134,24 @@ async def read_overview(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+async def check_ready(request: Request) -> JSONResponse:
+    """检查用户接管的会话是否已经可以恢复原任务。"""
+    payload = await _payload(request) if request.headers.get("content-type") else {}
+    result = await _session_manager(request).use(
+        _session_id(request.path_params["id"]), lambda session: session.ready(initial=payload.get("initial", True)),
+    )
+    return JSONResponse(result)
+
+
+async def workflow_step(request: Request) -> JSONResponse:
+    """一次只执行一个已经核对站点的只读网页步骤。"""
+    payload = await _payload(request)
+    result = await _session_manager(request).use(
+        _session_id(request.path_params["id"]), lambda session: session.workflow(payload),
+    )
+    return JSONResponse(result)
+
+
 async def preview_form(request: Request) -> JSONResponse:
     """验证目标页面的表单字段并返回预览。"""
     payload = await _payload(request)
@@ -185,6 +203,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
             Route("/sessions/{id:uuid}/input", input_action, methods=["POST"]),
             Route("/sessions/{id:uuid}/read", read_columns, methods=["POST"]),
             Route("/sessions/{id:uuid}/overview", read_overview, methods=["POST"]),
+            Route("/sessions/{id:uuid}/ready", check_ready, methods=["POST"]),
+            Route("/sessions/{id:uuid}/workflow", workflow_step, methods=["POST"]),
             Route("/sessions/{id:uuid}/preview", preview_form, methods=["POST"]),
             Route("/sessions/{id:uuid}/state", get_state, methods=["GET"]),
             Route("/sessions/{id:uuid}", delete_session, methods=["DELETE"]),

@@ -96,6 +96,7 @@ async def device_tasks(
     """只向目标标签页交付已选择本机执行的任务。"""
     return await BrowserTaskService(service(request, response)).device_tasks(
         _device_token(authorization), body.url, overview_supported=body.overview_supported,
+        workflow_supported=body.workflow_supported,
     )
 
 
@@ -117,6 +118,9 @@ async def claim_device_task(
     """把本机问答任务交给已获用户许可的一次扩展执行。"""
     return await BrowserTaskService(service(request, response)).claim_device_task(
         _device_token(authorization), task_id, overview_supported=body.overview_supported if body else False,
+        workflow_supported=body.workflow_supported if body else False,
+        resume_login=body.resume_login if body else False,
+        bind_url=body.bind_url if body else None,
     )
 
 
@@ -149,10 +153,10 @@ async def task_mode(
 
 @router.post("/tasks/{task_id}/execute")
 async def execute_task(
-    task_id: UUID, request: Request, response: Response, scope: ScopeDependency,
+    task_id: UUID, request: Request, response: Response, scope: ScopeDependency, automatic: bool = False,
 ) -> BrowserTaskView:
     """从登过录的远端会话继续读取或核对拟填数据。"""
-    return await BrowserTaskService(service(request, response)).execute_cloud(scope, task_id)
+    return await BrowserTaskService(service(request, response)).execute_cloud(scope, task_id, automatic=automatic)
 
 
 @router.post("/tasks/{task_id}/retry-local")

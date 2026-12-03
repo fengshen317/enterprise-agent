@@ -67,11 +67,17 @@ jq -e 'all((.services.api, .services.web, .services["ragflow-init"]);
   .build == null and (.image | test("@sha256:[0-9a-f]{64}$")))' <<< "$config" >/dev/null
 published_api="$(jq -er '.services.api.image' <<< "$config")"
 published_web="$(jq -er '.services.web.image' <<< "$config")"
+published_browser="$(sed -n 's/^EA_RELEASE_BROWSER_RUNNER_IMAGE=//p' "$release_dir/release.env")"
+[[ "$published_browser" =~ @sha256:[0-9a-f]{64}$ ]]
 
 compose pull api web
-for image in "$published_api" "$published_web"; do
+docker pull "$published_browser"
+for image in "$published_api" "$published_web" "$published_browser"; do
   [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" == "$GITHUB_SHA" ]]
 done
+docker run --rm --network none --entrypoint python "$published_browser" -c \
+  'from pathlib import Path; from browser_use import Browser; from server import create_app; assert "chartTables" in Path("/app/page_step.js").read_text(encoding="utf-8")'
+echo "云端浏览器镜像摘要、Browser Use 依赖及图表读取脚本已验收。"
 candidate_revision="$(docker run --rm "$published_api" alembic heads | awk 'NF {print $1}')"
 [[ "$candidate_revision" =~ ^[a-zA-Z0-9_]+$ && "$candidate_revision" != "$baseline_revision" ]]
 

@@ -2,6 +2,7 @@
 
 from uuid import uuid4
 
+import httpx
 import pytest
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -69,3 +70,33 @@ def test_browser_tool_audit_excludes_rows() -> None:
         "url": "https://erp.example/orders", "mode": "cloud", "rows": [["不可进入审计的单元格"]],
     })
     assert audit == {"url": "https://erp.example/orders", "mode": "cloud", "row_count": 1}
+
+
+@pytest.mark.parametrize(("status", "code", "expected"), [
+    (403, "permission_denied", "BROWSER_PERMISSION_DENIED"),
+    (502, "page_connection_failed", "BROWSER_SITE_UNREACHABLE"),
+    (504, "page_load_timeout", "BROWSER_LOAD_TIMEOUT"),
+    (None, "", "BROWSER_RUNNER_TIMEOUT"),
+])
+async def test_cloud_error_displays_specific_cause(
+    monkeypatch: pytest.MonkeyPatch, status: int | None, code: str, expected: str,
+) -> None:
+    """区分业务权限、站点连接、页面操作和执行器响应超时，不回显上游细节。"""
+    client_type = httpx.AsyncClient
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """以固定的响应或超时模拟运行器 HTTP 链路。"""
+        if status is None:
+            raise httpx.ReadTimeout("internal detail", request=request)
+        return httpx.Response(status, json={"code": code, "detail": "internal detail"})
+
+    def client(*, timeout: int, trust_env: bool) -> httpx.AsyncClient:
+        """保留原客户端配置，仅替换网络传输。"""
+        return client_type(timeout=timeout, trust_env=trust_env, transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    service = BrowserReadService(async_sessionmaker(), Settings(_env_file=None, browser_runner_url="http://runner.test"))
+    with pytest.raises(ApplicationError) as error:
+        await service._runner("POST", "/sessions/test/ready")
+    assert error.value.code == expected
+    assert "internal detail" not in error.value.message

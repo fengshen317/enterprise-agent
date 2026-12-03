@@ -7,9 +7,9 @@
     const request = event.data
     if (event.source !== window || event.origin !== origin
       || request?.channel !== 'sequence-browser-bridge'
-      || !['status', 'run'].includes(request.type)
+      || !['status', 'run', 'resume', 'focus'].includes(request.type)
       || typeof request.requestId !== 'string' || !request.requestId.length || request.requestId.length > 128
-      || (request.type === 'run' && (typeof request.taskId !== 'string'
+      || (request.type !== 'status' && (typeof request.taskId !== 'string'
         || !/^[a-zA-Z0-9_-]{1,128}$/u.test(request.taskId)))) return
 
     const fallback = { autoEnabled: false, status: 'unavailable' }
@@ -26,7 +26,7 @@
       requestId: request.requestId,
       autoEnabled,
       status,
-      ...(request.type === 'status' ? { overviewSupported: true } : {}),
+      ...(request.type === 'status' ? { overviewSupported: true, workflowSupported: true } : {}),
     }, origin)
   })
 })()

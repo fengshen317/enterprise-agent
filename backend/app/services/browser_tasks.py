@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import Select, String, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,11 +20,13 @@ from app.schemas.browser_task import (
     BrowserDeviceTask,
     BrowserDeviceView,
     BrowserFormPreview,
+    BrowserPageAction,
     BrowserPageOverview,
     BrowserTaskArgs,
     BrowserTaskDefer,
     BrowserTaskResult,
     BrowserTaskView,
+    BrowserWorkflowState,
 )
 from app.services.browser_read import READ_TTL, BrowserReadService, _digest, _now, _owned
 
@@ -34,6 +36,7 @@ _EXPLICIT = r"(?<!不)(?<!别)(?<!不要)(?:请用|使用|用|通过|在|选择|
 _EITHER = r"\s*(?:还是|或者|或|和|与|/|、)\s*"
 _DEVICE_LIMIT = 10
 _TASK_SCAN_LIMIT = 40
+_MAX_WORKFLOW_STEPS = 10
 _URL_SAFE = "/?:%#[]@!$&'()*+,;=-._~"
 _PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 _USER_PAGE_URL = re.compile(r'''https?://[^\s<>"'`，。；、？！【】（）“”]+''', re.IGNORECASE)
@@ -165,6 +168,22 @@ async def task_for_clarification(
     return record
 
 
+async def workflow_evidence(db: AsyncSession, task: BrowserRecord) -> list[dict[str, object]]:
+    """保留同一浏览器任务中已经读取过的分页证据。"""
+    scope = ResourceScope(task.user_id, task.workspace_id)
+    rows = await db.scalars(_owned(scope, "task").where(
+        BrowserRecord.payload["workflow_id"].astext == task.payload["workflow_id"],
+        BrowserRecord.payload["conversation_id"].astext == task.payload["conversation_id"],
+        BrowserRecord.payload["status"].astext == "completed",
+        BrowserRecord.payload["workflow_step"].as_integer() < task.payload["workflow_step"],
+    ).order_by(BrowserRecord.payload["workflow_step"].as_integer()).limit(_MAX_WORKFLOW_STEPS))
+    return [
+        {"步骤": row.payload["workflow_step"], "动作": row.payload.get("action"),
+         "来源": row.payload["result"]["url"], "表格": row.payload["result"]["tables"]}
+        for row in rows
+    ]
+
+
 @dataclass(frozen=True)
 class BrowserTaskService:
     """使设备和云浏览器共用同一个有归属、有时限的问答任务。"""
@@ -186,8 +205,7 @@ class BrowserTaskService:
         availability = self.browser.availability()
         return BrowserTaskView.model_validate({
             **payload, **availability.model_dump(), "id": record.id,
-            "url": page_url(payload["url"]) if payload["status"] != "completed"
-            else page_url(payload["url"], redact=True),
+            "url": page_url(payload["url"], redact=payload["status"] == "completed") if payload["url"] else "",
         })
 
     async def create(
@@ -211,15 +229,40 @@ class BrowserTaskService:
             messages = list(await db.scalars(select(Message.content).where(
                 Message.conversation_id == conversation_id, Message.sequence.in_(sequences), Message.role == "user",
             ).order_by(Message.sequence.desc())))
-            target = _browser_target(arguments.url, messages)
+            target = _browser_target(arguments.url, messages) if arguments.url else ""
             mode = next((value for content in messages if (value := requested_browser_mode(content))), None)
+            task_id = uuid4()
+            carry: dict[str, str | int | bool | list[str]] = {}
+            if arguments.operation == "workflow":
+                previous = await self._previous_workflow(db, scope, conversation_id, run, target)
+                if previous is not None:
+                    self._validate_workflow_action(arguments.action, previous)
+                    target = previous.payload["url"]
+                    mode = previous.payload["mode"]
+                    carry = {
+                        "workflow_id": previous.payload["workflow_id"],
+                        "workflow_step": previous.payload["workflow_step"] + 1,
+                        "automatic_target_confirmed": previous.payload["automatic_target_confirmed"],
+                        "table_focus": arguments.table_focus or previous.payload.get("table_focus", []),
+                    }
+                    if previous.payload.get("cloud_session_id"):
+                        carry["cloud_session_id"] = previous.payload["cloud_session_id"]
+                    if previous.payload.get("automatic_device_id"):
+                        carry["workflow_device_id"] = previous.payload["automatic_device_id"]
+                elif arguments.action is not None:
+                    raise ApplicationError("BROWSER_OBSERVATION_REQUIRED", "请先读取目标页面的可用查询控件", 422)
+                else:
+                    carry = {"workflow_id": str(task_id), "workflow_step": 1}
+            if not target and mode != "local":
+                raise ApplicationError("BROWSER_TARGET_REQUIRED", "需要网站地址，或请用户指定使用当前本机标签页", 422)
             status = "waiting_device" if mode == "local" else "waiting_cloud" if mode == "cloud" else "choose_mode"
             record = BrowserRecord(
-                workspace_id=scope.workspace_id, user_id=scope.user_id, kind="task", lookup=lookup,
+                id=task_id, workspace_id=scope.workspace_id, user_id=scope.user_id, kind="task", lookup=lookup,
                 expires_at=_now() + READ_TTL,
                 payload={**arguments.model_dump(mode="json"), "url": target, "mode": mode, "status": status,
                          "run_id": str(run_id), "conversation_id": str(conversation_id),
-                         "automatic_target_confirmed": user_named_browser_page(target, messages)},
+                         "automatic_target_confirmed": bool(target) and user_named_browser_page(target, messages),
+                         **carry},
             )
             db.add(record)
             await db.flush()
@@ -227,6 +270,43 @@ class BrowserTaskService:
         if mode == "cloud":
             return await self.execute_cloud(scope, view.id, before_card=True)
         return view
+
+    @staticmethod
+    async def _previous_workflow(
+        db: AsyncSession, scope: ResourceScope, conversation_id: UUID, run: Run, target: str,
+    ) -> BrowserRecord | None:
+        """从服务端已保存的问答上下文继承同一任务链，禁止模型指定浏览器会话编号。"""
+        previous_id = (run.clarification_context or {}).get("browser_workflow_id")
+        if not isinstance(previous_id, str):
+            return None
+        previous = await db.scalar(_owned(scope, "task").where(
+            BrowserRecord.id == UUID(previous_id),
+            BrowserRecord.payload["conversation_id"].astext == str(conversation_id),
+            BrowserRecord.payload["status"].astext == "completed",
+            BrowserRecord.payload["operation"].astext == "workflow",
+        ))
+        if previous is None:
+            return None
+        if target and _tab_key(previous.payload["url"]) != _tab_key(target):
+            raise ApplicationError("BROWSER_WRONG_PAGE", "请沿用原任务的起始网页地址", 422)
+        if previous.payload["workflow_step"] >= _MAX_WORKFLOW_STEPS:
+            raise ApplicationError("BROWSER_WORKFLOW_LIMIT", "已达到本次网页任务的步骤上限，请根据已读数据回答", 409)
+        return previous
+
+    @staticmethod
+    def _validate_workflow_action(action: BrowserPageAction | None, previous: BrowserRecord) -> None:
+        """只允许从上一帧实际看到的唯一控件中选一步。"""
+        if action is None:
+            return
+        state = BrowserWorkflowState.model_validate(previous.payload["result"])
+        matched = [
+            control for control in state.controls if control.kind == action.kind and control.label == action.label
+        ]
+        if len(matched) != 1:
+            raise ApplicationError("BROWSER_STALE_CONTROL", "请根据最新网页结果选择可用的查询控件和筛选值", 422)
+        options = matched[0].options
+        if options is not None and not any(action.value in (option.value, option.label) for option in options):
+            raise ApplicationError("BROWSER_STALE_CONTROL", "请根据最新网页结果选择可用的筛选值", 422)
 
     async def _get(
         self, db: AsyncSession, scope: ResourceScope, identifier: UUID, *, active: bool = False, lock: bool = False,
@@ -253,14 +333,19 @@ class BrowserTaskService:
         async with self.browser.factory.begin() as db:
             record = await self._get(db, scope, identifier, active=True, lock=True)
             view = self._view(record)
-            if view.mode is not None and view.mode != mode and view.cloud_session_id is not None:
+            if view.mode is not None and view.mode != mode and (
+                view.cloud_session_id is not None or record.payload.get("workflow_step", 1) > 1
+            ):
                 raise ApplicationError("BROWSER_TASK_MODE_SELECTED", "此任务已选择执行位置", 409)
             if view.status == "completed":
                 return view
             if not (view.local_enabled if mode == "local" else view.cloud_enabled):
                 raise ApplicationError("BROWSER_DISABLED", "此执行方式暂未配置", 409)
+            if not view.url and mode == "cloud":
+                raise ApplicationError("BROWSER_TARGET_REQUIRED", "请先提供需要在云端打开的网址", 422)
             record.payload = {**record.payload, "mode": mode,
-                              "status": "waiting_device" if mode == "local" else "waiting_cloud", "message": ""}
+                              "status": "waiting_device" if mode == "local" else "waiting_cloud",
+                              "message": "", "blocker": None}
             view = self._view(record)
         return await self.execute_cloud(scope, identifier) if mode == "cloud" else view
 
@@ -275,11 +360,12 @@ class BrowserTaskService:
                 payload.get("automatic_device_id") and not payload.get("automatic_deferred")
             ):
                 raise ApplicationError("BROWSER_TASK_NOT_READY", "这项任务还在执行或已完成", 409)
-            record.payload = {**payload, "automatic_device_id": None, "automatic_deferred": False, "message": ""}
+            record.payload = {**payload, "automatic_device_id": None, "automatic_deferred": False,
+                              "message": "", "blocker": None}
             return self._view(record)
 
     async def execute_cloud(
-        self, scope: ResourceScope, identifier: UUID, *, before_card: bool = False,
+        self, scope: ResourceScope, identifier: UUID, *, before_card: bool = False, automatic: bool = False,
     ) -> BrowserTaskView:
         """保留同一会话供用户登录，重试时复用已完成的结果。"""
         async with self.browser.factory.begin() as db:
@@ -289,6 +375,8 @@ class BrowserTaskService:
                 return view
             if view.mode != "cloud" or view.status != "waiting_cloud":
                 raise ApplicationError("BROWSER_TASK_NOT_READY", "该任务尚未选择远端执行", 409)
+            if automatic and (view.blocker != "login_required" or view.cloud_session_id is None):
+                return view
             payload = record.payload
             try:
                 session_id = view.cloud_session_id
@@ -296,6 +384,10 @@ class BrowserTaskService:
                     cloud = await self.browser.open_task_cloud(scope, view.url, payload["columns"])
                     session_id = cloud.id
                     payload = {**payload, "cloud_session_id": str(session_id)}
+                if view.blocker == "login_required":
+                    await self.browser.check_task_cloud_ready(
+                        scope, session_id, initial=payload.get("workflow_step", 1) == 1,
+                    )
                 result: BrowserTaskResult
                 if view.operation == "read":
                     result = await self.browser.read_cloud(scope, session_id)
@@ -304,14 +396,28 @@ class BrowserTaskService:
                     if _tab_key(overview.url) != _tab_key(view.url):
                         raise ApplicationError("BROWSER_WRONG_PAGE", "云端浏览器已离开任务指定页面", 409)
                     result = overview.model_copy(update={"url": page_url(overview.url, redact=True)})
+                elif view.operation == "workflow":
+                    action = BrowserPageAction.model_validate(payload["action"]) if payload.get("action") else None
+                    result = await self.browser.workflow_cloud(
+                        scope, session_id, action, initial=payload.get("workflow_step") == 1,
+                        step_id=record.id, table_focus=payload.get("table_focus", []),
+                    )
                 else:
                     fields = BrowserTaskArgs.model_validate({
                         name: payload[name] for name in ("url", "operation", "columns", "fields")
                     }).fields
                     result = await self.browser.preview_cloud(scope, session_id, fields)
-                payload = {**payload, "status": "completed", "result": result.model_dump(mode="json"), "message": ""}
+                payload = {**payload, "status": "completed", "result": result.model_dump(mode="json"),
+                           "message": "", "blocker": None}
             except ApplicationError as exc:
-                payload = {**payload, "message": exc.message}
+                blocker = {
+                    "BROWSER_LOGIN_REQUIRED": "login_required",
+                    "BROWSER_PERMISSION_DENIED": "permission_denied",
+                }.get(exc.code, "page_unavailable")
+                # 登录回跳期间继续验证会话，避免页面加载中断自动续跑。
+                if view.blocker == "login_required" and exc.code == "BROWSER_PAGE_NOT_READY":
+                    blocker = "login_required"
+                payload = {**payload, "message": exc.message, "blocker": blocker}
                 if exc.code in {"BROWSER_NOT_FOUND", "BROWSER_SESSION_GONE"}:
                     payload["cloud_session_id"] = None
             record.payload = payload
@@ -339,7 +445,7 @@ class BrowserTaskService:
             return self._device_view(await self.browser.authorized_device(db, token))
 
     async def device_tasks(
-        self, token: str, url: str, *, overview_supported: bool = False,
+        self, token: str, url: str, *, overview_supported: bool = False, workflow_supported: bool = False,
     ) -> list[BrowserDeviceTask]:
         """用户打开扩展时仅交付匹配其当前标签页的待办。"""
         target = _tab_key(url)
@@ -352,14 +458,30 @@ class BrowserTaskService:
             )
             if not overview_supported:
                 query = query.where(BrowserRecord.payload["operation"].astext != "overview")
+            if not workflow_supported:
+                query = query.where(BrowserRecord.payload["operation"].astext != "workflow")
             records = await db.scalars(query.order_by(BrowserRecord.created_at.desc()).limit(_TASK_SCAN_LIMIT))
-            return [BrowserDeviceTask(
-                id=row.id, url=url, operation=row.payload["operation"],
-                columns=row.payload["columns"], fields=row.payload["fields"],
-            ) for row in records if _tab_key(row.payload["url"]) == target]
+            return [
+                self._device_task(row, url)
+                for row in records if (
+                    not row.payload["url"] and workflow_supported
+                    or row.payload["url"] and _tab_key(row.payload["url"]) == target
+                )
+            ]
+
+    @staticmethod
+    def _device_task(record: BrowserRecord, url: str) -> BrowserDeviceTask:
+        """下发固定步骤、链路编号和任务目标，方便扩展复用标签页。"""
+        payload = record.payload
+        return BrowserDeviceTask(
+            id=record.id, url=url, operation=payload["operation"], columns=payload["columns"], fields=payload["fields"],
+            action=payload.get("action"), workflow_id=payload.get("workflow_id"),
+            workflow_step=payload.get("workflow_step"), table_focus=payload.get("table_focus", []),
+        )
 
     async def claim_device_task(
         self, token: str, identifier: UUID, *, overview_supported: bool = False,
+        workflow_supported: bool = False, resume_login: bool = False, bind_url: str | None = None,
     ) -> BrowserDeviceTask:
         """自动领取只绑定一个已配对设备、活跃问答和用户明确给出的页面。"""
         async with self.browser.factory.begin() as db:
@@ -367,16 +489,27 @@ class BrowserTaskService:
             scope = ResourceScope(device.user_id, device.workspace_id)
             record = await self._get(db, scope, identifier, active=True, lock=True)
             payload = record.payload
-            if payload.get("status") != "waiting_device" or payload.get("automatic_device_id"):
+            claimed_device = payload.get("automatic_device_id")
+            if payload.get("status") != "waiting_device" or (claimed_device and not (
+                resume_login and claimed_device == str(device.id)
+                and payload.get("blocker") == "login_required" and payload.get("automatic_deferred")
+            )):
                 raise ApplicationError("BROWSER_TASK_NOT_READY", "这个浏览器任务已领取或不再等候本机", 409)
+            if payload.get("workflow_device_id") not in (None, str(device.id)):
+                raise ApplicationError("BROWSER_TASK_WRONG_DEVICE", "请在执行上一环节的已配对浏览器继续", 409)
             if payload["operation"] == "overview" and not overview_supported:
                 raise ApplicationError("BROWSER_EXTENSION_UPGRADE_REQUIRED", "请更新序列浏览器扩展后重试", 409)
+            if payload["operation"] == "workflow" and not workflow_supported:
+                raise ApplicationError("BROWSER_EXTENSION_UPGRADE_REQUIRED", "请更新序列浏览器扩展后重试", 409)
+            if bind_url is not None and payload["operation"] == "workflow" and (
+                not payload["url"] or _tab_key(payload["url"]) == _tab_key(bind_url)
+            ):
+                # 扩展弹窗的明确选择才把用户当前页面绑定到未指定网址的任务。
+                payload = {**payload, "url": page_url(bind_url), "automatic_target_confirmed": True}
             if payload.get("automatic_target_confirmed"):
-                record.payload = {**payload, "automatic_device_id": str(device.id), "message": ""}
-                return BrowserDeviceTask(
-                    id=record.id, url=payload["url"], operation=payload["operation"],
-                    columns=payload["columns"], fields=payload["fields"],
-                )
+                record.payload = {**payload, "automatic_device_id": str(device.id), "automatic_deferred": False,
+                                  "message": "", "blocker": None}
+                return self._device_task(record, payload["url"])
             # 先提交卡片提示，让用户知道需要确认这次任务的目标页面。
             record.payload = {**payload, "message": "请先打开任务所列的目标网页，再从扩展继续任务。"}
         raise ApplicationError("BROWSER_TASK_CONFIRM_PAGE", "确认目标网页后再继续", 409)
@@ -390,13 +523,20 @@ class BrowserTaskService:
             payload = record.payload
             if payload.get("status") != "waiting_device" or payload.get("automatic_device_id") != str(device.id):
                 raise ApplicationError("BROWSER_TASK_NOT_READY", "此设备没有可续接的浏览器任务", 409)
-            if body.reason == "navigation":
-                message = "请在刚打开的标签页完成登录，回到目标网页后点击扩展继续。"
+            blocker = "page_unavailable"
+            if body.reason == "login_required":
+                blocker = body.reason
+                message = "目标网站需要登录。请在本机浏览器的任务标签页完成登录。"
+            elif body.reason == "permission_denied":
+                blocker = body.reason
+                message = "当前站点账号没有权限读取此页面。"
+            elif body.reason == "navigation":
+                message = "任务标签页已跳转。请核对当前页面后继续。"
             elif payload["operation"] == "overview":
                 message = "页面暂未显示可读内容。请确认登录或加载完成，再从扩展继续。"
             else:
                 message = "页面暂未找到指定列或表单。请核对页面内容后从扩展继续这项任务。"
-            record.payload = {**payload, "message": message, "automatic_deferred": True}
+            record.payload = {**payload, "message": message, "blocker": blocker, "automatic_deferred": True}
             return self._view(record)
 
     async def save_device_result(self, token: str, identifier: UUID, result: BrowserTaskResult) -> BrowserTaskView:
@@ -405,11 +545,17 @@ class BrowserTaskService:
             device = await self.browser.authorized_device(db, token)
             scope = ResourceScope(device.user_id, device.workspace_id)
             record = await self._get(db, scope, identifier, active=True, lock=True)
-            if record.payload.get("mode") != "local" or _tab_key(result.url) != _tab_key(record.payload["url"]):
+            payload = record.payload
+            workflow = payload.get("operation") == "workflow"
+            expected_page = (
+                bool(payload["url"]) and page_origin(result.url) == page_origin(payload["url"]) if workflow
+                else _tab_key(result.url) == _tab_key(payload["url"])
+            )
+            if payload.get("mode") != "local" or not expected_page or (workflow and
+                    payload.get("automatic_device_id") != str(device.id)):
                 raise ApplicationError("BROWSER_WRONG_PAGE", "当前标签页与问答任务不匹配", 409)
             if record.payload.get("status") == "completed":
                 return self._view(record)
-            payload = record.payload
             if payload.get("status") != "waiting_device":
                 raise ApplicationError("BROWSER_TASK_NOT_READY", "当前浏览器任务未就绪", 409)
             read_matches = isinstance(result, BrowserSnapshot) and result.columns == payload["columns"]
@@ -418,10 +564,11 @@ class BrowserTaskService:
             ] == payload["fields"]
             result_matches = {
                 "read": read_matches, "fill_preview": fields_match, "overview": isinstance(result, BrowserPageOverview),
+                "workflow": isinstance(result, BrowserWorkflowState),
             }
             if not result_matches[payload["operation"]]:
                 raise ApplicationError("BROWSER_TASK_RESULT_MISMATCH", "执行结果与问答要求的字段不一致", 422)
             saved = result.model_dump(mode="json")
             saved["url"] = page_url(result.url, redact=True)
-            record.payload = {**payload, "status": "completed", "result": saved, "message": ""}
+            record.payload = {**payload, "status": "completed", "result": saved, "message": "", "blocker": None}
             return self._view(record)

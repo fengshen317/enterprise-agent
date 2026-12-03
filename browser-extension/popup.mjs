@@ -121,12 +121,14 @@ function renderTasks() {
       operation.textContent = `读取表格列：${task.columns.join('、')}`
     } else if (task.operation === 'overview') {
       operation.textContent = '读取页面概览'
+    } else if (task.operation === 'workflow') {
+      operation.textContent = '读取网站数据'
     } else {
       operation.textContent = `预览表单填写：${task.fields.map(({ label }) => label).join('、')}`
     }
     const button = document.createElement('button')
     button.type = 'button'
-    button.textContent = '执行问答任务'
+    button.textContent = task.operation === 'workflow' ? '使用当前网页' : '执行问答任务'
     button.setAttribute('aria-description', operation.textContent)
     button.disabled = !ready || busy
     button.addEventListener('click', (event) => {
@@ -152,7 +154,9 @@ async function loadTasks() {
     if (url.username || url.password || tab.url.length > SNAPSHOT_LIMITS.urlCharacters) {
       throw new PilotError('当前页面地址无法用于查询问答任务。')
     }
-    const payload = await postJson(target, DEVICE_TASKS_PATH, { url: tab.url, overview_supported: true }, target.token)
+    const payload = await postJson(target, DEVICE_TASKS_PATH, {
+      url: tab.url, overview_supported: true, workflow_supported: true,
+    }, target.token)
     const nextTasks = parseDeviceTasks(payload, tab.url)
     const currentTab = await verifyTaskPage(tab)
     if (target !== pairing) return
@@ -175,6 +179,15 @@ async function executeTask(task) {
   try {
     await requireServicePermission(target)
     const tab = await verifyTaskPage(expected)
+    if (task.operation === 'workflow') {
+      const result = await chrome.runtime.sendMessage({
+        type: 'sequence-bind-tab', taskId: task.id, tabId: tab.id, url: tab.url,
+      })
+      if (result === 'unavailable') throw new PilotError('请确认已允许访问所有网站，并在要读取的标签页重试。')
+      status.textContent = result === 'done' ? '页面结果已回到序列问答。' : '任务状态已回到序列问答，请查看提示。'
+      await loadTasks()
+      return
+    }
     const { func, args, resultKey } = resolveDeviceTaskReader(task)
     const processingText = {
       snapshot: '正在读取问答指定列。',

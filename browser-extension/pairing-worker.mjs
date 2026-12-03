@@ -1,4 +1,4 @@
-import { runDeviceTask } from './device-task.mjs'
+import { focusDeviceTask, runDeviceTask } from './device-task.mjs'
 import {
   AUTO_ACCESS_KEY, AUTO_ACCESS_ORIGINS, AUTO_ACCESS_STATUS_KEY, DEVICE_STATUS_PATH, PAIRING_STATUS_KEY,
   PAIR_PATH, STORAGE_KEY, PilotError, isTaskId, parseServer, postJson,
@@ -79,12 +79,17 @@ async function handleBridge(message, sender) {
   const canRun = () => hasAutoAccess(pairing, signal)
   if (!await canRun()) return UNAVAILABLE
   if (message.action === 'status') return { autoEnabled: true, status: 'ready' }
-  if (message.action !== 'run' || !isTaskId(message.taskId)) return UNAVAILABLE
+  if (message.action === 'focus' && isTaskId(message.taskId)) {
+    return { autoEnabled: true, status: await focusDeviceTask(pairing, message.taskId, sender.tab) }
+  }
+  if (!['run', 'resume'].includes(message.action) || !isTaskId(message.taskId)) return UNAVAILABLE
 
   const key = `${pairing.deviceId}:${message.taskId}`
   let pending = runningTasks.get(key)
   if (!pending) {
-    pending = runDeviceTask(pairing, message.taskId, sender.tab, canRun, signal)
+    pending = runDeviceTask(pairing, message.taskId, sender.tab, canRun, signal, {
+      resumeOnly: message.action === 'resume',
+    })
       .finally(() => runningTasks.delete(key))
     runningTasks.set(key, pending)
   }
@@ -204,6 +209,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
   if (sender.url !== chrome.runtime.getURL('popup.html')) return
+  if (message?.type === 'sequence-bind-tab' && isTaskId(message.taskId) && Number.isInteger(message.tabId)) {
+    void (async () => {
+      const pairing = await getPairing()
+      const signal = autoRunController.signal
+      if (!pairing || !await hasAutoAccess(pairing, signal)) return 'unavailable'
+      const tab = await chrome.tabs.get(message.tabId)
+      if (!tab.active || tab.url !== message.url || tab.pendingUrl) return 'unavailable'
+      return runDeviceTask(pairing, message.taskId, tab, () => hasAutoAccess(pairing, signal), signal, {
+        bindUrl: tab.url,
+      })
+    })().catch(() => 'unavailable').then(sendResponse)
+    return true
+  }
   if (['sequence-auto-enable', 'sequence-auto-disable', 'sequence-service-restore'].includes(message?.type)) {
     if (pairingInProgress || accessInProgress) {
       sendResponse('扩展正在处理权限，请稍后重试。')

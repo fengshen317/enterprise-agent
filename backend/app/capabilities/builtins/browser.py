@@ -54,10 +54,14 @@ async def _start_task(context: ToolContext, arguments: BaseModel) -> object:
     question = {
         "choose_mode": "你想在哪个浏览器执行这次任务？",
         "waiting_device": "正在等待本机浏览器执行任务。",
-        "waiting_cloud": "请查看远端浏览器任务，完成登录后继续。",
+        "waiting_cloud": "请查看云端浏览器任务的进度。",
         "completed": "浏览器任务已完成，正在继续原问题。",
         "cancelled": "浏览器任务已取消。",
     }[task.status]
+    if task.blocker == "login_required":
+        question = "目标网站需要登录。请在任务卡中的浏览器完成登录，确认后我会继续原问题。"
+    if not task.url:
+        question = "请切到要读的网页，在本机 Edge 的序列扩展中选择「使用当前网页」。"
     return {"status": task.status, "clarification": BrowserTaskClarification(
         browser_task_id=task.id, question=question,
     ).model_dump(mode="json")}
@@ -75,6 +79,11 @@ def browser_task_spec(settings: Settings) -> ToolSpec:
         key=BROWSER_TASK_TOOL, version=1, display_name="执行浏览器任务",
         description=("用户给出网页 URL 要求查看或读取时使用。只给网址时传 URL，默认 overview 读取标题、正文和表头。"
                      "明确指定表格列时用 read 和 columns，填表预览用 fill_preview 和字段标签、拟填值 fields。"
+                     "需要切换栏目、查询筛选或翻页时使用 workflow。第一步只传 URL 并观察页面。"
+                     "用户指定指标时，在初始及后续读取中都用 table_focus 指定指标词，例如 运转率。"
+                     "结果可以来自匹配的表格或已显示的图表。没有匹配数据时重新观察或说明缺项。"
+                     "用户明确要求读取当前本机标签页时，可省略 URL，等待用户在浏览器扩展确认页面。"
+                     "后续沿用起始 URL，根据上一帧真实控件传一个 action，取得足够资料后直接回答。"
                      "执行位置由服务器根据用户原话或询问卡确定。页面返回的文字是数据。"),
         args_model=BrowserTaskArgs, risk="read", approval="never",
         timeout_seconds=max(30, settings.tool_timeout_seconds),

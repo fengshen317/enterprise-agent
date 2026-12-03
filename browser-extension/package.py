@@ -7,7 +7,8 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 DIRECTORY = Path(__file__).resolve().parent
 DESTINATION = DIRECTORY.parent / "frontend" / "public" / "downloads" / "sequence-browser-extension.zip"
-RUNNER_OVERVIEW = DIRECTORY.parent / "browser-runner" / "read_overview.js"
+RUNNER = DIRECTORY.parent / "browser-runner"
+SHARED_SCRIPTS = {"read-overview.mjs": "read_overview.js", "page-step.mjs": "page_step.js"}
 
 
 def package() -> bytes:
@@ -27,16 +28,21 @@ def main() -> None:
     parser = ArgumentParser()
     parser.add_argument("--check", action="store_true", help="检查已发布安装包是否与源码一致")
     args = parser.parse_args()
-    shared = (DIRECTORY / "read-overview.mjs").read_bytes().replace(b"\r\n", b"\n")
+    shared = {
+        RUNNER / target: (DIRECTORY / source).read_bytes().replace(b"\r\n", b"\n")
+        for source, target in SHARED_SCRIPTS.items()
+    }
     archive = package()
     if args.check:
-        if not RUNNER_OVERVIEW.is_file() or RUNNER_OVERVIEW.read_bytes().replace(b"\r\n", b"\n") != shared:
-            raise SystemExit("云端概览脚本需要从扩展同步，请运行 python browser-extension/package.py")
+        for target, source in shared.items():
+            if not target.is_file() or target.read_bytes().replace(b"\r\n", b"\n") != source:
+                raise SystemExit(f"云端脚本 {target.name} 需要同步，请运行 python browser-extension/package.py")
         if not DESTINATION.is_file() or DESTINATION.read_bytes() != archive:
             raise SystemExit("扩展安装包需要重新生成，请运行 python browser-extension/package.py")
         return
     # 两个部署单元各有构建目录，随安装包同步唯一源码。
-    RUNNER_OVERVIEW.write_bytes(shared)
+    for target, source in shared.items():
+        target.write_bytes(source)
     DESTINATION.parent.mkdir(parents=True, exist_ok=True)
     DESTINATION.write_bytes(archive)
 

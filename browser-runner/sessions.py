@@ -7,28 +7,41 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
+from importlib import import_module
 from pathlib import Path
-from typing import Any, Literal, TypedDict, TypeVar, cast
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, cast
 from urllib.parse import SplitResult, quote, urlsplit, urlunsplit
 from uuid import UUID
 
 from playwright.async_api import (
     Browser,
+    BrowserContext,
     BrowserType,
     Error,
     Frame,
     Page,
+    ProxySettings,
     Request,
+    Response,
     Route,
     StorageState,
     ViewportSize,
     WebSocketRoute,
 )
+from playwright.async_api import (
+    TimeoutError as PlaywrightTimeoutError,
+)
 
 from egress import Origin
+
+if TYPE_CHECKING:
+    from playwright._impl._api_structures import SetCookieParam
 
 _VIEWPORT: ViewportSize = {"width": 1280, "height": 800}
 _ACTION_TIMEOUT = 7.5
@@ -97,6 +110,8 @@ _SAFE_KEYS = frozenset(
     }
 )
 _READ_PAGE = Path(__file__).with_name("read_schedule.js").read_text(encoding="utf-8")
+_PAGE_STEP_PATH = Path(__file__).with_name("page_step.js")
+_BROWSER_USE_WORKER = Path(__file__).with_name("browser_use_worker.py")
 _COLLECT_OVERVIEW = (
     Path(__file__).with_name("read_overview.js")
     .read_text(encoding="utf-8")
@@ -220,10 +235,13 @@ class Settings:
     account_selector: str = "[data-sequence-account]"
     login_path: str = "/api/auth/login"
     login_page: str = "/login"
+    login_success_path: str = ""
+    query_post_paths: frozenset[str] = frozenset()
     max_sessions: int = 4
     idle_seconds: float = 900
     executable_path: str | None = None
     chromium_sandbox: bool = True
+    browser_use_enabled: bool = False
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -234,9 +252,18 @@ class Settings:
         origin = Origin.from_setting(os.environ.get("BROWSER_ALLOWED_ORIGIN", ""))
         login_path = os.environ.get("BROWSER_LOGIN_PATH", "/api/auth/login")
         login_page = os.environ.get("BROWSER_LOGIN_PAGE", "/login")
-        for path in (login_path, login_page):
+        login_success_path = os.environ.get("BROWSER_LOGIN_SUCCESS_PATH", "")
+        query_post_paths = frozenset(
+            value.strip() for value in os.environ.get("BROWSER_QUERY_POST_PATHS", "").split(",") if value.strip()
+        )
+        login_url = urlsplit(login_page)
+        if login_url.scheme or login_url.netloc or login_url.query or (
+            login_url.fragment and (not login_url.fragment.startswith("/") or login_url.fragment.startswith("//"))
+        ):
+            raise ValueError("BROWSER_LOGIN_PAGE 需要为同源绝对路径或应用的哈希路由")
+        for path in (login_path, login_url.path, login_success_path or login_path, *query_post_paths):
             if not path.startswith("/") or path.startswith("//") or any(character in path for character in "?#\\%"):
-                raise ValueError("BROWSER_LOGIN_PATH 和 BROWSER_LOGIN_PAGE 需要配置为同源绝对路径")
+                raise ValueError("浏览器的登录相关地址需要配置为同源绝对路径")
         account_selector = os.environ.get("BROWSER_ACCOUNT_SELECTOR", "[data-sequence-account]")
         max_sessions = int(os.environ.get("BROWSER_MAX_SESSIONS", "4"))
         idle_seconds = int(os.environ.get("BROWSER_IDLE_SECONDS", "900"))
@@ -251,10 +278,13 @@ class Settings:
             account_selector=account_selector,
             login_path=login_path,
             login_page=login_page,
+            login_success_path=login_success_path,
+            query_post_paths=query_post_paths,
             max_sessions=max_sessions,
             idle_seconds=idle_seconds,
             executable_path=os.environ.get("BROWSER_CHROMIUM_EXECUTABLE") or None,
             chromium_sandbox=sandbox == "1",
+            browser_use_enabled=os.environ.get("BROWSER_USE_ENABLED", "0") == "1",
         )
 
 
@@ -305,37 +335,61 @@ class Session:
 
     settings: Settings
     browser: Browser | None = None
+    persistent_context: BrowserContext | None = None
+    profile: TemporaryDirectory[str] | None = None
+    browser_use: Any = None
+    browser_use_environment: dict[str, str] | None = None
+    attaching_browser_use: bool = False
     page: Page | None = None
     target_url: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_used: float = field(default_factory=time.monotonic)
     closed: bool = False
     blocked_navigation: bool = False
+    main_document_status: int | None = None
+    login_response_ok: bool = False
+    workflow_receipts: dict[str, Literal["submitted", "applied", "control_changed"]] = field(default_factory=dict)
 
     async def start(self, chromium: BrowserType, proxy_url: str, url: str, state: object) -> dict[str, str]:
         """启动浏览器，安装出站约束后进入配置的试点站点。"""
         self.target_url = url
         storage_state, session_storage = _state_for_origin(state, self.settings.origin)
-        self.browser = await chromium.launch(
-            executable_path=self.settings.executable_path,
-            headless=True,
-            chromium_sandbox=self.settings.chromium_sandbox,
-            proxy={"server": proxy_url, "bypass": "<-loopback>"},
-            env={key: value for key, value in os.environ.items() if key != "BROWSER_RUNNER_TOKEN"},
-            args=[
-                "--disable-quic",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-            ],
-            timeout=_START_TIMEOUT * 1000,
-        )
-        context = await self.browser.new_context(
-            storage_state=storage_state,
-            service_workers="block",
-            accept_downloads=False,
-            viewport=_VIEWPORT,
-            device_scale_factor=1,
-        )
+        args = [
+            "--disable-quic",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+        ]
+        browser_environment: dict[str, str | float | bool] = {
+            key: value for key, value in os.environ.items() if key != "BROWSER_RUNNER_TOKEN"
+        }
+        proxy: ProxySettings = {"server": proxy_url, "bypass": "<-loopback>"}
+        if self.settings.browser_use_enabled:
+            self.profile = TemporaryDirectory(prefix="sequence-browser-")
+            context = await chromium.launch_persistent_context(
+                self.profile.name, executable_path=self.settings.executable_path, headless=True,
+                chromium_sandbox=self.settings.chromium_sandbox, proxy=proxy, env=browser_environment,
+                args=[*args, "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"],
+                timeout=_START_TIMEOUT * 1000, service_workers="block", accept_downloads=False,
+                viewport=_VIEWPORT, device_scale_factor=1,
+            )
+            self.persistent_context = context
+            if storage_state:
+                await context.add_cookies(cast("list[SetCookieParam]", storage_state["cookies"]))
+                state_js = json.dumps(storage_state["origins"])
+                await context.add_init_script(
+                    f"for (const state of {state_js}) if (top === self && location.origin === state.origin) "
+                    "for (const item of state.localStorage) localStorage.setItem(item.name, item.value);"
+                )
+        else:
+            self.browser = await chromium.launch(
+                executable_path=self.settings.executable_path, headless=True,
+                chromium_sandbox=self.settings.chromium_sandbox, proxy=proxy, env=browser_environment,
+                args=args, timeout=_START_TIMEOUT * 1000,
+            )
+            context = await self.browser.new_context(
+                storage_state=storage_state, service_workers="block", accept_downloads=False,
+                viewport=_VIEWPORT, device_scale_factor=1,
+            )
         await context.route("**/*", self._route_request)
         await context.route_web_socket("**/*", self._close_websocket)
         context.set_default_timeout(_ACTION_TIMEOUT * 1000)
@@ -348,12 +402,27 @@ class Session:
                 f"if (top === self && location.origin === {origin_js} && !sessionStorage.getItem({slot_key})) "
                 f"sessionStorage.setItem({slot_key}, {slot_value});"
             )
-        self.page = await context.new_page()
+        self.page = context.pages[0] if context.pages else await context.new_page()
         self.page.on("request", self._observe_navigation)
+        self.page.on("response", self._observe_response)
         self.page.on("framenavigated", self._check_main_frame)
         context.on("page", self._close_popup)
-        await self.page.goto(url, wait_until="domcontentloaded")
+        await self._navigate(self.page, url)
         return await self.details()
+
+    async def _navigate(self, page: Page, url: str) -> None:
+        """导航失败时只返回问题类别，避免暴露浏览器原始错误中的地址。"""
+        self.main_document_status = None
+        try:
+            await page.goto(url, wait_until="domcontentloaded")
+        except PlaywrightTimeoutError:
+            raise RunnerError("page_load_timeout", "目标页面加载超时", 504) from None
+        except Error:
+            if self.blocked_navigation:
+                raise RunnerError("origin_blocked", "页面跳转到了允许访问的站点之外", 422) from None
+            if self.main_document_status == 504:
+                raise RunnerError("page_load_timeout", "目标页面加载超时", 504) from None
+            raise RunnerError("page_connection_failed", "云浏览器无法连接目标网站", 502) from None
 
     async def _route_request(self, route: Route) -> None:
         """阻止访问其他站点并只放行配置的登录写请求。"""
@@ -365,7 +434,9 @@ class Session:
         if request.method in _SAFE_ACTIVITIES:
             await route.continue_()
             return
-        if request.method != "POST" or urlsplit(request.url).path != self.settings.login_path:
+        request_path = urlsplit(request.url).path
+        if request.method != "POST" or (request_path != self.settings.login_path
+                                        and request_path not in self.settings.query_post_paths):
             await route.abort("blockedbyclient")
             return
         # 登录接口只预期返回 JSON。跟随 307/308 会把登录正文提交到其他路径。
@@ -398,14 +469,26 @@ class Session:
         if self.page is not None and frame == self.page.main_frame and not self.settings.origin.allows(frame.url):
             self.blocked_navigation = True
 
+    def _observe_response(self, response: Response) -> None:
+        """区分业务页面返回的拒绝访问与需要登录。"""
+        request = response.request
+        if (request.method == "POST" and self.settings.origin.allows(request.url)
+                and urlsplit(request.url).path == self.settings.login_path):
+            self.login_response_ok = response.ok
+        with suppress(Error):
+            if self.page is not None and request.is_navigation_request() and request.frame == self.page.main_frame:
+                self.main_document_status = response.status
+
     @staticmethod
     async def _close_websocket(socket: WebSocketRoute) -> None:
         """禁止打开可双向发送消息的 WebSocket 通道。"""
         await socket.close(code=1008, reason="Read-only browser pilot")
 
-    @staticmethod
-    async def _close_popup(page: Page) -> None:
+    async def _close_popup(self, page: Page) -> None:
         """只允许操作创建时的主界面，避免登录输入落到另一个窗口。"""
+        if self.attaching_browser_use:
+            # 1.0 的连接探测会短暂创建空白标签。接管后统一关闭原页之外的标签。
+            return
         try:
             await page.close()
         except Error:
@@ -467,6 +550,16 @@ class Session:
 
     async def _read_page(self, columns: list[str] | None) -> dict[str, Any]:
         """以固定脚本验证登录标记并按需提取可见列。"""
+        if self.main_document_status == 401:
+            raise RunnerError("login_required", "请先登录站点再继续", 409)
+        if self.main_document_status == 403:
+            raise RunnerError("permission_denied", "当前站点账号没有权限读取此页面", 403)
+        if self.main_document_status == 502:
+            raise RunnerError("page_connection_failed", "云浏览器无法连接目标网站", 502)
+        if self.main_document_status == 504:
+            raise RunnerError("page_load_timeout", "目标页面加载超时", 504)
+        if self.main_document_status is not None and self.main_document_status >= 400:
+            raise RunnerError("target_unavailable", "目标页面暂时无法加载", 409)
         result = cast(
             dict[str, Any],
             await self.active_page().evaluate(
@@ -495,21 +588,30 @@ class Session:
         page = self.active_page()
         current = urlsplit(page.url)
         target = urlsplit(self.target_url)
-        if current.path.rstrip("/") == self.settings.login_page.rstrip("/"):
+        if self._is_login_page(current):
             raise RunnerError("login_required", "请先登录试点站点", 409)
         current_location = _overview_location(current) if exact else (current.path, current.query, current.fragment)
         target_location = _overview_location(target) if exact else (target.path, target.query, target.fragment)
         if current_location != target_location:
-            await page.goto(self.target_url, wait_until="domcontentloaded")
+            await self._navigate(page, self.target_url)
         current = urlsplit(self.active_page().url)
         current_path = current.path.rstrip("/")
-        if current_path == self.settings.login_page.rstrip("/"):
+        if self._is_login_page(current):
             raise RunnerError("login_required", "请先登录试点站点", 409)
         if exact:
             if _overview_location(current) != target_location:
                 raise RunnerError("target_unavailable", _TARGET_UNAVAILABLE, 409)
         elif current_path != target.path.rstrip("/"):
             raise RunnerError("target_unavailable", "试点页面未加载任务的初始地址", 409)
+
+    def _is_login_page(self, current: SplitResult) -> bool:
+        """识别站点的普通登录页以及单页应用的登录路由。"""
+        login = urlsplit(self.settings.login_page)
+        if current.path.rstrip("/") != login.path.rstrip("/"):
+            return False
+        if login.fragment:
+            return current.fragment.split("?", 1)[0].rstrip("/") == login.fragment.rstrip("/")
+        return True
 
     async def _wait_for_visible(self, selector: str) -> None:
         """为页面异步认证或排程刷新保留短暂等待窗口。"""
@@ -531,6 +633,123 @@ class Session:
         await self._wait_for_visible("[data-sequence-read-table]:visible, table:visible")
         result = await self._read_page(requested)
         return {**(await self.details()), **result}
+
+    async def ready(self, *, initial: bool = True) -> dict[str, bool]:
+        """在原标签页验证登录与目标页面，探测时不提取业务数据。"""
+        page = self.active_page()
+        current = urlsplit(page.url)
+        if self._is_login_page(current):
+            raise RunnerError("login_required", "请先登录站点再继续", 409)
+        if page.url != self.target_url:
+            allowed_landing = self.settings.login_success_path and current.path == self.settings.login_success_path
+            if not allowed_landing and not self.login_response_ok:
+                # 第三方认证可能有中转页，先验证登录信号再导航，避免抢走用户正在操作的页面。
+                await self._read_page(None)
+        if initial:
+            await self._prepare_target(exact=True)
+        await self._read_page(None)
+        self.login_response_ok = False
+        return {"ready": True}
+
+    async def _page_step(self, step: dict[str, Any]) -> dict[str, Any]:
+        """以同一个导航目标执行固定的只读观察或筛选动作。"""
+        page = self.active_page()
+        expected_url = page.url
+        if not self.settings.browser_use_enabled:
+            source = _PAGE_STEP_PATH.read_text(encoding="utf-8").replace("export function", "function", 1)
+            return cast(dict[str, Any], await page.evaluate(f"args => ({source})(...args)", [expected_url, step]))
+        if self.browser_use_environment is None:
+            if self.profile is None:
+                raise RunnerError("browser_use_unavailable", "浏览器接管环境尚未就绪", 502)
+            try:
+                port, endpoint = (Path(self.profile.name) / "DevToolsActivePort").read_text().splitlines()
+                if not (port.isascii() and port.isdecimal() and 0 < int(port) < 65536
+                        and re.fullmatch(r"/devtools/browser/[a-f0-9-]+", endpoint)):
+                    raise ValueError("unexpected local DevTools listener")
+                browser = import_module("browser_use").Browser(
+                    cdp_url=f"ws://127.0.0.1:{port}{endpoint}", keep_alive=True,
+                    allowed_domains=[self.settings.origin.url],
+                )
+                self.browser_use = browser
+                self.attaching_browser_use = True
+                self.browser_use_environment = await browser.start()
+            except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                raise RunnerError("browser_use_unavailable", "云端浏览器接管暂不可用", 502) from exc
+            finally:
+                self.attaching_browser_use = False
+                for opened in page.context.pages:
+                    if opened is not page:
+                        await self._close_popup(opened)
+
+        cdp = await page.context.new_cdp_session(page)
+        try:
+            target = (await cdp.send("Target.getTargetInfo"))["targetInfo"]["targetId"]
+        finally:
+            await cdp.detach()
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, str(_BROWSER_USE_WORKER),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            env={
+                **{key: value for key, value in os.environ.items() if key in {
+                    "PATH", "PYTHONPATH", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFILE",
+                }},
+                **(self.browser_use_environment or {}),
+            },
+        )
+        try:
+            stdout, _ = await process.communicate(
+                json.dumps({"target_id": target, "url": expected_url, "step": step}).encode("utf-8"),
+            )
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+        try:
+            result = json.loads(stdout) if process.returncode == 0 else None
+        except ValueError:
+            result = None
+        if not isinstance(result, dict):
+            raise RunnerError("browser_use_unavailable", "云端浏览器未返回有效的标签页结果", 502)
+        return result
+
+    async def workflow(self, requested: dict[str, Any]) -> dict[str, Any]:
+        """验证当前账号并对同一个任务标签页执行一次观察或查询步骤。"""
+        if requested.get("initial") is True:
+            await self._prepare_target(exact=True)
+        await self._read_page(None)
+        action = requested.get("action")
+        issue = None
+        if action is not None:
+            if (not isinstance(action, dict) or set(action) - {"kind", "label", "value"}
+                    or action.get("kind") not in ("click", "filter")
+                    or not isinstance(action.get("label"), str) or not 1 <= len(action["label"]) <= 100
+                    or (action["kind"] == "filter"
+                        and (not isinstance(action.get("value"), str) or len(action["value"]) > 100))):
+                raise RunnerError("invalid_workflow_action", "需要有效的只读页面操作", 422)
+            step_id = requested.get("step_id")
+            if not isinstance(step_id, str) or len(step_id) != 36:
+                raise RunnerError("missing_step_id", "需要有效的网页操作编号", 422)
+            if step_id not in self.workflow_receipts:
+                # 操作提交后若失去回执，续跑只观察新页面，避免把同一次翻页执行两次。
+                self.workflow_receipts[step_id] = "submitted"
+                applied = await self._page_step({"action": action})
+                self.workflow_receipts[step_id] = "applied" if applied.get("applied") is True else "control_changed"
+            receipt = self.workflow_receipts[step_id]
+            if receipt != "applied":
+                issue = "control_changed" if receipt == "control_changed" else "action_unconfirmed"
+            await self.active_page().wait_for_load_state("domcontentloaded")
+            await self._read_page(None)
+        table_focus = requested.get("table_focus")
+        if not isinstance(table_focus, list):
+            table_focus = []
+        state = await self._page_step({
+            "tableFocus": [word for word in table_focus[:6] if isinstance(word, str) and 0 < len(word) <= 80],
+        })
+        page = self.active_page()
+        if "error" in state:
+            raise RunnerError("target_unavailable", "页面正在切换，请重新读取", 409)
+        return {**(await self.details()), "document_url": page.url, **state, "step_issue": issue}
 
     async def overview(self) -> PageOverview:
         """仅从已登录的原任务页面提取有界的可见文字和表头。"""
@@ -629,6 +848,15 @@ class Session:
     async def close(self) -> None:
         """正常回收会话进程，并限制等待时间。"""
         self.closed = True
+        if self.browser_use is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(self.browser_use.stop(), _CLOSE_TIMEOUT)
+        if self.persistent_context is not None:
+            with suppress(Error, TimeoutError):
+                await asyncio.wait_for(self.persistent_context.close(), _CLOSE_TIMEOUT)
+        if self.profile is not None:
+            with suppress(OSError):
+                self.profile.cleanup()
         if self.browser is not None:
             try:
                 await asyncio.wait_for(self.browser.close(), _CLOSE_TIMEOUT)
@@ -663,7 +891,9 @@ class Sessions:
                     result = await session.start(self.chromium, self.proxy_url, url, state)
                     started = True
                     return result
-        except (Error, TimeoutError):
+        except (PlaywrightTimeoutError, TimeoutError):
+            raise RunnerError("browser_start_timeout", "启动云浏览器或加载首个页面超时", 504) from None
+        except Error:
             if session.blocked_navigation:
                 raise RunnerError("origin_blocked", "起始页跳转到了试点站点之外", 422) from None
             raise RunnerError("browser_start_failed", "浏览器或试点页面暂时无法打开", 502) from None
@@ -685,9 +915,12 @@ class Sessions:
             session.active_page()
             async with asyncio.timeout(_ACTION_TIMEOUT):
                 return await operation(session)
-        except (Error, TimeoutError):
+        except (PlaywrightTimeoutError, TimeoutError):
             session.active_page()
-            raise RunnerError("browser_action_failed", "页面尚未可用或浏览器操作超时", 409) from None
+            raise RunnerError("page_load_timeout", "目标页面加载或浏览器操作超时", 504) from None
+        except Error:
+            session.active_page()
+            raise RunnerError("browser_action_failed", "当前页面暂时无法完成该操作", 409) from None
         finally:
             session.last_used = time.monotonic()
             session.lock.release()

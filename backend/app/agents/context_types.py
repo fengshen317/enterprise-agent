@@ -26,3 +26,4 @@ class ContextState:
     images: tuple[tuple[str, bytes], ...] = ()
     browser_result_ready: bool = False
     direct_browser_target: str | None = None
+    browser_workflow_active: bool = False

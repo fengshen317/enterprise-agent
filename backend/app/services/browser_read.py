@@ -35,7 +35,13 @@ from app.schemas.browser import (
     page_origin,
     page_url,
 )
-from app.schemas.browser_task import BrowserField, BrowserFormPreview, BrowserPageOverview
+from app.schemas.browser_task import (
+    BrowserField,
+    BrowserFormPreview,
+    BrowserPageAction,
+    BrowserPageOverview,
+    BrowserWorkflowState,
+)
 
 PAIRING_TTL = timedelta(minutes=5)
 DEVICE_TTL = timedelta(days=7)
@@ -224,25 +230,62 @@ class BrowserReadService:
                     method, f"{self.settings.browser_runner_url.rstrip('/')}{path}", json=body,
                     headers={"Authorization": f"Bearer {self.settings.browser_runner_token.get_secret_value()}"},
                 )
+        except httpx.TimeoutException as exc:
+            raise ApplicationError("BROWSER_RUNNER_TIMEOUT", "等待云浏览器执行器响应超时", 504) from exc
         except httpx.RequestError as exc:
             raise ApplicationError("BROWSER_RUNNER_UNAVAILABLE", "云浏览器执行器暂时不可用", 502) from exc
         if response.status_code in (404, 410):
             raise ApplicationError("BROWSER_SESSION_GONE", "云浏览器会话已结束，请重新打开", 410)
-        if response.status_code in (409, 422):
+        if response.status_code in (403, 409, 422, 502, 504):
             try:
                 code = response.json().get("code")
             except (AttributeError, ValueError):
                 code = None
-            message = {
-                "login_required": "请在实时画面完成站点登录后再读取",
-                "columns_not_found": "指定字段在当前页面尚未找到，请核对页面与字段名称",
-                "unreadable_table": "当前页面没有找到能读取指定列的唯一表格",
-                "unreadable_form": "当前页面找不到符合拟填内容的唯一表单，请核对字段和选项",
-            }.get(str(code), "当前页面未就绪，请核对登录状态与页面内容")
-            raise ApplicationError("BROWSER_PAGE_NOT_READY", message, 409)
+            if code == "login_required":
+                raise ApplicationError("BROWSER_LOGIN_REQUIRED", "请在云端浏览器完成站点登录", 409)
+            if code == "permission_denied":
+                raise ApplicationError("BROWSER_PERMISSION_DENIED", "当前站点账号没有权限读取此页面", 403)
+            if code == "page_connection_failed":
+                raise ApplicationError("BROWSER_SITE_UNREACHABLE", "云浏览器无法连接目标网站", 502)
+            if code in ("page_load_timeout", "browser_start_timeout"):
+                message = "目标页面加载或操作超时" if code == "page_load_timeout" else "启动云浏览器超时"
+                raise ApplicationError("BROWSER_LOAD_TIMEOUT", message, 504)
+            if response.status_code in (403, 409, 422):
+                message = {
+                    "columns_not_found": "指定字段在当前页面尚未找到，请核对页面与字段名称",
+                    "unreadable_table": "当前页面没有找到能读取指定列的唯一表格",
+                    "unreadable_form": "当前页面找不到符合拟填内容的唯一表单，请核对字段和选项",
+                }.get(str(code), "当前页面未就绪，请核对登录状态与页面内容")
+                raise ApplicationError("BROWSER_PAGE_NOT_READY", message, 409)
         if not response.is_success or len(response.content) > MAX_WORKER_RESPONSE:
             raise ApplicationError("BROWSER_RUNNER_UNAVAILABLE", "云浏览器执行器暂时不可用", 502)
         return response
+
+    async def workflow_cloud(
+        self, scope: ResourceScope, identifier: UUID, action: BrowserPageAction | None, *, initial: bool,
+        step_id: UUID, table_focus: list[str],
+    ) -> BrowserWorkflowState:
+        """执行一个浏览器查询步骤，返回经过验证和脱敏的观测。"""
+        async with self.factory() as db:
+            await self._cloud(db, scope, identifier)
+        response = await self._runner("POST", f"/sessions/{identifier}/workflow", body={
+            "initial": initial, "step_id": str(step_id),
+            "action": action.model_dump() if action is not None else None, "table_focus": table_focus,
+        })
+        result = self._response_data(response)
+        url = self._target(str(result.pop("document_url", "")))
+        try:
+            return BrowserWorkflowState.model_validate({**result, "url": page_url(url, redact=True)})
+        except ValidationError as exc:
+            raise ApplicationError("BROWSER_RUNNER_RESPONSE", "云浏览器步骤结果格式异常", 502) from exc
+
+    async def check_task_cloud_ready(self, scope: ResourceScope, identifier: UUID, *, initial: bool) -> None:
+        """通过服务端检测当前所有者的原会话已进入登录后的目标页面。"""
+        async with self.factory() as db:
+            await self._cloud(db, scope, identifier)
+        response = await self._runner("POST", f"/sessions/{identifier}/ready", body={"initial": initial})
+        if self._response_data(response).get("ready") is not True:
+            raise ApplicationError("BROWSER_RUNNER_RESPONSE", "云浏览器返回的登录状态无法验证", 502)
 
     @staticmethod
     def _response_data(response: httpx.Response) -> dict[str, Any]:

@@ -12,11 +12,12 @@ from app.schemas.browser import BrowserMode, BrowserSnapshot, Column, page_url
 BROWSER_TASK_TOOL = "run_browser_task"
 BROWSER_CONNECTOR_KEY = "browser"
 MAX_BROWSER_FIELDS = 20
-BrowserOperation = Literal["overview", "read", "fill_preview"]
+BrowserOperation = Literal["overview", "read", "fill_preview", "workflow"]
 MAX_OVERVIEW_TEXT = 8000
 MAX_OVERVIEW_TABLES = 10
 MAX_OVERVIEW_HEADER_TEXT = 4000
 BrowserTaskStatus = Literal["choose_mode", "waiting_device", "waiting_cloud", "completed", "cancelled"]
+BrowserTaskBlocker = Literal["login_required", "permission_denied", "page_unavailable"]
 
 
 class BrowserField(BaseModel):
@@ -27,19 +28,39 @@ class BrowserField(BaseModel):
     value: str = Field(max_length=500)
 
 
+class BrowserPageAction(BaseModel):
+    """模型提出的动作只引用刚看到的查询控件。"""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["click", "filter"]
+    label: str = Field(min_length=1, max_length=100)
+    value: str | None = Field(default=None, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_value(self) -> Self:
+        """查询筛选需要输入值，点按只接收控件标签。"""
+        if (self.kind == "filter") != (self.value is not None):
+            raise ValueError("输入值仅用于查询筛选")
+        return self
+
+
 class BrowserTaskArgs(BaseModel):
     """模型可提出的只读表格或表单预览计划。"""
 
     model_config = ConfigDict(extra="forbid")
-    url: str = Field(min_length=1, max_length=2048)
+    url: str | None = Field(default=None, min_length=1, max_length=2048)
     operation: BrowserOperation = "overview"
     columns: list[Column] = Field(default_factory=list, max_length=MAX_BROWSER_FIELDS)
     fields: list[BrowserField] = Field(default_factory=list, max_length=MAX_BROWSER_FIELDS)
+    action: BrowserPageAction | None = None
+    table_focus: list[Column] = Field(default_factory=list, max_length=6)
 
     @field_validator("url")
     @classmethod
-    def validate_url(cls, value: str) -> str:
+    def validate_url(cls, value: str | None) -> str | None:
         """在执行前拒绝不可用的地址，允许工具纠正输入。"""
+        if value is None:
+            return None
         try:
             return page_url(value)
         except ApplicationError as exc:
@@ -56,6 +77,12 @@ class BrowserTaskArgs(BaseModel):
             raise ValueError("页面概览无需列名或拟填值，指定列读取只接受列名")
         if self.operation == "fill_preview" and (not self.fields or self.columns):
             raise ValueError("填表预览需要指定字段和值")
+        if self.operation == "workflow" and (self.columns or self.fields):
+            raise ValueError("多步读取由页面观察返回可见表格")
+        if (self.action is not None or self.table_focus) and self.operation != "workflow":
+            raise ValueError("查询控件动作与关注列只用于多步读取")
+        if self.url is None and self.operation != "workflow":
+            raise ValueError("需要提供目标网页地址")
         if len(set(self.columns)) != len(self.columns) or (
             len({field.label for field in self.fields}) != len(self.fields)
         ):
@@ -93,7 +120,52 @@ class BrowserPageOverview(BaseModel):
         return self
 
 
-BrowserTaskResult = BrowserSnapshot | BrowserFormPreview | BrowserPageOverview
+class BrowserFilterOption(BaseModel):
+    """呈现页面上的筛选选项。"""
+
+    label: str = Field(max_length=100)
+    value: str = Field(max_length=100)
+
+
+class BrowserPageControl(BrowserPageAction):
+    """页面控件可带有当前的筛选值及选项。"""
+
+    options: list[BrowserFilterOption] | None = Field(default=None, max_length=40)
+
+    @model_validator(mode="after")
+    def validate_value(self) -> Self:
+        """读取状态时允许站点尚未选择筛选项。"""
+        return self
+
+
+class BrowserWorkflowTable(BaseModel):
+    """限制每一页回传的可见表格数据。"""
+
+    columns: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(min_length=1, max_length=20)
+    rows: list[list[Annotated[str, Field(max_length=100)]]] = Field(max_length=12)
+    truncated: bool
+
+    @model_validator(mode="after")
+    def match_columns(self) -> Self:
+        """校验每行与表头一一对应。"""
+        if any(len(row) != len(self.columns) for row in self.rows):
+            raise ValueError("页面数据行与表头不匹配")
+        return self
+
+
+class BrowserWorkflowState(BaseModel):
+    """传给模型的可见控件和业务数据，凭据由浏览器持有。"""
+
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(min_length=1, max_length=2048)
+    title: str = Field(max_length=300)
+    controls: list[BrowserPageControl] = Field(max_length=80)
+    tables: list[BrowserWorkflowTable] = Field(max_length=4)
+    available_headers: list[list[Annotated[str, Field(max_length=100)]]] = Field(default_factory=list, max_length=12)
+    step_issue: Literal["control_changed", "action_unconfirmed"] | None = None
+
+
+BrowserTaskResult = BrowserSnapshot | BrowserFormPreview | BrowserPageOverview | BrowserWorkflowState
 
 
 class BrowserTaskView(BaseModel):
@@ -109,12 +181,16 @@ class BrowserTaskView(BaseModel):
     local_enabled: bool
     cloud_enabled: bool
     message: str = ""
+    blocker: BrowserTaskBlocker | None = None
 
 
 class BrowserDeviceTask(BrowserTaskArgs):
     """已配对设备只领取当前目标页的具体动作。"""
 
     id: UUID
+    url: str = Field(min_length=1, max_length=2048)
+    workflow_id: UUID | None = None
+    workflow_step: int | None = None
 
 
 class BrowserTaskModeIn(BaseModel):
@@ -128,13 +204,16 @@ class BrowserTaskDefer(BaseModel):
     """扩展只上报需要人为处理的原因，避免带回跳转后的隐私地址。"""
 
     model_config = ConfigDict(extra="forbid")
-    reason: Literal["navigation", "page_not_ready"]
+    reason: Literal["navigation", "page_not_ready", "login_required", "permission_denied"]
 
 
 class BrowserDeviceCapability(BaseModel):
     """旧版扩展只能领取其支持的任务，新版显式声明页面概览能力。"""
 
     overview_supported: bool = False
+    workflow_supported: bool = False
+    resume_login: bool = False
+    bind_url: str | None = Field(default=None, min_length=1, max_length=2048)
 
 
 class BrowserDeviceTarget(BrowserDeviceCapability):

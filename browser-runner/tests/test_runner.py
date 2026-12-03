@@ -24,6 +24,9 @@ from sessions import Settings
 _TOKEN = "browser-runner-fixture-token"
 _SLOT = "42" * 16
 _HEADERS = {"Authorization": f"Bearer {_TOKEN}"}
+_DEFAULT_LOGIN_PATH = "/api/auth/login"
+_HASHED_LOGIN_PAGE = "/login-entry#/login"
+_HASHED_LOGIN_PATH = "/jswf/login"
 _LOGIN_PAGE = """
 <!doctype html><html lang="zh"><meta charset="utf-8"><title>排程试点</title>
 <style>
@@ -80,6 +83,45 @@ _NATIVE_PAGE = """
 <tr><td>1</td><td>验证归档</td><td>待办</td></tr>
 <tr hidden><td>2</td><td>隐藏记录</td><td>略</td></tr>
 </tbody></table></main>
+"""
+_WORKFLOW_PAGE = """
+<!doctype html><meta charset="utf-8"><title>早会日报</title>
+<main data-sequence-account="tester">
+  <div class="el-radio-group">
+    <label role="radio" onclick="document.querySelector('section').hidden = false">设备运转率 &#xE087;</label>
+  </div>
+  <section hidden>
+    <label for="date">日期</label><input id="date" type="date">
+    <div class="el-table">
+      <table><thead><tr><th>设备</th><th>运转率</th><th>操作</th></tr></thead></table>
+      <table><tbody><tr><td id="device">压机 1</td><td>72%</td><td><button>创建任务</button></td></tr></tbody></table>
+    </div>
+    <button type="button" onclick="window.row = (window.row ?? 1) + 1;
+      document.querySelector('#device').textContent = '压机 ' + window.row">下一页</button>
+  </section>
+</main>
+"""
+_WORKFLOW_CHART = """
+<!doctype html><meta charset="utf-8"><title>图表日报</title>
+<main data-sequence-account="tester">
+  <table><thead><tr><th>告警状态</th></tr></thead><tbody><tr><td>已确认</td></tr></tbody></table>
+  <div _echarts_instance_="test" style="width:400px;height:240px"><canvas></canvas></div>
+  <div hidden _echarts_instance_="hidden"></div>
+</main>
+<script>
+window.echarts = { getInstanceByDom: () => ({ getOption: () => ({
+  xAxis: [{type: 'category', name: '设备', data: ['历史设备', '压机 1', '压机 2']}],
+  yAxis: [{axisLabel: {formatter: '{value}%'}}],
+  legend: [{selected: {隐藏运转率: false}}],
+  dataZoom: [{xAxisIndex: [0], startValue: 1, endValue: 2}],
+  series: [
+    {type: 'line', name: '设备运转率', data: [99, 91.9, 72]},
+    {type: 'line', name: '目标运转率', data: [100, 93, 85]},
+    {type: 'line', name: '隐藏运转率', data: [1, 2, 3]},
+    {type: 'bar', name: '白班', data: [15, 16, 17]},
+  ],
+}) }) };
+</script>
 """
 _OVERVIEW_PAGE = f"""
 <!doctype html><meta charset="utf-8"><title>{"题" * 241}</title>
@@ -160,12 +202,19 @@ class Site:
     probe_url: str = ""
     redirect_login: bool = False
     requests: list[tuple[str, str]] = field(default_factory=list)
+    qr_tokens: dict[str, bool] = field(default_factory=dict)
 
 
 @contextmanager
-def _site() -> Iterator[Site]:
+def _site(*, hash_login: bool = False, workflow_page: str = _WORKFLOW_PAGE) -> Iterator[Site]:
     """启动一个隔离的回环测试站点。"""
     site = Site()
+    login_path = _HASHED_LOGIN_PATH if hash_login else _DEFAULT_LOGIN_PATH
+    login_page = _LOGIN_PAGE
+    if hash_login:
+        login_page = login_page.replace(_DEFAULT_LOGIN_PATH, login_path).replace(
+            'location.pathname === "/login"', 'location.hash === "#/login"',
+        )
 
     class Handler(BaseHTTPRequestHandler):
         """提供最小的站点登录和排程页面。"""
@@ -196,19 +245,58 @@ def _site() -> Iterator[Site]:
             """返回页面、登录标记或重定向目标。"""
             path = self.path.partition("?")[0]
             site.requests.append(("GET", path))
-            if path in {"/schedules", "/application"}:
+            if path in {"/schedules", "/application", "/workflow-report"}:
                 if f"sequence_session_{_SLOT}=test-session" in self.headers.get("Cookie", ""):
-                    self._send(200, _LOGIN_PAGE if path == "/schedules" else _FORM_PAGE)
+                    page = {"/schedules": _LOGIN_PAGE, "/application": _FORM_PAGE, "/workflow-report": workflow_page}
+                    self._send(200, page[path])
                 else:
-                    self._send(302, Location="/login?return_token=test")
-            elif path == "/login":
-                self._send(200, _LOGIN_PAGE)
+                    redirect = _HASHED_LOGIN_PAGE if hash_login else "/login?return_token=test"
+                    self._send(302, Location=redirect)
+            elif path == "/qr-report":
+                if "sequence_qr=verified" in self.headers.get("Cookie", ""):
+                    self._send(200, _WORKFLOW_PAGE)
+                else:
+                    code = uuid4().hex
+                    site.qr_tokens[code] = False
+                    self._send(302, Location=f"/qr-entry?code={code}#/login")
+            elif path == "/qr-entry":
+                self._send(200, """<!doctype html><meta charset="utf-8"><title>扫码登录</title>
+<h1>扫码登录</h1>
+<script>
+const code = new URLSearchParams(location.search).get("code");
+const watch = setInterval(async () => {
+  const reply = await fetch("/qr-status/" + code);
+  if (reply.ok) {
+    clearInterval(watch);
+    location.replace("/qr-report");
+  }
+}, 100);
+</script>""")
+            elif path.startswith("/qr-status/"):
+                if site.qr_tokens.get(path.rsplit("/", 1)[1]):
+                    self._send(200, Set_Cookie="sequence_qr=verified; Path=/; HttpOnly")
+                else:
+                    self._send(404)
+            elif path.startswith("/qr-test-approve/") and path.rsplit("/", 1)[1] in site.qr_tokens:
+                # 另一个 HTTP 客户端模拟手机确认，仅限该次随机挑战。
+                site.qr_tokens[path.rsplit("/", 1)[1]] = True
+                self._send(200)
+            elif path in {"/login", "/login-entry"}:
+                self._send(200, login_page)
+            elif path == "/workflow-chart":
+                self._send(200, _WORKFLOW_CHART)
             elif path == "/native":
                 self._send(200, _NATIVE_PAGE)
             elif path == "/overview":
                 self._send(200, _OVERVIEW_PAGE)
             elif path == "/overview-private":
                 self._send(200, _NATIVE_PAGE.replace('data-sequence-account="tester"', ""))
+            elif path == "/forbidden":
+                self._send(403, "<h1>权限不足</h1>")
+            elif path == "/connection-failed":
+                self._send(502, "<h1>连接失败</h1>")
+            elif path == "/load-timeout":
+                self._send(504, "<h1>页面超时</h1>")
             elif path == "/overview-password":
                 self._send(200, _NATIVE_PAGE.replace("</main>", '<input type="password"></main>'))
             elif path == "/overview-anchor":
@@ -240,7 +328,7 @@ redirect();
         def do_POST(self) -> None:
             """仅正确的测试登录输入才获取 HttpOnly 会话 Cookie。"""
             site.requests.append(("POST", self.path))
-            if self.path == "/api/auth/login":
+            if self.path == login_path:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                 if site.redirect_login:
                     self._send(307, Location="/api/schedules")
@@ -284,7 +372,10 @@ def chromium_path() -> str | None:
 
 
 @contextmanager
-def _runner(site: Site, browser: str | None, *, idle: float = 60, capacity: int = 4) -> Iterator[TestClient]:
+def _runner(
+    site: Site, browser: str | None, *, idle: float = 60, capacity: int = 4, browser_use: bool = False,
+    login_page: str = "/login", login_path: str = _DEFAULT_LOGIN_PATH,
+) -> Iterator[TestClient]:
     """启动与生产使用相同 ASGI 接口的浏览器运行器。"""
     config = Settings(
         origin=Origin.from_setting(site.url),
@@ -293,6 +384,9 @@ def _runner(site: Site, browser: str | None, *, idle: float = 60, capacity: int 
         idle_seconds=idle,
         executable_path=browser,
         chromium_sandbox=os.environ.get("BROWSER_CHROMIUM_SANDBOX", "1") == "1",
+        browser_use_enabled=browser_use,
+        login_page=login_page,
+        login_path=login_path,
     )
     with TestClient(create_app(config), headers=_HEADERS) as client:
         yield client
@@ -378,8 +472,10 @@ def test_live_login_and_storage_restore(chromium_path: str | None) -> None:
         assert client.post(session + "/read", json={"columns": ["名称"]}).json()["code"] == "login_required"
         assert client.post(session + "/overview", headers={"Authorization": ""}).status_code == 401
         assert client.post(session + "/overview").json()["code"] == "login_required"
+        assert client.post(session + "/ready").json()["code"] == "login_required"
 
         _manual_login(client, session)
+        assert _post_when_ready(client, session + "/ready", {}).json() == {"ready": True}
         overview = _post_when_ready(client, session + "/overview", {})
         assert overview.status_code == 200, overview.json()
         assert overview.json()["url"] == f"{target}?return_token=test#fragment"
@@ -408,9 +504,127 @@ def test_live_login_and_storage_restore(chromium_path: str | None) -> None:
         assert _post_when_ready(client, restored + "/read", {"columns": ["名称"]}).json()["rows"] == [
             ["晨会整理"], ["资料检查"]
         ]
+
+
+@pytest.mark.parametrize("browser_use", [False, True])
+def test_same_session_report_after_login(chromium_path: str | None, browser_use: bool) -> None:
+    """同一份日报在两条驱动路径上可登录、选日期、切换栏目并翻页。"""
+    if browser_use:
+        pytest.importorskip("browser_use")
+    with _site() as site, _runner(site, chromium_path, browser_use=browser_use) as client:
+        session, created = _open(client, f"{site.url}/workflow-report")
+        assert created.status_code == 200, created.json()
+        assert client.post(session + "/workflow", json={"initial": True}).json()["code"] == "login_required"
+        _manual_login(client, session)
+        initial = _post_when_ready(client, session + "/workflow", {"initial": True})
+        assert initial.status_code == 200, initial.json()
+        assert [(control["kind"], control["label"]) for control in initial.json()["controls"]] == [
+            ("click", "设备运转率"),
+        ]
+        opened = client.post(session + "/workflow", json={
+            "step_id": str(uuid4()), "action": {"kind": "click", "label": "设备运转率"},
+            "table_focus": ["运转率"],
+        })
+        assert opened.status_code == 200, opened.json()
+        assert opened.json()["tables"][0]["rows"] == [["压机 1", "72%"]]
+        assert opened.json()["available_headers"][0] == ["设备", "运转率"]
+        filtered = client.post(session + "/workflow", json={
+            "step_id": str(uuid4()), "action": {"kind": "filter", "label": "日期", "value": "2026-12-03"},
+        })
+        assert filtered.status_code == 200, filtered.json()
+        assert any(
+            (control["kind"], control["label"], control.get("value")) == ("filter", "日期", "2026-12-03")
+            for control in filtered.json()["controls"]
+        )
+        action = {"step_id": str(uuid4()), "action": {"kind": "click", "label": "下一页"}}
+        next_page = client.post(session + "/workflow", json=action)
+        assert next_page.status_code == 200, next_page.json()
+        assert next_page.json()["tables"][0]["rows"] == [["压机 2", "72%"]]
+        assert client.post(session + "/workflow", json=action).json()["tables"][0]["rows"] == [["压机 2", "72%"]]
+        second, created = _open(client, f"{site.url}/workflow-report")
+        assert created.status_code == 200
+        assert client.post(second + "/ready").json()["code"] == "login_required"
+
+
+def test_hashed_qr_login_resumes_only_the_approved_browser(chromium_path: str | None) -> None:
+    """模拟另一客户端确认扫码，原标签自动就绪且第二个会话仍等待。"""
+    with _site() as site, _runner(site, chromium_path, login_page="/qr-entry#/login") as client:
+        first, created = _open(client, site.url + "/qr-report")
+        assert created.status_code == 200
+        second, created = _open(client, site.url + "/qr-report")
+        assert created.status_code == 200
+        assert len(site.qr_tokens) == 2
+        nonce = next(iter(site.qr_tokens))
+        for session in (first, second):
+            assert client.post(session + "/ready").json()["code"] == "login_required"
+        assert httpx.get(site.url + f"/qr-test-approve/{nonce}", trust_env=False).status_code == 200
+        assert _post_when_ready(client, first + "/ready", {}).json() == {"ready": True}
+        result = client.post(first + "/workflow", json={"initial": True})
+        assert result.status_code == 200
+        assert result.json()["controls"][0]["label"] == "设备运转率"
+        assert client.post(second + "/ready").json()["code"] == "login_required"
         assert client.delete(session).status_code == 204
         assert client.delete(session).status_code == 204
         assert client.get(session + "/frame").status_code == 404
+
+
+def test_hashed_password_login_needs_its_exact_post_path(chromium_path: str | None) -> None:
+    """哈希登录页和提交路径分别匹配，配置正确后在原会话读取日报。"""
+    with _site(hash_login=True) as site:
+        target = site.url + "/workflow-report"
+        with _runner(site, chromium_path, login_page=_HASHED_LOGIN_PAGE) as client:
+            session, created = _open(client, target)
+            assert created.status_code == 200
+            _manual_login(client, session)
+            assert client.post(session + "/ready", json={"initial": True}).json()["code"] == "login_required"
+            assert ("POST", _HASHED_LOGIN_PATH) not in site.requests
+
+        with _runner(site, chromium_path, login_page=_HASHED_LOGIN_PAGE, login_path=_HASHED_LOGIN_PATH) as client:
+            session, created = _open(client, target)
+            assert created.status_code == 200
+            assert client.post(session + "/ready", json={"initial": True}).json()["code"] == "login_required"
+            _manual_login(client, session)
+            assert _post_when_ready(client, session + "/ready", {"initial": True}).json() == {"ready": True}
+            assert ("POST", _HASHED_LOGIN_PATH) in site.requests
+            report = client.post(session + "/workflow", json={"initial": True})
+            assert report.status_code == 200, report.json()
+            assert report.json()["url"] == target
+            assert report.json()["controls"][0]["label"] == "设备运转率"
+
+
+def test_workflow_ready_distinguishes_target_failures(chromium_path: str | None) -> None:
+    """远端业务页面的权限拒绝、连接失败和超时返回各自的原因。"""
+    with _site() as site, _runner(site, chromium_path) as client:
+        for path, status, code in (
+            ("/forbidden", 403, "permission_denied"),
+            ("/connection-failed", 502, "page_connection_failed"),
+            ("/load-timeout", 504, "page_load_timeout"),
+        ):
+            session, created = _open(client, site.url + path)
+            assert created.status_code == 200
+            probe = client.post(session + "/ready", json={"initial": True})
+            assert probe.status_code == status
+            assert probe.json()["code"] == code
+
+
+@pytest.mark.parametrize("browser_use", [False, True])
+def test_workflow_reads_focused_rendered_chart_only(chromium_path: str | None, browser_use: bool) -> None:
+    """读出可见图表的运转率和目标，排除无关表格、隐藏图例及未显示的历史点。"""
+    if browser_use:
+        pytest.importorskip("browser_use")
+    with _site() as site, _runner(site, chromium_path, browser_use=browser_use) as client:
+        session, created = _open(client, site.url + "/workflow-chart")
+        assert created.status_code == 200, created.json()
+        report = client.post(session + "/workflow", json={"initial": True, "table_focus": ["运转率"]})
+        assert report.status_code == 200, report.json()
+        assert report.json()["tables"] == [{
+            "columns": ["设备", "设备运转率", "目标运转率"], "truncated": False,
+            "rows": [["压机 1", "91.9%", "93%"], ["压机 2", "72%", "85%"]],
+        }]
+        unrelated = client.post(session + "/workflow", json={"table_focus": ["不存在的列"]})
+        assert unrelated.status_code == 200, unrelated.json()
+        assert unrelated.json()["tables"] == []
+        assert unrelated.json()["available_headers"] == [["告警状态"]]
 
 
 def test_native_table_uses_only_visible_exact_columns(chromium_path: str | None) -> None:

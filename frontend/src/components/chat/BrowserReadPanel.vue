@@ -173,11 +173,13 @@ async function clearLogin(): Promise<void> {
   if (alive && cleared) notice.value = '该账号保存的登录状态已清除。'
 }
 
-async function sendInput(input: CloudBrowserInput): Promise<void> {
+async function sendInput(input: CloudBrowserInput): Promise<boolean> {
   const current = session.value
-  if (current?.status !== 'active' || dismissRequested.value) return
+  if (current?.status !== 'active' || dismissRequested.value) return false
   const latest = await run('input', () => sendCloudBrowserInput(current.id, input))
-  if (alive && latest && session.value?.id === current.id) session.value = latest
+  if (!alive || !latest || session.value?.id !== current.id) return false
+  session.value = latest
+  return true
 }
 
 async function read(): Promise<void> {
@@ -470,14 +472,14 @@ onBeforeUnmount(() => {
           </p>
           <template v-if="session.status === 'active'">
             <p class="browser-read__hint">
-              如果需要登录，点击画面中的页面元素，再用键盘控件手动登录。确认到达目标表格后，点击「读取表格」。
+              点击画面里的字段后可直接打字或粘贴。到达目标表格后，点击「读取表格」。
             </p>
             <CloudBrowserControl
               :key="session.id"
               :frame="frame"
               :preview-error="previewError"
-              :disabled="!!busy || dismissRequested"
-              @input="sendInput"
+              :disabled="(!!busy && busy !== 'input') || dismissRequested"
+              :send-input="sendInput"
             />
           </template>
           <div class="browser-read__actions">

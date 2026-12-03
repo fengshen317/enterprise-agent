@@ -27,6 +27,7 @@ const statusLabels: Record<BrowserTask['status'], string> = {
   cancelled: '已取消',
 }
 const pollIntervalMs = 3_000
+const loginFallbackMs = 12_000
 const modeNames: Record<BrowserMode, string> = { local: '本机扩展', cloud: '云端浏览器' }
 type Operation = 'refresh' | 'poll' | 'local' | 'retry-local' | 'cloud' | 'execute' | 'input'
 type LocalBridgeState = 'manual' | 'upgrade' | 'checking' | 'running' | 'waiting' | 'done'
@@ -38,10 +39,13 @@ const busy = ref<Operation | null>(null)
 const error = ref('')
 const sessionError = ref('')
 const localBridgeState = ref<LocalBridgeState>('manual')
+const showManualLogin = ref(false)
+const inputPending = ref(false)
 const scope = getWorkspaceId()
 let alive = true
 let automaticallyContinued = false
 let automaticDeviceRunStarted = false
+let activeLoginCheck: Promise<boolean> | null = null
 let localBridgeController: AbortController | null = null
 const current = () => alive && scope === getWorkspaceId()
 const canOperate = computed(() => props.pending && !props.disabled)
@@ -49,10 +53,14 @@ const pendingDeviceTaskId = computed(() => canOperate.value && task.value?.statu
   && task.value.id === props.taskId ? task.value.id : null)
 const sessionId = computed(() => canOperate.value && task.value?.status === 'waiting_cloud'
   ? task.value.cloud_session_id : null)
+const cloudLoginTaskId = computed(() => sessionId.value && task.value?.blocker === 'login_required'
+  ? task.value.id : null)
+const visibleStatus = computed(() => task.value?.blocker === 'login_required'
+  ? '等待你登录' : task.value ? statusLabels[task.value.status] : busy.value ? '加载中…' : '待确认')
 const canChooseMode = computed(() => task.value?.status === 'choose_mode' || task.value?.status === 'waiting_device'
   || (task.value?.status === 'waiting_cloud' && !task.value.cloud_session_id))
 const operationTitles: Record<BrowserTask['operation'], string> = {
-  overview: '读取网页概览', read: '读取网页', fill_preview: '填写网页表单',
+  overview: '读取网页概览', read: '读取网页', fill_preview: '填写网页表单', workflow: '读取网站数据',
 }
 const title = computed(() => task.value ? operationTitles[task.value.operation] : '浏览器任务')
 const targetPage = computed(() => {
@@ -130,20 +138,46 @@ function execute(): void {
   }
 }
 
-async function sendInput(input: CloudBrowserInput): Promise<void> {
+watch(cloudLoginTaskId, (taskId, _, onCleanup) => {
+  showManualLogin.value = false
+  if (!taskId || !current()) return
+  const timer = window.setInterval(() => {
+    if (cloudLoginTaskId.value !== taskId || !current() || inputPending.value || busy.value) return
+    const check = update('poll', () => executeBrowserTask(taskId, true))
+    activeLoginCheck = check
+    void check.finally(() => { if (activeLoginCheck === check) activeLoginCheck = null })
+  }, pollIntervalMs)
+  const fallback = window.setTimeout(() => { showManualLogin.value = true }, loginFallbackMs)
+  onCleanup(() => {
+    window.clearInterval(timer)
+    window.clearTimeout(fallback)
+  })
+})
+
+async function sendInput(input: CloudBrowserInput): Promise<boolean> {
   const id = session.value?.id
-  if (!id || !canOperate.value || !current() || busy.value) return
-  busy.value = 'input'
-  error.value = ''
+  if (!id || !canOperate.value || !current() || inputPending.value || (busy.value && busy.value !== 'poll')) return false
+  inputPending.value = true
   try {
+    // 登录状态检查和远程输入共用同一个页面，检查中收到的操作等检查结束再发送。
+    await activeLoginCheck
+    if (!canOperate.value || !current() || sessionId.value !== id || session.value?.id !== id || busy.value) return false
+    busy.value = 'input'
+    error.value = ''
     const value = await sendCloudBrowserInput(id, input)
-    if (current() && session.value?.id === id) session.value = value
+    if (!current() || session.value?.id !== id) return false
+    session.value = value
+    return true
   } catch (reason) {
-    if (!current() || session.value?.id !== id) return
+    if (!current() || session.value?.id !== id) return false
     if (browserSessionGone(reason)) endSession(browserError(reason))
     else error.value = browserError(reason)
+    return false
   } finally {
-    if (current()) busy.value = null
+    if (current()) {
+      inputPending.value = false
+      if (busy.value === 'input') busy.value = null
+    }
   }
 }
 
@@ -162,7 +196,7 @@ watch(() => canOperate.value && !busy.value && task.value?.status === 'completed
 async function runLocalBridge(): Promise<void> {
   const signal = localBridgeController?.signal
   const taskId = pendingDeviceTaskId.value
-  if (!signal || !taskId || !current() || !task.value?.local_enabled
+  if (!signal || !taskId || !current() || !task.value?.local_enabled || !task.value.url
     || localBridgeState.value === 'checking' || localBridgeState.value === 'running') return
   const stillPending = () => !signal.aborted && current() && pendingDeviceTaskId.value === taskId
 
@@ -170,6 +204,10 @@ async function runLocalBridge(): Promise<void> {
   const extension = await requestBrowserBridge({ type: 'status' }, signal)
   if (!stillPending()) return
   if (task.value?.operation === 'overview' && !extension?.overviewSupported) {
+    localBridgeState.value = 'upgrade'
+    return
+  }
+  if (task.value?.operation === 'workflow' && !extension?.workflowSupported) {
     localBridgeState.value = 'upgrade'
     return
   }
@@ -195,6 +233,30 @@ async function retryLocalBridge(): Promise<void> {
   if (task.value?.message && !await update('retry-local', () => retryLocalBrowserTask(taskId))) return
   if (pendingDeviceTaskId.value === taskId) await runLocalBridge()
 }
+
+async function focusLoginPage(): Promise<void> {
+  const signal = localBridgeController?.signal
+  if (!signal || !current() || !canOperate.value || task.value?.blocker !== 'login_required') return
+  const response = await requestBrowserBridge({ type: 'focus', taskId: props.taskId }, signal)
+  if (!signal.aborted && current() && response?.status !== 'ready') {
+    error.value = '本机登录标签页暂不可用，请在登录后的目标网页继续任务。'
+  }
+}
+
+watch(() => task.value?.blocker === 'login_required' && pendingDeviceTaskId.value, (taskId, _, onCleanup) => {
+  if (!taskId || !current()) return
+  const controller = new AbortController()
+  let checking = false
+  const timer = window.setInterval(() => {
+    if (checking || busy.value || !current() || pendingDeviceTaskId.value !== taskId) return
+    checking = true
+    void requestBrowserBridge({ type: 'resume', taskId }, controller.signal).finally(() => { checking = false })
+  }, pollIntervalMs)
+  onCleanup(() => {
+    controller.abort()
+    window.clearInterval(timer)
+  })
+})
 
 watch(pendingDeviceTaskId, (taskId, _, onCleanup) => {
   if (!taskId || !current()) {
@@ -240,7 +302,7 @@ onBeforeUnmount(() => { alive = false })
         :class="{ 'browser-task__status--completed': task?.status === 'completed' }"
         role="status"
       >
-        {{ task ? statusLabels[task.status] : busy ? '加载中…' : '待确认' }}
+        {{ visibleStatus }}
       </span>
     </header>
     <p
@@ -321,7 +383,14 @@ onBeforeUnmount(() => { alive = false })
           v-else-if="localBridgeState === 'upgrade'"
           class="browser-task__hint"
         >
-          页面概览需要序列浏览器扩展 0.4.0 或更新版本。安装或更新后刷新此对话。
+          {{ task.operation === 'workflow' ? '多步读取需要序列浏览器扩展 0.5.0 或更新版本。'
+            : '页面概览需要序列浏览器扩展 0.4.0 或更新版本。' }}安装或更新后刷新此对话。
+        </p>
+        <p
+          v-if="!task.url"
+          class="browser-task__hint"
+        >
+          请切到要读取的网页，在本机 Edge 的序列扩展中点「使用当前网页」。
         </p>
         <p
           v-else-if="localBridgeState === 'manual'"
@@ -336,6 +405,14 @@ onBeforeUnmount(() => { alive = false })
           请打开目标网页，完成登录并等页面加载后重试。
         </p>
         <div class="browser-task__actions">
+          <button
+            v-if="task.blocker === 'login_required'"
+            type="button"
+            :disabled="disabled || !!busy"
+            @click="focusLoginPage"
+          >
+            前往本机标签页
+          </button>
           <a
             v-if="targetPage"
             :href="targetPage.href"
@@ -360,10 +437,11 @@ onBeforeUnmount(() => { alive = false })
             :disabled="disabled || !!busy"
             @click="retryLocalBridge"
           >
-            {{ busy === 'retry-local' ? '正在准备重试…' : '重试自动执行' }}
+            {{ busy === 'retry-local' ? '正在检查…'
+              : task.blocker === 'login_required' ? '登录完成，继续任务' : '重试自动执行' }}
           </button>
           <button
-            v-if="task.cloud_enabled"
+            v-if="task.cloud_enabled && task.url"
             type="button"
             :disabled="disabled || !!busy || localBridgeState === 'running'"
             @click="chooseMode('cloud')"
@@ -388,25 +466,27 @@ onBeforeUnmount(() => { alive = false })
         </p>
         <template v-if="session?.status === 'active'">
           <p class="browser-task__hint">
-            可点击画面并输入文字。到达目标页面后，点击「继续任务」。
+            {{ cloudLoginTaskId ? '点击画面里的登录字段后可直接打字或粘贴。登录后会继续原任务。'
+              : '点击画面可直接打字或粘贴。到达目标页面后，点击「继续任务」。' }}
           </p>
           <CloudBrowserControl
             :key="session.id"
             :frame="frame"
             :preview-error="previewError"
-            :disabled="disabled || !!busy"
-            @input="sendInput"
+            :disabled="disabled || (!!busy && busy !== 'poll' && busy !== 'input')"
+            :send-input="sendInput"
           />
         </template>
         <div class="browser-task__actions">
           <button
-            v-if="task.cloud_enabled"
+            v-if="task.cloud_enabled && (!cloudLoginTaskId || showManualLogin || sessionError)"
             class="browser-task__primary"
             type="button"
-            :disabled="disabled || !!busy"
+            :disabled="disabled || inputPending || !!busy"
             @click="execute"
           >
-            {{ busy === 'execute' ? '正在执行…' : '继续任务' }}
+            {{ busy === 'execute' ? '正在检查…'
+              : cloudLoginTaskId && !sessionError ? '登录完成，继续任务' : '继续任务' }}
           </button>
           <button
             v-if="task.local_enabled && !task.cloud_session_id"
@@ -423,6 +503,25 @@ onBeforeUnmount(() => { alive = false })
           v-if="task.result && 'columns' in task.result"
           :result="task.result"
         />
+        <section
+          v-else-if="task.result && 'tables' in task.result"
+          class="browser-task__preview"
+          aria-label="网站读取结果"
+        >
+          <strong>{{ task.result.title || '网站读取结果' }}</strong>
+          <p v-if="task.result.step_issue">
+            {{ task.result.step_issue === 'control_changed' ? '网页控件已变化，已重新读取当前页面。'
+              : '上一步结果未确认，已读取当前页面。' }}
+          </p>
+          <details v-if="task.result.tables.length">
+            <summary>查看本步读取的表格</summary>
+            <BrowserResultTable
+              v-for="(table, index) in task.result.tables"
+              :key="index"
+              :result="{ ...table, url: task.result.url, title: '' }"
+            />
+          </details>
+        </section>
         <section
           v-else-if="task.result && 'fields' in task.result"
           class="browser-task__preview"

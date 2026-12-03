@@ -1,13 +1,21 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import type { CloudBrowserInput } from '../../api/browser'
 
-const props = defineProps<{ frame: string; previewError: string; disabled: boolean }>()
-const emit = defineEmits<{ input: [value: CloudBrowserInput] }>()
+const props = defineProps<{
+  frame: string; previewError: string; disabled: boolean; sendInput: (value: CloudBrowserInput) => Promise<boolean>
+}>()
 const frameImage = ref<HTMLImageElement | null>(null)
+const frameButton = ref<HTMLButtonElement | null>(null)
+const keyboard = ref<HTMLTextAreaElement | null>(null)
 const remoteText = ref('')
+const inputError = ref('')
 const maxRemoteTextLength = 1024
-const remoteKeys = new Set(['Enter', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'])
+const maxQueuedInputs = 64
+const remoteKeys = new Set(['Tab', 'Enter', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'])
+const queue: CloudBrowserInput[] = []
+let draining = false
+let disposed = false
 const keyButtons = [
   { label: 'Tab', key: 'Tab' },
   { label: '回车', key: 'Enter' },
@@ -17,17 +25,45 @@ const keyButtons = [
 
 function clickFrame(event: MouseEvent): void {
   const bounds = frameImage.value?.getBoundingClientRect()
-  if (props.disabled || props.previewError || !bounds?.width || !bounds.height || event.detail === 0) return
+  if (props.disabled || props.previewError || !bounds?.width || !bounds.height) return
+  if (event.detail === 0) {
+    keyboard.value?.focus({ preventScroll: true })
+    return
+  }
   const x = (event.clientX - bounds.left) / bounds.width
   const y = (event.clientY - bounds.top) / bounds.height
-  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) emit('input', { kind: 'click', x, y })
+  if (x < 0 || x > 1 || y < 0 || y > 1) return
+  keyboard.value?.focus({ preventScroll: true })
+  enqueue({ kind: 'click', x, y })
 }
 
 function keyOnFrame(event: KeyboardEvent): void {
-  if (props.disabled || props.previewError || event.isComposing || event.repeat || event.ctrlKey
-    || event.metaKey || event.altKey || !remoteKeys.has(event.key)) return
+  if (props.disabled || props.previewError || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    frameButton.value?.focus({ preventScroll: true })
+    return
+  }
+  if (!remoteKeys.has(event.key) || (event.key === 'Tab' && event.shiftKey)) return
   event.preventDefault()
-  emit('input', { kind: 'key', key: event.key })
+  enqueue({ kind: 'key', key: event.key })
+}
+
+function captureText(): void {
+  const field = keyboard.value
+  if (!field?.value) return
+  const text = field.value
+  field.value = ''
+  enqueue({ kind: 'text', text })
+}
+
+function onKeyboardInput(event: Event): void {
+  if (!(event instanceof InputEvent && event.isComposing)) captureText()
+}
+
+function onKeyboardCompositionEnd(): void {
+  // 部分浏览器在结束组合后才派发最终 input，延后一拍读取可避免重复发送。
+  window.setTimeout(captureText, 0)
 }
 
 function sendText(): void {
@@ -35,8 +71,42 @@ function sendText(): void {
   const text = remoteText.value
   // 输入发送后立即清空，避免网页登录凭据留在表单或聊天草稿里。
   remoteText.value = ''
-  emit('input', { kind: 'text', text })
+  enqueue({ kind: 'text', text })
 }
+
+function enqueue(input: CloudBrowserInput): void {
+  if (disposed || props.disabled || props.previewError) return
+  const last = queue.at(-1)
+  if (input.kind === 'text' && last?.kind === 'text' && last.text.length + input.text.length <= maxRemoteTextLength) {
+    last.text += input.text
+  } else if (queue.length < maxQueuedInputs) {
+    queue.push(input)
+  } else {
+    inputError.value = '远程输入太快，请等画面更新后重试。'
+    return
+  }
+  if (!draining) void drain()
+}
+
+async function drain(): Promise<void> {
+  draining = true
+  inputError.value = ''
+  try {
+    for (let input = queue.shift(); input && !disposed; input = queue.shift()) {
+      if (props.disabled || !await props.sendInput(input)) break
+    }
+  } catch {
+    inputError.value = '远程输入未送达，请重新点击画面后重试。'
+  } finally {
+    queue.length = 0
+    draining = false
+  }
+}
+
+onBeforeUnmount(() => {
+  disposed = true
+  queue.length = 0
+})
 </script>
 
 <template>
@@ -48,28 +118,53 @@ function sendText(): void {
     >
       {{ previewError }}。正在重试画面连接。
     </p>
-    <button
+    <div
       v-if="frame"
-      class="cloud-browser__frame"
-      type="button"
-      aria-label="云端浏览器的实时画面"
-      :aria-disabled="disabled || !!previewError"
-      @click="clickFrame"
-      @keydown="keyOnFrame"
+      class="cloud-browser__viewport"
     >
-      <img
-        ref="frameImage"
-        :src="frame"
-        draggable="false"
-        alt=""
+      <button
+        ref="frameButton"
+        class="cloud-browser__frame"
+        type="button"
+        aria-label="云端浏览器的实时画面"
+        :aria-disabled="disabled || !!previewError"
+        @click="clickFrame"
+      >
+        <img
+          ref="frameImage"
+          :src="frame"
+          draggable="false"
+          alt=""
+        />
+      </button>
+      <textarea
+        ref="keyboard"
+        class="cloud-browser__capture"
+        aria-label="向云端网页直接输入"
+        aria-description="按 Esc 退出远程键盘"
+        tabindex="-1"
+        autocomplete="off"
+        autocapitalize="off"
+        :spellcheck="false"
+        :maxlength="maxRemoteTextLength"
+        @keydown="keyOnFrame"
+        @input="onKeyboardInput"
+        @compositionend="onKeyboardCompositionEnd"
       />
-    </button>
+    </div>
     <div
       v-else
       class="cloud-browser__placeholder"
     >
       正在等待浏览器画面…
     </div>
+    <p
+      v-if="inputError"
+      class="cloud-browser__notice"
+      role="status"
+    >
+      {{ inputError }}
+    </p>
     <div
       v-if="frame"
       class="cloud-browser__keyboard"
@@ -103,7 +198,7 @@ function sendText(): void {
           :key="item.key"
           type="button"
           :disabled="disabled || !!previewError"
-          @click="emit('input', { kind: 'key', key: item.key })"
+          @click="enqueue({ kind: 'key', key: item.key })"
         >
           {{ item.label }}
         </button>
@@ -138,6 +233,18 @@ function sendText(): void {
     border: 1px solid $line;
     border-radius: $control-radius;
     background: $paper;
+  }
+
+  &__viewport { position: relative; display: grid; min-width: 0; }
+  &__viewport:focus-within &__frame { outline: 2px solid $green; outline-offset: -2px; }
+  &__capture {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
   }
 
   &__frame img { display: block; width: auto; height: auto; max-width: 100%; max-height: 47dvh; cursor: crosshair; }

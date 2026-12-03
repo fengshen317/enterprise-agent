@@ -48,15 +48,23 @@ export interface BrowserResult extends BrowserTablePreview {
 
 export type BrowserMode = 'local' | 'cloud'
 
+export interface BrowserWorkflowState {
+  url: string
+  title: string
+  tables: Array<{ columns: string[]; rows: string[][]; truncated: boolean }>
+  step_issue?: 'control_changed' | 'action_unconfirmed' | null
+}
+
 export interface BrowserTask extends BrowserCapabilities {
   id: string
   url: string
-  operation: 'overview' | 'read' | 'fill_preview'
+  operation: 'overview' | 'read' | 'fill_preview' | 'workflow'
   mode: BrowserMode | null
   status: 'choose_mode' | 'waiting_device' | 'waiting_cloud' | 'completed' | 'cancelled'
   cloud_session_id: string | null
-  result: BrowserTablePreview | BrowserFillPreview | BrowserPageOverview | null
+  result: BrowserTablePreview | BrowserFillPreview | BrowserPageOverview | BrowserWorkflowState | null
   message?: string | null
+  blocker?: 'login_required' | 'permission_denied' | 'page_unavailable' | null
 }
 
 export interface CloudBrowserOptions {
@@ -127,21 +135,38 @@ function parseOverview(value: unknown): BrowserPageOverview {
   }
 }
 
+function parseWorkflow(value: unknown): BrowserWorkflowState {
+  if (!record(value) || typeof value.url !== 'string' || typeof value.title !== 'string'
+    || !(value.step_issue == null || value.step_issue === 'control_changed' || value.step_issue === 'action_unconfirmed')
+    || !Array.isArray(value.tables)) return invalid()
+  return {
+    url: value.url, title: value.title, step_issue: value.step_issue,
+    tables: value.tables.map((table: unknown) => {
+      if (!record(table) || !strings(table.columns) || !Array.isArray(table.rows)
+        || !table.rows.every(strings) || typeof table.truncated !== 'boolean') return invalid()
+      return { columns: table.columns, rows: table.rows, truncated: table.truncated }
+    }),
+  }
+}
+
 function parseTask(value: unknown, id: string): BrowserTask {
   if (!record(value) || value.id !== id || typeof value.url !== 'string'
-    || (value.operation !== 'read' && value.operation !== 'fill_preview' && value.operation !== 'overview')
+    || (value.operation !== 'read' && value.operation !== 'fill_preview'
+      && value.operation !== 'overview' && value.operation !== 'workflow')
     || (value.mode !== null && value.mode !== 'local' && value.mode !== 'cloud')
     || (value.status !== 'choose_mode' && value.status !== 'waiting_device' && value.status !== 'waiting_cloud'
       && value.status !== 'completed' && value.status !== 'cancelled')
     || (value.cloud_session_id !== null && typeof value.cloud_session_id !== 'string')
     || !(value.message == null || typeof value.message === 'string')
+    || !(value.blocker == null || value.blocker === 'login_required'
+      || value.blocker === 'permission_denied' || value.blocker === 'page_unavailable')
     || typeof value.local_enabled !== 'boolean' || typeof value.cloud_enabled !== 'boolean') return invalid()
-  const parse = { overview: parseOverview, read: parseTablePreview, fill_preview: parseFillPreview }
+  const parse = { overview: parseOverview, read: parseTablePreview, fill_preview: parseFillPreview, workflow: parseWorkflow }
   const result = value.result == null ? null : parse[value.operation](value.result)
   return {
     id, url: value.url, operation: value.operation, mode: value.mode, status: value.status,
     cloud_session_id: value.cloud_session_id, result, local_enabled: value.local_enabled, cloud_enabled: value.cloud_enabled,
-    message: value.message,
+    message: value.message, blocker: value.blocker,
   }
 }
 
@@ -196,8 +221,9 @@ export async function retryLocalBrowserTask(id: string): Promise<BrowserTask> {
   return parseTask(value, id)
 }
 
-export async function executeBrowserTask(id: string): Promise<BrowserTask> {
-  const value = await requestJson(taskPath(id) + '/execute', { method: 'POST', body: '{}' }, cloudRequestTimeoutMs)
+export async function executeBrowserTask(id: string, automatic = false): Promise<BrowserTask> {
+  const path = taskPath(id) + (automatic ? '/execute?automatic=true' : '/execute')
+  const value = await requestJson(path, { method: 'POST', body: '{}' }, cloudRequestTimeoutMs)
   return parseTask(value, id)
 }
 

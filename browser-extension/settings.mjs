@@ -104,6 +104,12 @@ export function parseDeviceTasks(payload, expectedUrl) {
       && Array.isArray(task.fields) && task.fields.length === 0) {
       continue
     }
+    if (task.operation === 'workflow' && isTaskId(task.workflow_id)
+      && Number.isInteger(task.workflow_step) && task.workflow_step > 0 && task.workflow_step <= 10
+      && (task.action == null || (['click', 'filter'].includes(task.action.kind)
+        && typeof task.action.label === 'string' && task.action.label.length > 0 && task.action.label.length <= 100
+        && (task.action.kind === 'click' ? task.action.value == null
+          : typeof task.action.value === 'string' && task.action.value.length <= 100)))) continue
     if (task.operation !== 'fill_preview' || !Array.isArray(task.fields) || !task.fields.length
       || task.fields.length > PREVIEW_LIMITS.fields
       || task.fields.some((field) => typeof field?.label !== 'string' || !field.label.trim()

@@ -1,6 +1,8 @@
 """在真实问答图和 PostgreSQL 中验证浏览器执行端选择及任务续接。"""
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -232,8 +234,8 @@ async def test_browser_task_sdk_and_resume(
                 assert (await client.post(claim_url, headers=headers, json={})).status_code == 409
                 assert (await client.post(f"{path}/retry-local")).status_code == 409
                 deferred = await client.post(f"{tasks_url}/{queued['id']}/defer", headers=headers,
-                                             json={"reason": "navigation"})
-                assert deferred.status_code == 200 and "登录" in deferred.json()["message"]
+                                             json={"reason": "login_required"})
+                assert deferred.status_code == 200 and deferred.json()["blocker"] == "login_required"
                 assert (await client.post(f"{path}/retry-local")).status_code == 200
                 assert (await client.post(claim_url, headers=headers, json=capability)).status_code == 200
             else:
@@ -277,3 +279,149 @@ async def test_browser_task_sdk_and_resume(
     finally:
         async with app.state.database.session_factory.begin() as db:
             await db.execute(delete(BrowserRecord).where(BrowserRecord.workspace_id == scope.workspace_id))
+
+
+@pytest.fixture
+async def workflow_chat(
+    chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider],
+) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient, ControlledProvider]]:
+    """清理浏览器任务记录后再让公共夹具清理用户与空间。"""
+    app, _, _ = chat
+    try:
+        yield chat
+    finally:
+        workspace = app.state.test_scope.workspace_id
+        async with app.state.database.session_factory.begin() as db:
+            await db.execute(delete(BrowserRecord).where(BrowserRecord.workspace_id == workspace))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ["cloud", "local"])
+async def test_workflow_keeps_run_and_browser_selection(
+    workflow_chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """登录、首次观察和下一次操作在真实问答续接中绑定同一个浏览器任务链。"""
+    from langchain_deepseek import ChatDeepSeek
+
+    app, client, _ = workflow_chat
+    runtime = app.state.chat_runtime
+    target = "https://example.test/report"
+    local = mode == "local"
+    runtime.settings = runtime.settings.model_copy(update={
+        "deepseek_api_key": SecretStr("test-only"),
+        "browser_pilot_enabled": True, "browser_allowed_origin": "https://example.test",
+        "browser_runner_url": "http://runner.test", "browser_runner_token": SecretStr("test-only"),
+    })
+    runtime.provider = DeepSeekProvider(runtime.settings)
+    app.state.browser_read_service.settings = runtime.settings
+    model_calls = 0
+    requests: list[tuple[str, object]] = []
+    logged_in = False
+    first_state = {"url": target, "title": "日报", "controls": [{"kind": "click", "label": "设备运转率"}], "tables": []}
+    next_state = {"url": target, "title": "日报", "controls": [], "tables": [
+        {"columns": ["设备", "实际值"], "rows": [["一号设备", "72%"]], "truncated": False},
+    ]}
+
+    async def model_reply(request: httpx.Request) -> httpx.Response:
+        """模拟模型根据真实回传的控件选择查询，并核对上一阶段来源。"""
+        nonlocal model_calls
+        model_calls += 1
+        body = json.loads(request.content)
+        tool_keys = {tool["function"]["name"] for tool in body["tools"]}
+        if model_calls == 1:
+            first = {"operation": "workflow"} if local else {"operation": "workflow", "url": target}
+            return response(name="run_browser_task", arguments=first)
+        latest = body["messages"][-1]["content"]
+        if model_calls == 2:
+            assert "run_browser_task" in tool_keys and "设备运转率" in latest and "浏览器任务起始地址" in latest
+            return response(name="run_browser_task", arguments={
+                "operation": "workflow", "url": target, "action": {"kind": "click", "label": "设备运转率"},
+            })
+        assert "一号设备" in latest and "72%" in latest and "已经查询的步骤" in latest
+        return response("一号设备的运转率为 72%。")
+
+    def model(**kwargs: Any) -> ChatDeepSeek:
+        """使用受控模型端点运行实际问答编排。"""
+        return ChatDeepSeek(**kwargs, http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(model_reply)))
+
+    async def runner(
+        service: BrowserReadService, method: str, path: str, *, body: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        """验证 API 在等待时探测登录，在用户成功后驱动同一个运行器会话。"""
+        assert not local and method == "POST"
+        requests.append((path, body))
+        if path == "/sessions":
+            return httpx.Response(200, json={"title": "日报"})
+        if not logged_in:
+            raise ApplicationError("BROWSER_LOGIN_REQUIRED", "需要登录日报", 409)
+        if path.endswith("/ready"):
+            return httpx.Response(200, json={"ready": True})
+        assert path.endswith("/workflow") and body is not None
+        result = next_state if body.get("action") else first_state
+        return httpx.Response(200, json={**result, "document_url": target})
+
+    monkeypatch.setattr("langchain_deepseek.ChatDeepSeek", model)
+    monkeypatch.setattr(BrowserReadService, "_runner", runner)
+    conversation = await new_conversation(client)
+    goal = "用本机浏览器查当前网页的日报详情" if local else f"用云端浏览器查日报的设备详情 {target}"
+    first_result = await settled(client, (await submit(client, conversation, goal))["run"]["id"])
+    card = first_result["clarification"]
+    path = f"/api/browser/tasks/{card['browser_task_id']}"
+    if local:
+        pairing = (await client.post("/api/browser/pairing")).json()["code"]
+        device = (await client.post("/api/browser/pairing/claim", json={"code": pairing, "name": "Edge"})).json()
+        headers = {"Authorization": f"Bearer {device['token']}"}
+        assert (await client.get(path)).json()["url"] == ""
+        current_tasks = (await client.post("/api/browser/device/tasks", headers=headers, json={
+            "workflow_supported": True, "url": target,
+        })).json()
+        assert [task["id"] for task in current_tasks] == [card["browser_task_id"]]
+        device_path = f"/api/browser/device/tasks/{card['browser_task_id']}"
+        claim = await client.post(device_path + "/claim", headers=headers, json={
+            "workflow_supported": True, "bind_url": target,
+        })
+        assert claim.status_code == 200 and claim.json()["workflow_step"] == 1
+        first = claim.json()
+        paused = await client.post(device_path + "/defer", headers=headers, json={"reason": "login_required"})
+        assert paused.json()["blocker"] == "login_required"
+        reclaims = await asyncio.gather(*(client.post(device_path + "/claim", headers=headers, json={
+            "workflow_supported": True, "resume_login": True,
+        }) for _ in range(2)))
+        assert sorted(result.status_code for result in reclaims) == [200, 409]
+        assert (await client.post(device_path + "/result", headers=headers, json=first_state)).status_code == 200
+    else:
+        waiting = (await client.get(path)).json()
+        assert waiting["blocker"] == "login_required"
+        assert (await client.post(f"{path}/execute?automatic=true")).json()["blocker"] == "login_required"
+        logged_in = True
+        replies = await asyncio.gather(
+            client.post(f"{path}/execute?automatic=true"), client.post(f"{path}/execute"),
+        )
+        assert all(reply.json().get("status") == "completed" for reply in replies)
+        assert len([request for request, _ in requests if request.endswith("/workflow")]) == 2
+
+    async def continue_task(question: dict[str, Any], index: int) -> dict[str, Any]:
+        """提交同一问答中的已完成浏览器卡片。"""
+        accepted = await client.post(f"/api/conversations/{conversation}/runs", json={
+            "content": "已完成浏览器任务", "idempotency_key": f"workflow-{index}",
+            "clarification_answer": {"question_id": question["id"], "text": "已完成浏览器任务"},
+        })
+        assert accepted.status_code == 202, accepted.text
+        return await settled(client, accepted.json()["run"]["id"])
+
+    second_run = await continue_task(card, 1)
+    second = second_run["clarification"]
+    if local:
+        next_path = f"/api/browser/device/tasks/{second['browser_task_id']}"
+        claim = await client.post(next_path + "/claim", headers=headers, json={"workflow_supported": True})
+        assert claim.status_code == 200, claim.text
+        assert claim.json()["workflow_id"] == first["workflow_id"] and claim.json()["workflow_step"] == 2
+        assert claim.json()["action"]["label"] == "设备运转率"
+        assert (await client.post(next_path + "/result", headers=headers, json=next_state)).status_code == 200
+    else:
+        second_task = (await client.get(f"/api/browser/tasks/{second['browser_task_id']}")).json()
+        assert second_task["cloud_session_id"] == waiting["cloud_session_id"]
+        assert second_task["status"] == "completed"
+        assert [uri for uri, _ in requests].count("/sessions") == 1
+    final = await continue_task(second, 2)
+    assert final["run"]["status"] == "completed" and not final.get("clarification") and model_calls == 3

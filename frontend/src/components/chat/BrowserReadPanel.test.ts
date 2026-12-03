@@ -74,7 +74,7 @@ it('实际读取前可接管画面并重试登录，成功后把结果交给聊�
   await flushPromises()
   expect(browserApi.sendCloudBrowserInput).toHaveBeenLastCalledWith(session.id, { kind: 'text', text: '测试口令' })
   expect((remoteText.element as HTMLInputElement).value).toBe('')
-  await wrapper.get('.cloud-browser__frame').trigger('keydown', { key: 'Enter' })
+  await wrapper.get('.cloud-browser__capture').trigger('keydown', { key: 'Enter' })
   await flushPromises()
   expect(browserApi.sendCloudBrowserInput).toHaveBeenLastCalledWith(session.id, { kind: 'key', key: 'Enter' })
 
