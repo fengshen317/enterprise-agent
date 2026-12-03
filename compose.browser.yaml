@@ -2,7 +2,6 @@
 services:
   api:
     environment:
-      EA_BROWSER_PILOT_ENABLED: "true"
       EA_BROWSER_ALLOWED_ORIGIN: ${EA_BROWSER_ALLOWED_ORIGIN:?请填写试点站点的 HTTPS origin}
       EA_BROWSER_RUNNER_URL: http://browser-runner:8080
       EA_BROWSER_RUNNER_TOKEN: ${EA_BROWSER_RUNNER_TOKEN:?请配置独立的浏览器运行器令牌}

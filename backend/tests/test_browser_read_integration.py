@@ -42,8 +42,8 @@ async def test_browser_read_isolates_paired_devices_and_cloud_accounts(monkeypat
         "knowledge_enabled": False,
         "task_scheduler_enabled": False,
         "schedule_enabled": False,
-        "browser_pilot_enabled": True,
-        "browser_allowed_origin": "https://pilot.example",
+        "browser_allowed_origin": "",
+        "public_app_base_url": "https://pilot.example",
         "browser_runner_url": "http://runner.invalid",
         "browser_runner_token": SecretStr("only-for-this-test"),
         "browser_state_key": SecretStr(Fernet.generate_key().decode()),
@@ -80,6 +80,7 @@ async def test_browser_read_isolates_paired_devices_and_cloud_accounts(monkeypat
                     slug = await db.scalar(select(Workspace.slug).where(Workspace.id == scope.workspace_id))
                 assert slug
                 await add_identity(app, b, workspace=slug)
+                assert (await a.get("/api/browser")).json() == {"local_enabled": True, "cloud_enabled": True}
                 pairing = await a.post("/api/browser/pairing")
                 assert pairing.status_code == 200
                 request = {"code": pairing.json()["code"], "name": "本机 Chromium"}
@@ -88,6 +89,13 @@ async def test_browser_read_isolates_paired_devices_and_cloud_accounts(monkeypat
                 )
                 assert sorted(response.status_code for response in claims) == [200, 401]
                 token = next(response.json()["token"] for response in claims if response.status_code == 200)
+                forbidden = await extension.post(
+                    "/api/browser/local/snapshot", headers={"Authorization": f"Bearer {token}"},
+                    json={
+                        "url": "https://unrelated.example/orders", "title": "其他站点", "columns": ["名称"], "rows": [],
+                    },
+                )
+                assert forbidden.status_code == 403 and forbidden.json()["error"]["code"] == "BROWSER_ORIGIN_FORBIDDEN"
                 receipt = await extension.post(
                     "/api/browser/local/snapshot", headers={"Authorization": f"Bearer {token}"},
                     json={

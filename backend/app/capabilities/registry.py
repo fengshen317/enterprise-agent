@@ -115,7 +115,7 @@ def build_default_registry(
     registry.register(deliverable_spec(settings))
     for spec in source_reading_specs(settings):
         registry.register(spec)
-    if settings.browser_pilot_enabled and settings.browser_allowed_origin:
+    if settings.browser_pilot_enabled:
         registry.register(browser_read_spec(settings))
     if settings.report_sandbox_image or settings.report_sandbox_broker_url:
         for spec in report_specs(settings):

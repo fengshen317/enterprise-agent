@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     model_output_characters: int = Field(default=40000, ge=1000, le=200000)
     cors_origins: list[str] = ["http://localhost:8686", "http://127.0.0.1:8686"]
     tools_enabled: bool = True
-    browser_pilot_enabled: bool = False
+    browser_pilot_enabled: bool = True
     browser_allowed_origin: str = ""
     browser_runner_url: str = ""
     browser_runner_token: SecretStr = SecretStr("")
@@ -156,6 +156,11 @@ class Settings(BaseSettings):
         "http://localhost:8000",
     ]
     database_timeout_seconds: float = Field(default=3, gt=0, le=30)
+
+    @property
+    def browser_origin(self) -> str:
+        """默认读取部署方配置的序列站点，允许部署显式指定独立来源。"""
+        return self.browser_allowed_origin or self.public_app_base_url
 
     @property
     def active_llm_model(self) -> str:

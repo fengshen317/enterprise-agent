@@ -4,12 +4,14 @@ from uuid import uuid4
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.capabilities.builtins.browser import browser_read_spec
 from app.capabilities.registry import build_default_registry
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.schemas.browser import BrowserCloudStart, BrowserInput, BrowserSnapshot, page_origin, page_url
+from app.services.browser_read import BrowserReadService
 
 
 def test_browser_target_origin_and_source_redaction() -> None:
@@ -46,13 +48,23 @@ def test_browser_remote_input_and_saved_account() -> None:
         BrowserCloudStart(url="https://erp.example", columns=["订单"], reuse=True)
 
 
-def test_browser_tool_is_opt_in_and_audit_excludes_rows() -> None:
-    """默认不暴露试点工具，启用后审计也不含页面数据。"""
-    base = Settings(_env_file=None)
-    assert build_default_registry(base).resolve("read_browser_result") is None
-    enabled = base.model_copy(update={"browser_pilot_enabled": True, "browser_allowed_origin": "https://erp.example"})
-    assert build_default_registry(enabled).resolve("read_browser_result") is not None
-    spec = browser_read_spec(enabled)
+def test_browser_tool_follows_default_and_explicit_disable() -> None:
+    """默认注册浏览器读取，在运维明确停用时移除入口能力。"""
+    base = Settings(_env_file=None, public_app_base_url="https://sequence.example")
+    assert base.browser_origin == "https://sequence.example"
+    assert build_default_registry(base).resolve("read_browser_result") is not None
+    assert BrowserReadService(async_sessionmaker(), base).availability().model_dump() == {
+        "local_enabled": True, "cloud_enabled": False,
+    }
+    disabled = base.model_copy(update={"browser_pilot_enabled": False})
+    assert build_default_registry(disabled).resolve("read_browser_result") is None
+    override = base.model_copy(update={"browser_allowed_origin": "https://erp.example"})
+    assert override.browser_origin == "https://erp.example"
+
+
+def test_browser_tool_audit_excludes_rows() -> None:
+    """审计记录来源和行数，页面数据由原结果权限保护。"""
+    spec = browser_read_spec(Settings(_env_file=None))
     audit = spec.audit(spec.args_model.model_validate({"result_id": str(uuid4())}), {
         "url": "https://erp.example/orders", "mode": "cloud", "rows": [["不可进入审计的单元格"]],
     })

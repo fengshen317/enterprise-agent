@@ -89,7 +89,7 @@ class BrowserReadService:
 
     def availability(self) -> BrowserAvailability:
         """只向前端公开已经启用且具备配置的模式。"""
-        local = self.settings.browser_pilot_enabled and bool(self.settings.browser_allowed_origin)
+        local = self.settings.browser_pilot_enabled
         cloud = local and bool(
             self.settings.browser_runner_url and self.settings.browser_runner_token.get_secret_value()
         )
@@ -104,7 +104,7 @@ class BrowserReadService:
     def _target(self, value: str) -> str:
         """只读取部署批准的试点来源，结果地址与导航使用不同的表示。"""
         result = page_url(value)
-        if page_origin(result) != page_origin(self.settings.browser_allowed_origin):
+        if page_origin(result) != page_origin(self.settings.browser_origin):
             raise ApplicationError("BROWSER_ORIGIN_FORBIDDEN", "该页面不属于已授权的浏览器试点站点", 403)
         return result
 
@@ -262,7 +262,7 @@ class BrowserReadService:
 
     def _login_key(self, scope: ResourceScope, account: str) -> str:
         """保存与恢复必须匹配同一站点、账号和用户。"""
-        site = self.settings.browser_allowed_origin
+        site = self.settings.browser_origin
         return _digest(f"browser-state:{scope.workspace_id}:{scope.user_id}:{site}:{account}")
 
     async def start_cloud(self, scope: ResourceScope, body: BrowserCloudStart) -> BrowserCloudView:
