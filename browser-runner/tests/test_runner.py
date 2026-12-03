@@ -86,6 +86,51 @@ _WRITE_PAGE = """
 <button autofocus onclick="fetch('/api/schedules', { method: 'POST' }).catch(() => {})">尝试写入</button>
 <img src="PROBE_URL/not-allowed">
 """
+_FORM_PAGE = """
+<!doctype html><meta charset="utf-8"><title>申请登记</title>
+<main data-sequence-account="tester">
+<form>
+  <div hidden><input aria-label="申请名称"></div>
+  <label for="title">申请名称</label><input id="title" value="原名称" maxlength="12">
+  <span id="notes-label">申请备注</span><textarea aria-labelledby="notes-label">原备注</textarea>
+  <select aria-label="进度">
+    <option value="draft" selected>草稿</option>
+    <option value="pending">待审核</option>
+    <option value="reviewed" disabled>已审核</option>
+    <option value="hidden" hidden>隐藏</option>
+    <optgroup label="停用" disabled><option value="archived">已归档</option></optgroup>
+    <option value="same">相同</option><option value="other">same</option>
+  </select>
+  <label>备份密码<input type="password"></label>
+  <input autocomplete="one-time-code" aria-label="验证码">
+  <input aria-label="只读" readonly>
+  <div style="opacity: 0"><input aria-label="不可见"></div>
+  <div inert><input aria-label="未激活"></div>
+  <fieldset disabled><input aria-label="不可用"></fieldset>
+  <input aria-label="重名"><textarea aria-label="重名"></textarea>
+  <input type="file" aria-label="附件">
+  <button>保存</button>
+</form></main>
+<script>
+  const report = () => fetch("/form-event");
+  const form = document.querySelector("form");
+  for (const kind of ["beforeinput", "input", "change", "click", "focusin", "submit"]) {
+    form.addEventListener(kind, report);
+  }
+  for (const control of form.querySelectorAll("input, textarea, select")) {
+    for (const key of ["value", "selectedIndex"]) {
+      const native = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(control), key);
+      if (native?.set) {
+        Object.defineProperty(control, key, {
+          get: () => native.get.call(control),
+          set: value => { report(); native.set.call(control, value); },
+        });
+      }
+    }
+  }
+  new MutationObserver(report).observe(form, { attributes: true, subtree: true, childList: true, characterData: true });
+</script>
+"""
 
 
 @dataclass
@@ -132,9 +177,9 @@ def _site() -> Iterator[Site]:
             """返回页面、登录标记或重定向目标。"""
             path = self.path.partition("?")[0]
             site.requests.append(("GET", path))
-            if path == "/schedules":
+            if path in {"/schedules", "/application"}:
                 if f"sequence_session_{_SLOT}=test-session" in self.headers.get("Cookie", ""):
-                    self._send(200, _LOGIN_PAGE)
+                    self._send(200, _LOGIN_PAGE if path == "/schedules" else _FORM_PAGE)
                 else:
                     self._send(302, Location="/login?return_token=test")
             elif path == "/login":
@@ -239,11 +284,11 @@ def _manual_login(client: TestClient, session: str) -> None:
         assert client.post(session + "/input", json=payload).status_code == 200
 
 
-def _read_when_ready(client: TestClient, session: str, columns: list[str]) -> httpx.Response:
-    """等待测试站点的异步登录检测和排程加载。"""
+def _post_when_ready(client: TestClient, endpoint: str, payload: dict[str, object]) -> httpx.Response:
+    """等待测试站点异步登录或加载目标页面。"""
     deadline = time.monotonic() + 3
     while True:
-        reply = client.post(session + "/read", json={"columns": columns})
+        reply = client.post(endpoint, json=payload)
         if reply.status_code != 409 or time.monotonic() > deadline:
             return reply
         time.sleep(0.05)
@@ -295,7 +340,7 @@ def test_live_login_and_storage_restore(chromium_path: str | None) -> None:
         assert client.post(session + "/read", json={"columns": ["名称"]}).json()["code"] == "login_required"
 
         _manual_login(client, session)
-        selected = _read_when_ready(client, session, ["状态", "名称"])
+        selected = _post_when_ready(client, session + "/read", {"columns": ["状态", "名称"]})
         assert selected.status_code == 200, selected.json()
         assert selected.json() == {
             "url": target,
@@ -316,7 +361,9 @@ def test_live_login_and_storage_restore(chromium_path: str | None) -> None:
         assert client.post(fresh + "/read", json={"columns": ["名称"]}).status_code == 409
         restored, response = _open(client, target, state=state)
         assert response.status_code == 200, response.json()
-        assert _read_when_ready(client, restored, ["名称"]).json()["rows"] == [["晨会整理"], ["资料检查"]]
+        assert _post_when_ready(client, restored + "/read", {"columns": ["名称"]}).json()["rows"] == [
+            ["晨会整理"], ["资料检查"]
+        ]
         assert client.delete(session).status_code == 204
         assert client.delete(session).status_code == 204
         assert client.get(session + "/frame").status_code == 404
@@ -330,6 +377,76 @@ def test_native_table_uses_only_visible_exact_columns(chromium_path: str | None)
         response = client.post(session + "/read", json={"columns": ["状态", "名称"]})
         assert response.status_code == 200, response.json()
         assert response.json()["rows"] == [["待办", "验证归档"]]
+
+
+def test_preview_matches_real_form_without_touching_the_page(chromium_path: str | None) -> None:
+    """用真实 Chromium 验证预览需要登录，且不会操作控件或触发自动保存。"""
+    with _site() as site, _runner(site, chromium_path) as client:
+        target = f"{site.url}/application"
+        session, created = _open(client, f"{target}?record=12#details")
+        assert created.status_code == 200, created.json()
+        fields = [
+            {"label": "申请名称", "value": "新名称"},
+            {"label": "申请备注", "value": "第一行\n第二行"},
+            {"label": "进度", "value": "待审核"},
+        ]
+        assert client.post(session + "/preview", json={"fields": fields}).json()["code"] == "login_required"
+
+        _manual_login(client, session)
+        response = _post_when_ready(client, session + "/preview", {"fields": fields})
+        assert response.status_code == 200, response.json()
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {"url": target, "title": "申请登记", "account": "tester", "fields": fields}
+        assert client.post(
+            session + "/preview", json={"fields": [{"label": "进度", "value": "pending"}]}
+        ).status_code == 200
+
+        for label, value in (
+            ("申请名", "模糊匹配"),
+            ("申请名称", "🚀" * 7),
+            ("申请名称", "第一行\n第二行"),
+            ("只读", "无效"),
+            ("备份密码", "fixture"),
+            ("验证码", "fixture"),
+            ("不可见", "无效"),
+            ("未激活", "无效"),
+            ("不可用", "无效"),
+            ("重名", "无效"),
+            ("附件", "无效"),
+            ("进度", "待"),
+            ("进度", "reviewed"),
+            ("进度", "hidden"),
+            ("进度", "archived"),
+            ("进度", "same"),
+        ):
+            invalid = [item for item in fields[:1] if item["label"] != label]
+            invalid.append({"label": label, "value": value})
+            response = client.post(session + "/preview", json={"fields": invalid})
+            assert response.status_code == 422, (label, response.json())
+            assert response.json()["code"] == "unreadable_form"
+            assert "fields" not in response.json()
+
+        assert not any(path == "/form-event" for _, path in site.requests)
+        assert [path for method, path in site.requests if method == "POST"] == ["/api/auth/login"]
+
+
+def test_preview_validates_entire_request_before_reading_page(chromium_path: str | None) -> None:
+    """拒绝空字段、重复名称和超限请求，且错误响应不回显数据。"""
+    with _site() as site, _runner(site, chromium_path) as client:
+        session, created = _open(client, f"{site.url}/application")
+        assert created.status_code == 200, created.json()
+        field = {"label": "申请名称", "value": "测试内容"}
+        for fields in (
+            [],
+            [{"label": "申请名称"}],
+            [field, {"label": " 申请名称 ", "value": "应拒绝"}],
+            [{"label": "申请备注", "value": "应拒绝" * 800}],
+            [{"label": f"字段{index}", "value": "字" * 2_000} for index in range(10)],
+        ):
+            response = client.post(session + "/preview", json={"fields": fields})
+            assert response.status_code == 422, response.json()
+            assert response.json()["code"] == "invalid_fields"
+            assert "fields" not in response.json()
 
 
 def test_redirect_subresource_and_schedule_write_are_blocked(chromium_path: str | None) -> None:

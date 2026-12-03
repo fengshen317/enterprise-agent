@@ -325,6 +325,8 @@ async def test_chat_plan_parallel_agents_retry_and_private_history(
             return response("子任务真实图结果")
         expected_tools = {
             "ask_user",
+            "run_browser_task",
+            "read_browser_result",
             "get_my_run_stats",
             "read_web_page",
             "github_list_files",

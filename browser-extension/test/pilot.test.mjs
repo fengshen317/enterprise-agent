@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { readActiveTable } from '../read-table.mjs'
-import { SNAPSHOT_LIMITS, parseColumns, parseServer, postJson } from '../settings.mjs'
+import { SNAPSHOT_LIMITS, parseColumns, parseDeviceTasks, parseServer, postJson } from '../settings.mjs'
 
 const page = 'https://name:secret@example.com/items?access_token=secret#account'
 
@@ -135,6 +135,25 @@ test('列名必须逐项填写且唯一，逗号两侧空白不参与匹配', ()
   for (const input of ['', '名称,', '名称,名称', '列'.repeat(81)]) {
     assert.throws(() => parseColumns(input), undefined, input)
   }
+})
+
+test('问答任务必须绑定完整页面地址，并通过操作和数据验证', () => {
+  const url = 'https://example.com/items?section=one#current'
+  const read = { id: 'task-1', url, operation: 'read', columns: ['名称', '状态,结果'], fields: [] }
+  const preview = { id: 'task-2', url, operation: 'fill_preview', columns: [], fields: [
+    { label: '名称', value: '试点任务' }, { label: '备注', value: '' },
+  ] }
+  assert.deepEqual(parseDeviceTasks([read, preview], url), [read, preview])
+  assert.deepEqual(parseDeviceTasks([], url), [])
+  for (const task of [
+    { ...read, url: 'https://example.com/items?section=one#other' },
+    { ...read, id: '..' },
+    { ...read, columns: [] },
+    { ...read, columns: ['状态', '状态'] },
+    { ...read, operation: 'submit' },
+    { ...preview, fields: [{ label: '备注', value: '字'.repeat(501) }] },
+  ]) assert.throws(() => parseDeviceTasks([task], url))
+  assert.throws(() => parseDeviceTasks([read, read], url))
 })
 
 test('配对与上传不会发送浏览器凭据或跟随重定向', async (context) => {

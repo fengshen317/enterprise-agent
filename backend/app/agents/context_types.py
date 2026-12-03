@@ -24,3 +24,4 @@ class ContextState:
     messages: list[ContextMessage]
     query: str | None = None
     images: tuple[tuple[str, bytes], ...] = ()
+    browser_result_ready: bool = False

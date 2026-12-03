@@ -11,7 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, Literal, TypedDict, TypeVar, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
@@ -42,6 +42,18 @@ _MAX_CELL_CHARS = 500
 _MAX_TOTAL_CHARS = 20_000
 _MAX_INPUT_CHARS = 2_000
 _MAX_COLUMN_CHARS = 200
+_MAX_PREVIEW_FIELDS = 20
+_MAX_PREVIEW_VALUE_CHARS = 2_000
+_MAX_PREVIEW_TOTAL_CHARS = 20_000
+_MAX_PREVIEW_OPTIONS = 1_000
+_UNSAFE_PREVIEW_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+_PREVIEW_CONTROLS = "input, textarea, select"
+_PREVIEW_ROLES: tuple[Literal["textbox", "searchbox", "combobox", "listbox"], ...] = (
+    "textbox",
+    "searchbox",
+    "combobox",
+    "listbox",
+)
 _SLOT_KEY = "ea-session-slot"
 _SLOT_FORMAT = re.compile(r"[0-9a-f]{32}")
 _SAFE_ACTIVITIES = {"GET", "HEAD", "OPTIONS"}
@@ -68,6 +80,7 @@ _SAFE_KEYS = frozenset(
     }
 )
 _READ_PAGE = Path(__file__).with_name("read_schedule.js").read_text(encoding="utf-8")
+_INSPECT_FIELD = Path(__file__).with_name("inspect_form_field.js").read_text(encoding="utf-8")
 T = TypeVar("T")
 
 
@@ -80,6 +93,72 @@ class RunnerError(Exception):
         self.code = code
         self.detail = detail
         self.status = status
+
+
+class PreviewField(TypedDict):
+    """调用方提交并用于展示的字段名称和值。"""
+
+    label: str
+    value: str
+
+
+class SelectOption(TypedDict):
+    """从下拉控件读取的单项显示名称和值。"""
+
+    label: str | None
+    value: str | None
+
+
+class ControlMetadata(TypedDict):
+    """验证预览所需的控件属性。"""
+
+    index: int
+    kind: str
+    max_length: int
+    options: list[SelectOption]
+
+
+def _preview_fields(requested: object) -> list[PreviewField]:
+    """验证整个预览请求，保留字段顺序和原始值。"""
+    error = RunnerError("invalid_fields", "请提供 1 至 20 个名称唯一且长度符合限制的表单字段", 422)
+    if not isinstance(requested, list) or not 1 <= len(requested) <= _MAX_PREVIEW_FIELDS:
+        raise error
+    fields: list[PreviewField] = []
+    labels: set[str] = set()
+    total_chars = 0
+    for item in requested:
+        if not isinstance(item, dict) or set(item) != {"label", "value"}:
+            raise error
+        label, value = item["label"], item["value"]
+        if (
+            not isinstance(label, str)
+            or not 1 <= len(label) <= _MAX_COLUMN_CHARS
+            or not isinstance(value, str)
+            or len(value) > _MAX_PREVIEW_VALUE_CHARS
+            or _UNSAFE_PREVIEW_CHARS.search(label + value)
+        ):
+            raise error
+        normalized_label = " ".join(label.split())
+        total_chars += len(label) + len(value)
+        if not normalized_label or normalized_label in labels or total_chars > _MAX_PREVIEW_TOTAL_CHARS:
+            raise error
+        labels.add(normalized_label)
+        fields.append({"label": label, "value": value})
+    return fields
+
+
+def _value_matches_control(value: str, control: ControlMetadata) -> bool:
+    """用只读控件属性验证文本和下拉项能否用于预览。"""
+    kind = control["kind"]
+    if kind == "select":
+        return sum(value in (item["label"], item["value"]) for item in control["options"]) == 1
+    if kind != "textarea" and "\n" in value:
+        return False
+    if kind in {"email", "url"} and value != value.strip(" \t"):
+        return False
+    # HTML maxlength 以 UTF-16 代码单元计数，需计入成对的代理代码单元。
+    limit = control["max_length"]
+    return limit < 0 or len(value.encode("utf-16-le")) // 2 <= limit
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +475,57 @@ class Session:
         await self._wait_for_visible("[data-sequence-read-table]:visible, table:visible")
         result = await self._read_page(requested)
         return {**(await self.details()), **result}
+
+    async def _inspect_field(self, label: str) -> ControlMetadata | None:
+        """用 Playwright 的原生 label 和可访问名称匹配现有控件。"""
+        page = self.active_page()
+        named = page.get_by_label(label, exact=True)
+        for role in _PREVIEW_ROLES:
+            named = named.or_(page.get_by_role(role, name=label, exact=True))
+        candidates = named.and_(page.locator(_PREVIEW_CONTROLS))
+        try:
+            await candidates.filter(visible=True).first.wait_for(state="visible", timeout=_PAGE_READY_TIMEOUT_MS)
+        except Error:
+            self.active_page()
+        return cast(
+            ControlMetadata | None,
+            await candidates.evaluate_all(
+                _INSPECT_FIELD,
+                {
+                    "controlsSelector": _PREVIEW_CONTROLS,
+                    "optionLimit": _MAX_PREVIEW_OPTIONS,
+                    "valueLimit": _MAX_PREVIEW_VALUE_CHARS * 2,
+                },
+            ),
+        )
+
+    async def preview(self, requested: object) -> dict[str, str | list[PreviewField]]:
+        """核验登录页面上的全部预览字段，浏览器只读取控件元数据。"""
+        fields = _preview_fields(requested)
+        await self._prepare_target()
+        page_url = self.active_page().url
+        current = urlsplit(page_url)
+        target = urlsplit(self.target_url)
+        if (current.query, current.fragment) != (target.query, target.fragment):
+            raise RunnerError("target_unavailable", "试点页面未停留在任务初始地址", 409)
+        await self._wait_for_visible(self.settings.account_selector)
+        account = (await self._read_page(None))["account"]
+        used_controls: set[int] = set()
+        for requested_field in fields:
+            control = await self._inspect_field(requested_field["label"])
+            if (
+                control is None
+                or control["index"] in used_controls
+                or not _value_matches_control(requested_field["value"], control)
+            ):
+                raise RunnerError("unreadable_form", "页面未找到唯一可编辑字段，或字段值与控件不匹配", 422)
+            used_controls.add(control["index"])
+        if (await self._read_page(None))["account"] != account:
+            raise RunnerError("login_required", "请先登录试点站点并打开指定页面", 409)
+        details = await self.details()
+        if self.active_page().url != page_url:
+            raise RunnerError("target_unavailable", "试点页面未停留在任务初始地址", 409)
+        return {**details, "account": account, "fields": fields}
 
     async def state(self) -> dict[str, Any]:
         """仅在确认登录的页面导出该站点登录状态。"""

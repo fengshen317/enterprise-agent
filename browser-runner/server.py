@@ -128,6 +128,16 @@ async def read_columns(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+async def preview_form(request: Request) -> JSONResponse:
+    """验证目标页面的表单字段并返回预览。"""
+    payload = await _payload(request)
+    result = await _session_manager(request).use(
+        _session_id(request.path_params["id"]),
+        lambda session: session.preview(payload.get("fields")),
+    )
+    return JSONResponse(result)
+
+
 async def get_state(request: Request) -> JSONResponse:
     """导出当前会话的同源登录状态供后端加密保存。"""
     result = await _session_manager(request).use(_session_id(request.path_params["id"]), Session.state)
@@ -168,6 +178,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
             Route("/sessions/{id:uuid}/frame", get_frame, methods=["GET"]),
             Route("/sessions/{id:uuid}/input", input_action, methods=["POST"]),
             Route("/sessions/{id:uuid}/read", read_columns, methods=["POST"]),
+            Route("/sessions/{id:uuid}/preview", preview_form, methods=["POST"]),
             Route("/sessions/{id:uuid}/state", get_state, methods=["GET"]),
             Route("/sessions/{id:uuid}", delete_session, methods=["DELETE"]),
         ],

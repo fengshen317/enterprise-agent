@@ -1,7 +1,8 @@
 import { readActiveTable } from './read-table.mjs'
+import { previewActiveForm } from './preview-form.mjs'
 import {
-  PAIRING_STATUS_KEY, SNAPSHOT_LIMITS, SNAPSHOT_PATH, STORAGE_KEY,
-  PilotError, parseColumns, parseServer, postJson,
+  DEVICE_TASKS_PATH, PAIRING_STATUS_KEY, PREVIEW_LIMITS, SNAPSHOT_LIMITS, SNAPSHOT_PATH, STORAGE_KEY,
+  PilotError, parseColumns, parseDeviceTasks, parseServer, postJson,
 } from './settings.mjs'
 
 const pairForm = document.querySelector('#pair-form')
@@ -10,18 +11,26 @@ const serverInput = document.querySelector('#server')
 const codeInput = document.querySelector('#code')
 const columnsInput = document.querySelector('#columns')
 const pairButton = document.querySelector('#pair')
+const connectionButton = document.querySelector('#connection')
 const snapshotButton = document.querySelector('#snapshot')
 const destination = document.querySelector('#destination')
 const status = document.querySelector('#status')
+const tasksSection = document.querySelector('#tasks')
+const taskMessage = document.querySelector('#task-message')
+const taskList = document.querySelector('#task-list')
 
 let pairing
 let ready = false
 let busy = false
+let taskPage
+let tasks = []
 
 function setBusy(value) {
   busy = value
   pairButton.disabled = !ready || busy
+  connectionButton.disabled = !ready || busy || !pairing
   snapshotButton.disabled = !ready || busy || !pairing
+  for (const button of taskList.querySelectorAll('button')) button.disabled = !ready || busy
 }
 
 function renderPairing() {
@@ -29,12 +38,157 @@ function renderPairing() {
     serverInput.value = pairing.origin
     destination.textContent = `将上传当前标签页的标题、脱敏地址和指定列至 ${pairing.origin}。`
     pairButton.textContent = '重新配对'
+  } else {
+    destination.textContent = '配对后可上传当前标签页的标题、页面地址和指定列。'
+    pairButton.textContent = '配对设备'
+  }
+  connectionButton.hidden = !pairing
+  tasksSection.hidden = !pairing
+}
+
+function showError(error, output = status) {
+  output.textContent = error instanceof PilotError ? error.message : '操作未完成，请重试。'
+}
+
+async function requireServicePermission(target) {
+  if (!await chrome.permissions.contains({ origins: [target.pattern] })) {
+    throw new PilotError('服务访问权限已撤销，请重新配对。')
   }
 }
 
-function showError(error) {
-  status.textContent = error instanceof PilotError ? error.message : '操作未完成，请重试。'
+async function getActiveHttpTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+  if (typeof tab?.id !== 'number' || !/^https?:\/\//u.test(tab.url ?? '')) {
+    throw new PilotError('请在目标 HTTP 或 HTTPS 页面打开扩展。')
+  }
+  return tab
 }
+
+async function executeInPage(tab, func, args) {
+  try {
+    const [injected] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, frameIds: [0] },
+      world: 'ISOLATED',
+      func,
+      args: [tab.url, ...args],
+    })
+    return injected?.result
+  } catch {
+    throw new PilotError('无法访问此标签页，请在目标页面重新打开扩展。')
+  }
+}
+
+async function verifyTaskPage(expected) {
+  const tab = await getActiveHttpTab()
+  if (tab.id !== expected.id || tab.url !== expected.url) {
+    throw new PilotError('当前页面已切换，请在目标页面重新打开扩展。')
+  }
+  return tab
+}
+
+function renderTasks() {
+  taskList.replaceChildren()
+  if (!taskPage) return
+
+  const url = new URL(taskPage.url)
+  for (const task of tasks) {
+    const item = document.createElement('li')
+    const source = document.createElement('p')
+    source.textContent = url.origin + url.pathname
+    const operation = document.createElement('p')
+    operation.textContent = task.operation === 'read'
+      ? `读取表格列：${task.columns.join('、')}`
+      : `预览表单填写：${task.fields.map(({ label }) => label).join('、')}`
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.textContent = '执行问答任务'
+    button.setAttribute('aria-description', operation.textContent)
+    button.disabled = !ready || busy
+    button.addEventListener('click', (event) => {
+      if (event.isTrusted && ready && !busy) void executeTask(task)
+    })
+    item.append(source, operation, button)
+    taskList.append(item)
+  }
+}
+
+async function loadTasks() {
+  const target = pairing
+  taskPage = undefined
+  tasks = []
+  renderTasks()
+  if (!target) return
+
+  taskMessage.textContent = '正在查询当前页面的问答任务。'
+  try {
+    await requireServicePermission(target)
+    const tab = await getActiveHttpTab()
+    const url = new URL(tab.url)
+    if (url.username || url.password || tab.url.length > SNAPSHOT_LIMITS.urlCharacters) {
+      throw new PilotError('当前页面地址无法用于查询问答任务。')
+    }
+    const payload = await postJson(target, DEVICE_TASKS_PATH, { url: tab.url }, target.token)
+    const nextTasks = parseDeviceTasks(payload, tab.url)
+    const currentTab = await verifyTaskPage(tab)
+    if (target !== pairing) return
+
+    taskPage = { id: currentTab.id, url: currentTab.url }
+    tasks = nextTasks
+    taskMessage.textContent = tasks.length ? '' : '当前页面没有待执行的问答任务。'
+    renderTasks()
+  } catch (error) {
+    if (target === pairing) showError(error, taskMessage)
+  }
+}
+
+async function executeTask(task) {
+  const target = pairing
+  const expected = taskPage
+  if (!target || !expected || task.url !== expected.url || !tasks.includes(task)) return
+
+  setBusy(true)
+  try {
+    await requireServicePermission(target)
+    const tab = await verifyTaskPage(expected)
+    const read = task.operation === 'read'
+    status.textContent = read ? '正在读取问答指定列。' : '正在校验拟填写的字段。'
+    const result = read
+      ? await executeInPage(tab, readActiveTable, [task.columns, SNAPSHOT_LIMITS])
+      : await executeInPage(tab, previewActiveForm, [task.fields, PREVIEW_LIMITS])
+    const pageData = read ? result?.snapshot : result?.preview
+    if (!pageData) throw new PilotError(result?.error ?? '当前页面未返回问答任务结果。')
+    await verifyTaskPage(expected)
+    if (target !== pairing) throw new PilotError('配对设备已更换，请重新查询问答任务。')
+
+    // 回执使用复核后的原始页面地址绑定任务，手动快照仍沿用脚本返回的脱敏地址。
+    const resultPath = DEVICE_TASKS_PATH + '/' + encodeURIComponent(task.id) + '/result'
+    await postJson(target, resultPath, { ...pageData, url: expected.url }, target.token)
+    if (target === pairing && expected === taskPage) {
+      tasks = tasks.filter((pending) => pending !== task)
+      taskMessage.textContent = tasks.length ? '' : '当前页面没有待执行的问答任务。'
+      renderTasks()
+    }
+    const truncated = result?.truncated ? '（达到读取上限）' : ''
+    status.textContent = read ? `已回传 ${pageData.rows.length} 行${truncated}。` : '表单填写预览已回传。'
+  } catch (error) {
+    showError(error)
+  } finally {
+    setBusy(false)
+  }
+}
+
+connectionButton.addEventListener('click', async (event) => {
+  if (!event.isTrusted || !ready || busy || !pairing) return
+  setBusy(true)
+  try {
+    status.textContent = '正在验证设备连接。'
+    status.textContent = await chrome.runtime.sendMessage({ type: 'sequence-status' })
+  } catch (error) {
+    showError(error)
+  } finally {
+    setBusy(false)
+  }
+})
 
 pairForm.addEventListener('submit', async (event) => {
   event.preventDefault()
@@ -63,27 +217,11 @@ snapshotForm.addEventListener('submit', async (event) => {
   try {
     const columns = parseColumns(columnsInput.value)
     setBusy(true)
-    const hasPermission = await chrome.permissions.contains({ origins: [target.pattern] })
-    if (!hasPermission) throw new PilotError('服务访问权限已撤销，请重新配对。')
-
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
-    if (typeof tab?.id !== 'number' || !/^https?:\/\//u.test(tab.url ?? '')) {
-      throw new PilotError('请在要读取的 HTTP 或 HTTPS 页面打开扩展。')
-    }
+    await requireServicePermission(target)
+    const tab = await getActiveHttpTab()
 
     status.textContent = '正在读取指定列。'
-    let injected
-    try {
-      [injected] = await chrome.scripting.executeScript({
-        target: { tabId: tab.id, frameIds: [0] },
-        world: 'ISOLATED',
-        func: readActiveTable,
-        args: [tab.url, columns, SNAPSHOT_LIMITS],
-      })
-    } catch {
-      throw new PilotError('无法读取此标签页，请在目标页面重新打开扩展。')
-    }
-    const result = injected?.result
+    const result = await executeInPage(tab, readActiveTable, [columns, SNAPSHOT_LIMITS])
     if (!result?.snapshot) {
       throw new PilotError(result?.error ?? '当前标签页未返回表格快照。')
     }
@@ -104,15 +242,18 @@ snapshotForm.addEventListener('submit', async (event) => {
 })
 
 function loadPairing(saved) {
-  if (typeof saved?.origin === 'string' && typeof saved.token === 'string' && saved.token) {
-    pairing = { ...saved, ...parseServer(saved.origin) }
-    renderPairing()
-    setBusy(busy)
-  }
+  pairing = typeof saved?.origin === 'string' && typeof saved.token === 'string' && saved.token
+    ? { ...saved, ...parseServer(saved.origin) }
+    : undefined
+  renderPairing()
+  setBusy(busy)
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[STORAGE_KEY]) loadPairing(changes[STORAGE_KEY].newValue)
+  if (area === 'local' && changes[STORAGE_KEY]) {
+    loadPairing(changes[STORAGE_KEY].newValue)
+    if (ready) void loadTasks()
+  }
   if (area === 'session' && changes[PAIRING_STATUS_KEY] && !busy) {
     status.textContent = changes[PAIRING_STATUS_KEY].newValue ?? ''
   }
@@ -129,6 +270,7 @@ try {
   status.textContent = session[PAIRING_STATUS_KEY] ?? ''
   ready = true
   setBusy(false)
+  void loadTasks()
 } catch {
   status.textContent = '无法初始化扩展的受限存储，请检查浏览器版本和扩展权限。'
 }

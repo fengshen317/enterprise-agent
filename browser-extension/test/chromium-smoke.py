@@ -21,7 +21,47 @@ FIXTURE = """<!doctype html>
     正常 <span hidden>隐藏值</span><input value="不应读取的表单值">
   </td></tr></tbody>
 </table>
+<form id="demo-form">
+  <label for="task">任务名称<span hidden>无关文案</span></label>
+  <input id="task" value="页面原始名称" required minlength="2" maxlength="8">
+  <span id="area-label" hidden>区域</span>
+  <select id="area" aria-labelledby="area-label">
+    <option value="north">北区</option><option value="south">南区</option>
+    <option value="blocked" disabled>不可用</option>
+  </select>
+  <label>备注 <textarea id="notes">页面原始备注</textarea></label>
+  <input aria-label="数量" type="number" min="1" max="10" step="2">
+  <input aria-label="邮箱" type="email">
+  <input aria-label="工单编号" pattern="[A-Z]{2}[0-9]{2}">
+  <input aria-label="只读字段" readonly>
+  <fieldset disabled><input aria-label="禁用字段"></fieldset>
+  <div hidden><input aria-label="隐藏字段"></div>
+  <div style="opacity:0"><input aria-label="透明字段"></div>
+  <input aria-label="登录口令" type="password" value="原始密码">
+  <label for="security">访问令牌</label><input aria-label="内部字段" id="security">
+  <input aria-label="连接标识" name="accessToken">
+  <input aria-label="验证码字段" autocomplete="one-time-code">
+  <input aria-label="附件" type="file">
+  <input aria-label="重复名称"><input aria-label="重复名称">
+  <button type="submit">保存</button>
+</form>
+<script>
+  window.formEvents = [];
+  for (const name of ['beforeinput', 'input', 'change', 'invalid', 'submit', 'focusin']) {
+    document.addEventListener(name, (event) => window.formEvents.push(event.type), true);
+  }
+  new MutationObserver((records) => records.forEach(() => window.formEvents.push('mutation')))
+    .observe(document.querySelector('#demo-form'), {attributes: true, childList: true, subtree: true});
+</script>
 """
+
+PREVIEW_FIELDS = [
+    {"label": "任务名称", "value": "待排程"},
+    {"label": "区域", "value": "south"},
+    {"label": "备注", "value": ""},
+    {"label": "数量", "value": "7"},
+    {"label": "工单编号", "value": "AB12"},
+]
 
 
 class FixtureHandler(SimpleHTTPRequestHandler):
@@ -37,6 +77,23 @@ class FixtureHandler(SimpleHTTPRequestHandler):
         elif self.path == "/api/browser/local/snapshot":
             assert self.headers["Authorization"] == "Bearer synthetic-token"
             payload = {"id": "synthetic-receipt"}
+        elif self.path == "/api/browser/device/status":
+            assert self.headers["Authorization"] == "Bearer synthetic-token"
+            assert data == {}
+            payload = {"id": "synthetic-device", "name": "Sequence 浏览器扩展", "expires_at": None}
+        elif self.path == "/api/browser/device/tasks":
+            assert self.headers["Authorization"] == "Bearer synthetic-token"
+            url = f"http://localhost:{self.server.server_port}/visible.html?token=synthetic#private"
+            payload = []
+            if data == {"url": url}:
+                payload = [
+                    {"id": "queued-read", "url": url, "operation": "read", "columns": ["状态", "名称"], "fields": []},
+                    {"id": "queued-preview", "url": url, "operation": "fill_preview", "columns": [],
+                     "fields": PREVIEW_FIELDS},
+                ]
+        elif self.path in ("/api/browser/device/tasks/queued-read/result", "/api/browser/device/tasks/queued-preview/result"):
+            assert self.headers["Authorization"] == "Bearer synthetic-token"
+            payload = {"accepted": True}
         else:
             self.send_error(404)
             return
@@ -166,6 +223,47 @@ class ActionPopup:
             self.page.wait_for_timeout(50)
         raise AssertionError(f"预期弹出页状态 {text!r}，实际 {status!r}")
 
+    def wait_for_tasks(self, count: int) -> None:
+        """等待弹出页显示与当前标签页匹配的任务。"""
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            if self.evaluate("document.querySelectorAll('#task-list button:enabled').length") == count:
+                return
+            self.page.wait_for_timeout(50)
+        raise AssertionError(f"弹出页未显示 {count} 个可执行的问答任务")
+
+
+def assert_form_unchanged(page: Page) -> None:
+    """确认预览没有写入页面已有值或触发页面表单事件。"""
+    assert page.locator("#task").input_value() == "页面原始名称"
+    assert page.locator("#area").input_value() == "north"
+    assert page.locator("#notes").input_value() == "页面原始备注"
+    assert page.evaluate("window.formEvents") == []
+
+
+def verify_form_preview(page: Page, extension: Path) -> None:
+    """使用真实控件验证名称匹配、浏览器约束和页面无副作用。"""
+    function = (extension / "preview-form.mjs").read_text(encoding="utf-8").replace(
+        "export function previewActiveForm", "function previewActiveForm", 1,
+    )
+    evaluate_preview = f"""(input) => {{
+      {function}
+      return previewActiveForm(input.url, input.fields, {{titleCharacters: 240}});
+    }}"""
+    assert page.evaluate(evaluate_preview, {"url": page.url, "fields": PREVIEW_FIELDS}) == {
+        "preview": {"title": "Sequence 浏览器扩展测试", "fields": PREVIEW_FIELDS},
+    }
+    assert "error" in page.evaluate(evaluate_preview, {"url": page.url + "2", "fields": PREVIEW_FIELDS})
+    for label, value in (
+        ("任务名称", ""), ("任务名称", "字"), ("任务名称", "字" * 9), ("区域", "blocked"), ("数量", "2"),
+        ("数量", "11"), ("邮箱", "invalid"), ("工单编号", "AB123"), ("只读字段", "内容"),
+        ("禁用字段", "内容"), ("隐藏字段", "内容"), ("透明字段", "内容"), ("登录口令", "内容"),
+        ("连接标识", "内容"), ("验证码字段", "内容"), ("附件", "内容"), ("重复名称", "内容"), ("内部字段", "内容"),
+    ):
+        fields = [{"label": label, "value": value}]
+        assert "error" in page.evaluate(evaluate_preview, {"url": page.url, "fields": fields}), fields
+    assert_form_unchanged(page)
+
 
 def main() -> None:
     """加载真实 MV3 扩展并验证服务权限缺省关闭和实际布局文本。"""
@@ -245,6 +343,7 @@ def main() -> None:
                         invoke_browser_button(pid, ("Sequence 浏览器只读助手\n",), prefix=True)
                         action = ActionPopup(session, page, extension_url)
                         action.wait_for_status("设备已配对。")
+                        action.wait_for_tasks(2)
                         actual_origins = action.evaluate(
                             "chrome.permissions.getAll().then(p => p.origins ?? [])"
                         )
@@ -253,6 +352,43 @@ def main() -> None:
                             assert not action.evaluate(
                                 f"chrome.permissions.contains({{origins:[{json.dumps(rejected_pattern)}]}})"
                             )
+                        assert server.requests[-1] == ("/api/browser/device/tasks", {"url": page.url})
+                        visible_tasks = action.evaluate("document.querySelector('#task-list').textContent")
+                        assert target_origin in visible_tasks and "读取表格列" in visible_tasks
+                        assert "预览表单填写" in visible_tasks and "token=" not in visible_tasks
+                        action.evaluate("document.querySelector('#task-list button').click()")
+                        assert not any(path.endswith("/result") for path, _ in server.requests)
+
+                        action.click("#connection")
+                        action.wait_for_status("设备已连接。")
+                        assert server.requests[-1] == ("/api/browser/device/status", {})
+
+                        original_url = page.url
+                        page.evaluate("history.replaceState(null, '', '?token=other#private')")
+                        assert page.url != original_url
+                        action.click("#task-list li:first-child button")
+                        action.wait_for_status("当前页面已切换，请在目标页面重新打开扩展。")
+                        assert not any(path.endswith("/result") for path, _ in server.requests)
+                        page.evaluate("(url) => history.replaceState(null, '', url)", original_url)
+
+                        action.click("#task-list li:first-child button")
+                        action.wait_for_status("已回传 1 行。")
+                        assert server.requests[-1] == ("/api/browser/device/tasks/queued-read/result", {
+                            "title": "Sequence 浏览器扩展测试",
+                            "url": page.url,
+                            "columns": ["状态", "名称"],
+                            "rows": [["正常", "试点任务"]],
+                        })
+                        action.wait_for_tasks(1)
+                        action.click("#task-list li:first-child button")
+                        action.wait_for_status("表单填写预览已回传。")
+                        assert server.requests[-1] == ("/api/browser/device/tasks/queued-preview/result", {
+                            "title": "Sequence 浏览器扩展测试",
+                            "url": page.url,
+                            "fields": PREVIEW_FIELDS,
+                        })
+                        assert_form_unchanged(page)
+
                         action.evaluate("document.querySelector('#columns').value = '状态,名称'")
                         action.click("#snapshot")
                         action.wait_for_status("已上传 1 行，快照编号 synthetic-receipt。")
@@ -265,6 +401,9 @@ def main() -> None:
                         print(json.dumps({
                             "chrome": browser.version,
                             "native_pairing": True,
+                            "connection_check": True,
+                            "device_read_and_preview": True,
+                            "rejects_changed_tab_url": True,
                             "active_tab_upload": True,
                         }))
                         return
@@ -295,10 +434,12 @@ def main() -> None:
                         },
                         "truncated": False,
                     }, result
+                    verify_form_preview(page, extension)
                     print(json.dumps({
                         "chrome": browser.version,
                         "mv3_loaded": True,
                         "visible_dom_read": True,
+                        "read_only_form_preview": True,
                     }))
                 finally:
                     context.close()

@@ -4,6 +4,7 @@ import { toDataURL } from 'qrcode'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import * as api from '../../api/connectors'
+import { createBrowserPairing, getBrowserCapabilities, listBrowserDevices } from '../../api/browser'
 import { useAuthStore } from '../../stores/auth'
 import { useConnectorsStore } from '../../stores/connectors'
 import ConnectorNotice from '../../components/ConnectorNotice.vue'
@@ -11,6 +12,7 @@ import ConnectorConfigDialog from './ConnectorConfigDialog.vue'
 import ConnectorsView from './ConnectorsView.vue'
 
 vi.mock('qrcode', () => ({ toDataURL: vi.fn() }))
+vi.mock('../../api/browser', () => ({ createBrowserPairing: vi.fn(), getBrowserCapabilities: vi.fn(), listBrowserDevices: vi.fn() }))
 vi.mock('../../api/connectors', async original => ({
   ...await original<typeof api>(), listConnectors: vi.fn(), getConnector: vi.fn(),
   authenticateConnector: vi.fn(), getConnectorAuthStatus: vi.fn(), testConnector: vi.fn(),
@@ -50,6 +52,7 @@ beforeEach(() => {
   vi.resetAllMocks()
   vi.useFakeTimers()
   signIn()
+  vi.mocked(getBrowserCapabilities).mockResolvedValue({ local_enabled: false, cloud_enabled: false })
   vi.mocked(api.listConnectors).mockResolvedValue([connector])
   vi.mocked(api.listBuiltinConnectors).mockResolvedValue([])
   vi.mocked(api.getConnector).mockResolvedValue(detail)
@@ -150,6 +153,39 @@ it('连接器页通过提醒参数打开对应抽屉并显示健康时间', asyn
   wrapper.unmount()
 })
 
+it('内置浏览器显示安装与配对步骤，并只展示当前工作空间的设备', async () => {
+  signIn('member')
+  vi.mocked(getBrowserCapabilities).mockResolvedValue({ local_enabled: true, cloud_enabled: true })
+  vi.mocked(listBrowserDevices).mockResolvedValueOnce([]).mockResolvedValueOnce([
+    { id: 'device', name: 'Chrome 测试设备', expires_at: '2099-01-01T00:00:00Z' },
+  ]).mockResolvedValue([])
+  vi.mocked(createBrowserPairing).mockResolvedValue({ code: 'SINGLE-USE', expires_at: '2099-01-01T00:00:00Z' })
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/capabilities', component: ConnectorsView }],
+  })
+  await router.push('/capabilities?tab=connectors&connector=browser')
+  const wrapper = mount(ConnectorsView, { global: { plugins: [router] } })
+  await flushPromises()
+  expect(wrapper.get('[data-connector="browser"]').text()).toContain('本机 · 未配对')
+  const dialog = wrapper.get('dialog')
+  expect(dialog.get('a[download]').attributes('href')).toBe('/downloads/sequence-browser-extension.zip')
+  expect(dialog.text()).toContain(window.location.origin)
+  expect(dialog.text()).toContain('edge://extensions')
+  await dialog.findAll('button').find(button => button.text() === '生成配对码')!.trigger('click')
+  await flushPromises()
+  expect(dialog.text()).toContain('SINGLE-USE')
+  await dialog.findAll('button').find(button => button.text() === '刷新设备')!.trigger('click')
+  await flushPromises()
+  expect(dialog.text()).toContain('Chrome 测试设备')
+  expect(wrapper.get('[data-connector="browser"]').text()).toContain('本机 · 已配对')
+  useAuthStore().selectedWorkspaceId = 'w2'
+  await flushPromises()
+  expect(wrapper.get('dialog').text()).not.toContain('SINGLE-USE')
+  expect(wrapper.get('dialog').text()).not.toContain('Chrome 测试设备')
+  wrapper.unmount()
+})
+
 it('已开放的 QQ 邮箱允许成员绑定、去问答和从详情解绑', async () => {
   signIn('member')
   const candidate: api.BuiltinConnector = {
@@ -179,7 +215,7 @@ it('已开放的 QQ 邮箱允许成员绑定、去问答和从详情解绑', asy
   await flushPromises()
   expect(api.listBuiltinConnectors).not.toHaveBeenCalled()
   expect(wrapper.find('[data-connector="disabled"]').exists()).toBe(false)
-  expect(wrapper.findAll('.connectors__card')).toHaveLength(2)
+  expect(wrapper.findAll('.connectors__card')).toHaveLength(3)
   await wrapper.get('input[type="search"]').setValue('邮箱')
   expect(wrapper.findAll('.connectors__card')).toHaveLength(1)
   await wrapper.get('[aria-label="添加QQ 邮箱"]').trigger('click')

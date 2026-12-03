@@ -11,6 +11,14 @@ export const STORAGE_KEY = 'sequenceBrowserPairing'
 export const PAIRING_STATUS_KEY = 'sequenceBrowserPairingStatus'
 export const PAIR_PATH = '/api/browser/pairing/claim'
 export const SNAPSHOT_PATH = '/api/browser/local/snapshot'
+export const DEVICE_STATUS_PATH = '/api/browser/device/status'
+export const DEVICE_TASKS_PATH = '/api/browser/device/tasks'
+export const PREVIEW_LIMITS = Object.freeze({
+  fields: 20,
+  labelCharacters: 80,
+  valueCharacters: 500,
+  titleCharacters: SNAPSHOT_LIMITS.titleCharacters,
+})
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 const REQUEST_TIMEOUT_MS = 15_000
@@ -42,16 +50,46 @@ export function parseServer(input) {
 
 export function parseColumns(input) {
   const columns = input.split(/[,，]/u).map((column) => column.replace(/\s+/gu, ' ').trim())
+  validateColumns(columns)
+  return columns
+}
+
+function validateColumns(columns) {
   if (
-    columns.length > SNAPSHOT_LIMITS.columns
-    || columns.some((column) => !column || [...column].length > SNAPSHOT_LIMITS.columnCharacters)
+    !Array.isArray(columns) || !columns.length || columns.length > SNAPSHOT_LIMITS.columns
+    || columns.some((column) => typeof column !== 'string' || !column.trim()
+      || [...column].length > SNAPSHOT_LIMITS.columnCharacters)
   ) {
     throw new PilotError('请用逗号分隔列名，每个列名 1 至 80 个字符，最多 20 列。')
   }
   if (new Set(columns).size !== columns.length) {
     throw new PilotError('列名不能重复。')
   }
-  return columns
+}
+
+export function parseDeviceTasks(payload, expectedUrl) {
+  if (!Array.isArray(payload)) throw new PilotError('Sequence 服务返回的问答任务格式无效。')
+  const ids = new Set()
+  for (const task of payload) {
+    if (typeof task?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/u.test(task.id)
+      || ids.has(task.id) || task.url !== expectedUrl) {
+      throw new PilotError('Sequence 服务返回的问答任务与当前页面不一致。')
+    }
+    ids.add(task.id)
+    if (task.operation === 'read') {
+      validateColumns(task.columns)
+      continue
+    }
+    if (task.operation !== 'fill_preview' || !Array.isArray(task.fields) || !task.fields.length
+      || task.fields.length > PREVIEW_LIMITS.fields
+      || task.fields.some((field) => typeof field?.label !== 'string' || !field.label.trim()
+        || [...field.label].length > PREVIEW_LIMITS.labelCharacters || typeof field.value !== 'string'
+        || [...field.value].length > PREVIEW_LIMITS.valueCharacters)
+      || new Set(task.fields.map(({ label }) => label)).size !== task.fields.length) {
+      throw new PilotError('Sequence 服务返回的问答任务格式无效。')
+    }
+  }
+  return payload
 }
 
 export async function postJson(server, path, body, token) {
@@ -78,7 +116,9 @@ export async function postJson(server, path, body, token) {
       ? '设备配对失败，请检查配对码或重新生成。'
       : response.status === 401 || response.status === 403
         ? '设备未获授权，请重新配对。'
-        : 'Sequence 服务未接受本次快照。'
+        : path === SNAPSHOT_PATH
+          ? 'Sequence 服务未接受本次快照。'
+          : 'Sequence 服务未接受本次浏览器请求。'
     throw new PilotError(`${message}（HTTP ${response.status}）`)
   }
   try {

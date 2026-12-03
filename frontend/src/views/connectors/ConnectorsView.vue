@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../../stores/auth'
 import { useConnectorsStore } from '../../stores/connectors'
+import { getBrowserCapabilities, listBrowserDevices, type BrowserCapabilities, type BrowserDevice } from '../../api/browser'
 import {
   connectorAvailable,
   connectorHealthLabel,
@@ -12,6 +13,7 @@ import {
   type PersonalAccount,
 } from '../../api/connectors'
 import { connectorChat } from './connectorQuestions'
+import BrowserConnectorSetup from './BrowserConnectorSetup.vue'
 import ConnectorConfigDialog from './ConnectorConfigDialog.vue'
 
 defineProps<{ embedded?: boolean }>()
@@ -29,6 +31,22 @@ function refreshVisibleBindings(): void {
 const search = ref('')
 const selectedKey = ref('')
 const bindingFirst = ref(false)
+const browserKey = 'browser'
+const browserCapabilities = ref<BrowserCapabilities | null>(null)
+const browserDevices = ref<BrowserDevice[] | null>(null)
+const browserLoading = ref(false)
+const browserStatusError = ref('')
+let browserRevision = 0
+const browserVisible = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase()
+  return ['序列浏览器', '浏览器扩展', '本机扩展', '云端浏览器', 'chrome', 'edge', browserKey]
+    .some(text => text.includes(query))
+})
+const browserStatus = computed(() => {
+  if (browserCapabilities.value?.local_enabled === false) return '未启用'
+  if (browserDevices.value) return browserDevices.value.length ? '已配对' : '未配对'
+  return browserLoading.value ? '正在检查…' : '待确认'
+})
 const isAdmin = computed(() => auth.activeWorkspace?.role === 'admin' && auth.activeWorkspace.status === 'active')
 const cards = computed(() => store.connectors.filter(item => item.enabled))
 const personalKeys = computed(() => cards.value.filter(item => isPersonalConnector(item.key))
@@ -69,6 +87,41 @@ function closeConfig(): void {
   if (route.query.connector) void router.replace({ query: { ...route.query, connector: undefined } })
 }
 
+async function loadBrowserStatus(): Promise<void> {
+  if (!auth.selectedWorkspaceId || browserLoading.value) return
+  const version = ++browserRevision
+  browserLoading.value = true
+  browserStatusError.value = ''
+  try {
+    const capabilities = await getBrowserCapabilities()
+    if (version !== browserRevision) return
+    browserCapabilities.value = capabilities
+    if (!capabilities.local_enabled) {
+      browserDevices.value = null
+      return
+    }
+    const devices = await listBrowserDevices()
+    if (version === browserRevision) browserDevices.value = devices
+  } catch (reason) {
+    if (version === browserRevision) {
+      browserDevices.value = null
+      browserStatusError.value = reason instanceof Error ? reason.message : '无法读取浏览器状态'
+    }
+  } finally {
+    if (version === browserRevision) browserLoading.value = false
+  }
+}
+
+watch(() => auth.selectedWorkspaceId, () => {
+  // 设备及配对码只针对当前工作空间，忽略上次空间中还未返回的查询。
+  browserRevision++
+  browserCapabilities.value = null
+  browserDevices.value = null
+  browserLoading.value = false
+  browserStatusError.value = ''
+  void loadBrowserStatus()
+}, { immediate: true, flush: 'sync' })
+
 watch(() => route.query.connector, key => {
   selectedKey.value = typeof key === 'string' ? key : ''
 }, { immediate: true })
@@ -104,6 +157,7 @@ onMounted(() => {
   store.acquire()
 })
 onUnmounted(() => {
+  browserRevision++
   document.removeEventListener('visibilitychange', refreshVisibleBindings)
   store.release()
 })
@@ -165,7 +219,7 @@ onUnmounted(() => {
       正在加载连接器…
     </p>
     <div
-      v-else-if="visibleCards.length"
+      v-if="visibleCards.length || browserVisible"
       class="connectors__grid"
     >
       <article
@@ -218,15 +272,58 @@ onUnmounted(() => {
           >去问问 ↗</RouterLink>
         </footer>
       </article>
+      <article
+        v-if="browserVisible"
+        class="connectors__card"
+        :data-connector="browserKey"
+      >
+        <div class="connectors__top">
+          <span
+            class="connectors__icon connectors__icon--browser"
+            aria-hidden="true"
+          ><i /></span>
+          <button
+            type="button"
+            class="connectors__browser-action"
+            @click="selectedKey = browserKey"
+          >
+            安装与配对
+          </button>
+        </div>
+        <button
+          type="button"
+          class="connectors__main"
+          @click="selectedKey = browserKey"
+        >
+          <strong>序列浏览器</strong>
+          <span>在问答中用本机扩展或云端浏览器读取网页、填写表单。</span>
+        </button>
+        <footer class="connectors__footer">
+          <span>本机 · {{ browserStatus }}</span>
+          <span v-if="browserCapabilities?.cloud_enabled">云端可用</span>
+        </footer>
+      </article>
     </div>
     <p
-      v-else-if="!store.error"
+      v-else-if="!store.error && !store.loading"
       class="connectors__empty"
     >
       {{ search.trim() ? '没有找到匹配的连接器' : '暂无已启动的连接器' }}
     </p>
+    <BrowserConnectorSetup
+      v-if="selectedKey === browserKey"
+      :key="auth.selectedWorkspaceId"
+      :status="browserStatus"
+      :cloud-enabled="browserCapabilities?.cloud_enabled"
+      :local-enabled="browserCapabilities?.local_enabled"
+      :devices="browserDevices"
+      :loading="browserLoading"
+      :status-error="browserStatusError"
+      @close="closeConfig"
+      @refresh="loadBrowserStatus"
+    />
     <ConnectorConfigDialog
-      v-if="selectedCard"
+      v-else-if="selectedCard"
       :key="selectedCard.key"
       :connector-key="selectedCard.key"
       member-mode
@@ -276,6 +373,8 @@ onUnmounted(() => {
   &__grid { @include plugin-grid; }
   &__card { @include plugin-card; }
   &__icon { display: grid; place-items: center; width: clamp(24px, 4vw, 36px); height: clamp(24px, 4vw, 36px); border-radius: 12px; font-size: 22px; background: $selection; color: $green; }
+  &__icon--browser i { width: 18px; height: 14px; border: 1px solid $green; border-radius: 3px; box-shadow: inset 0 4px $sidebar, inset 0 5px $green; }
+  &__browser-action { @include secondary-action; padding: 5px 8px; font-size: 12px; }
   [data-connector="qq_mail"] &__icon { background: #f5e4c9; color: #835a24; }
   [data-connector="ima"] &__icon { background: #e2f0f7; color: #286d9b; }
   [data-connector="tavily_search"] &__icon { background: #f1e8f5; color: #76518e; }

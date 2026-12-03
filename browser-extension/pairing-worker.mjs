@@ -1,5 +1,5 @@
 import {
-  PAIRING_STATUS_KEY, PAIR_PATH, STORAGE_KEY, PilotError, parseServer, postJson,
+  DEVICE_STATUS_PATH, PAIRING_STATUS_KEY, PAIR_PATH, STORAGE_KEY, PilotError, parseServer, postJson,
 } from './settings.mjs'
 
 let pairingInProgress = false
@@ -38,9 +38,32 @@ async function claimPairing(server, code, permissionRequest) {
   return permissionRemoved ? '设备已配对。' : '设备已配对。可在扩展设置中撤销旧服务的访问权限。'
 }
 
+async function verifyPairing() {
+  const saved = (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY]
+  if (typeof saved?.origin !== 'string' || typeof saved.token !== 'string' || !saved.token) {
+    throw new PilotError('请先配对设备。')
+  }
+  const server = parseServer(saved.origin)
+  if (!await chrome.permissions.contains({ origins: [server.pattern] })) {
+    throw new PilotError('服务访问权限已撤销，请重新配对。')
+  }
+  const device = await postJson(server, DEVICE_STATUS_PATH, {}, saved.token)
+  if (typeof device?.id !== 'string' || !device.id || device.id !== saved.deviceId) {
+    throw new PilotError('Sequence 服务返回的设备状态无效。')
+  }
+  return '设备已连接。'
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message?.type !== 'sequence-pair' || sender.id !== chrome.runtime.id
+  if (sender.id !== chrome.runtime.id
     || sender.url !== chrome.runtime.getURL('popup.html')) return
+  if (message?.type === 'sequence-status') {
+    void verifyPairing()
+      .catch((error) => error instanceof PilotError ? error.message : '无法验证设备连接状态，请重试。')
+      .then(sendResponse)
+    return true
+  }
+  if (message?.type !== 'sequence-pair') return
   if (pairingInProgress) {
     sendResponse('设备配对已在处理。')
     return

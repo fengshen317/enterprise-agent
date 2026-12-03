@@ -7,6 +7,7 @@ import {
 } from '../../api/browser'
 import BrowserResultTable from './BrowserResultTable.vue'
 import ChatDialog from './ChatDialog.vue'
+import CloudBrowserControl from './CloudBrowserControl.vue'
 import { browserError, browserSessionGone, useCloudBrowserPreview } from './useCloudBrowserPreview'
 
 type Mode = 'local' | 'cloud'
@@ -17,16 +18,8 @@ const emit = defineEmits<{ close: [] }>()
 
 const maxColumnCount = 20
 const maxColumnLength = 80
-const maxRemoteTextLength = 1024
 const maxAccountLength = 128
 const maxTargetLength = 2048
-const remoteKeys = new Set(['Enter', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'])
-const keyButtons = [
-  { label: 'Tab', key: 'Tab' },
-  { label: '回车', key: 'Enter' },
-  { label: '退格', key: 'Backspace' },
-  { label: '退出键', key: 'Escape' },
-]
 
 const capabilities = ref<BrowserCapabilities | null>(null)
 const mode = ref<Mode>('local')
@@ -46,8 +39,6 @@ const target = ref('')
 const columnInput = ref('')
 const account = ref('')
 const reuse = ref(false)
-const remoteText = ref('')
-const frameImage = ref<HTMLImageElement | null>(null)
 let alive = true
 
 const previewPaused = computed(() => mode.value !== 'cloud' || !!busy.value || dismissRequested.value)
@@ -56,7 +47,6 @@ const { frame, previewError } = useCloudBrowserPreview(session, previewPaused, e
 function endSession(message: string): void {
   if (session.value) removeSession(session.value.id)
   session.value = null
-  remoteText.value = ''
   error.value = message
 }
 
@@ -190,35 +180,12 @@ async function sendInput(input: CloudBrowserInput): Promise<void> {
   if (alive && latest && session.value?.id === current.id) session.value = latest
 }
 
-function clickFrame(event: MouseEvent): void {
-  const bounds = frameImage.value?.getBoundingClientRect()
-  if (!bounds?.width || !bounds.height || event.detail === 0) return
-  const x = (event.clientX - bounds.left) / bounds.width
-  const y = (event.clientY - bounds.top) / bounds.height
-  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) void sendInput({ kind: 'click', x, y })
-}
-
-function keyOnFrame(event: KeyboardEvent): void {
-  if (event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey || !remoteKeys.has(event.key)) return
-  event.preventDefault()
-  void sendInput({ kind: 'key', key: event.key })
-}
-
-function sendText(): void {
-  if (!remoteText.value || busy.value || session.value?.status !== 'active' || dismissRequested.value) return
-  const text = remoteText.value
-  // 输入只在需要发送时短暂保留，避免凭据留在表单或聊天草稿里。
-  remoteText.value = ''
-  void sendInput({ kind: 'text', text })
-}
-
 async function read(): Promise<void> {
   const current = session.value
   if (!current || current.status === 'closed') return
   const result = await run('read', () => readCloudBrowser(current.id))
   if (!alive || !result || session.value?.id !== current.id) return
   session.value = { ...session.value, status: 'read' }
-  remoteText.value = ''
   cloudResult.value = result
 }
 
@@ -233,7 +200,6 @@ async function closeSession(): Promise<boolean> {
   if (!closed) return false
   removeSession(current.id)
   if (session.value?.id === current.id) session.value = null
-  remoteText.value = ''
   return true
 }
 
@@ -259,7 +225,6 @@ watch(busy, value => {
 onMounted(() => { void loadCapabilities() })
 onBeforeUnmount(() => {
   alive = false
-  remoteText.value = ''
   if (session.value) void closeCloudBrowser(session.value.id).catch(() => {})
 })
 </script>
@@ -507,74 +472,13 @@ onBeforeUnmount(() => {
             <p class="browser-read__hint">
               如果需要登录，点击画面中的页面元素，再用键盘控件手动登录。确认到达目标表格后，点击「读取表格」。
             </p>
-            <p
-              v-if="previewError"
-              class="browser-read__notice"
-              role="status"
-            >
-              {{ previewError }}。正在重试画面连接。
-            </p>
-            <button
-              v-if="frame"
-              class="browser-read__frame"
-              type="button"
-              aria-label="云端浏览器的实时画面"
-              :aria-disabled="!!busy || !!previewError"
-              @click="!previewError && clickFrame($event)"
-              @keydown="!previewError && keyOnFrame($event)"
-            >
-              <img
-                ref="frameImage"
-                :src="frame"
-                draggable="false"
-                alt=""
-              />
-            </button>
-            <div
-              v-else
-              class="browser-read__frame-placeholder"
-            >
-              正在等待浏览器画面…
-            </div>
-            <div
-              v-if="frame"
-              class="browser-read__keyboard"
-            >
-              <form
-                class="browser-read__type"
-                @submit.prevent="sendText"
-              >
-                <input
-                  v-model="remoteText"
-                  type="password"
-                  aria-label="向网页输入文字"
-                  placeholder="向当前输入位置填字（内容遮挡）"
-                  autocomplete="off"
-                  :maxlength="maxRemoteTextLength"
-                  :disabled="!!busy || !!previewError"
-                />
-                <button
-                  type="submit"
-                  :disabled="!!busy || !!previewError || !remoteText"
-                >
-                  输入
-                </button>
-              </form>
-              <div
-                class="browser-read__actions"
-                aria-label="发送网页按键"
-              >
-                <button
-                  v-for="item in keyButtons"
-                  :key="item.key"
-                  type="button"
-                  :disabled="!!busy || !!previewError"
-                  @click="sendInput({ kind: 'key', key: item.key })"
-                >
-                  {{ item.label }}
-                </button>
-              </div>
-            </div>
+            <CloudBrowserControl
+              :key="session.id"
+              :frame="frame"
+              :preview-error="previewError"
+              :disabled="!!busy || dismissRequested"
+              @input="sendInput"
+            />
           </template>
           <div class="browser-read__actions">
             <button
@@ -631,7 +535,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   font-size: 13px;
 
-  &__modes, &__actions, &__keyboard, &__type {
+  &__modes, &__actions {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
@@ -679,21 +583,5 @@ onBeforeUnmount(() => {
   &__error { color: $log-error; background: $log-error-bg; }
   &__location { max-width: 100%; font: 12px $log-mono; }
 
-  button.browser-read__frame, &__frame-placeholder {
-    display: grid;
-    width: 100%;
-    place-items: center;
-    padding: 0;
-    overflow: hidden;
-    border: 1px solid $line;
-    border-radius: $control-radius;
-    background: $paper;
-  }
-
-  &__frame img { display: block; width: auto; height: auto; max-width: 100%; max-height: 47dvh; cursor: crosshair; }
-  &__frame-placeholder { min-height: 140px; color: $muted; }
-  &__keyboard { width: 100%; justify-content: space-between; }
-  &__type { flex: 1; flex-wrap: nowrap; min-width: min(100%, 260px); }
-  &__type input { flex: 1; min-width: 0; }
 }
 </style>

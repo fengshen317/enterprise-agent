@@ -17,7 +17,13 @@
         <label for="code">一次性配对码</label>
         <input id="code" type="password" autocomplete="off" required maxlength="128">
         <button id="pair" type="submit" disabled>配对设备</button>
+        <button id="connection" type="button" hidden disabled>连接状态</button>
       </form>
+      <section id="tasks" aria-labelledby="tasks-title" hidden>
+        <h2 id="tasks-title">当前页面的问答任务</h2>
+        <p id="task-message" aria-live="polite"></p>
+        <ul id="task-list"></ul>
+      </section>
       <form id="snapshot-form">
         <label for="columns">要读取的列名</label>
         <input id="columns" type="text" placeholder="名称，状态" autocomplete="off"

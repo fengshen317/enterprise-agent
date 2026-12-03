@@ -7,6 +7,7 @@
 body {
   margin: 0;
   min-width: 310px;
+  max-width: 400px;
   color: CanvasText;
   background: Canvas;
 }
@@ -26,9 +27,36 @@ form {
   margin: 0 0 14px;
 }
 
-form + form {
+#tasks, #snapshot-form {
   padding-top: 14px;
   border-top: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+}
+
+#tasks {
+  margin-bottom: 14px;
+}
+
+#tasks h2 {
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+
+#task-list {
+  display: grid;
+  gap: 10px;
+  max-height: 180px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+#task-list li {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-radius: 5px;
 }
 
 input, button {
@@ -55,7 +83,7 @@ p {
   overflow-wrap: anywhere;
 }
 
-#destination {
+#destination, #task-message, #task-list p {
   font-size: 12px;
 }
 

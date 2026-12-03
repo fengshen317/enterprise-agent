@@ -80,6 +80,7 @@ const pendingQuestion = computed(() => {
   return latest?.status === 'pending' ? latest : null
 })
 const newTopic = ref(false)
+const waitingBrowserTask = computed(() => Boolean(pendingQuestion.value?.browser_task_id && !newTopic.value))
 watch(() => pendingQuestion.value?.id, () => { newTopic.value = false })
 const currentAgent = computed(() => agents.value.find(item => item.id === selectedAgentId.value) ?? null)
 const retryable = computed(() => run.value?.status === 'failed' || run.value?.status === 'cancelled')
@@ -394,7 +395,7 @@ async function loadConversation(): Promise<void> {
 async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
   if (cardAnswer && cardAnswer.question_id !== pendingQuestion.value?.id) return
   if (submitting.value || loading.value || stopping.value || switchingAgent.value || active.value
-    || (!cardAnswer && ((!input.value.trim() && !fileDraft.value.length) || input.value === '/'))) return
+    || (!cardAnswer && (waitingBrowserTask.value || (!input.value.trim() && !fileDraft.value.length) || input.value === '/'))) return
   const original = input.value
   const content = cardAnswer ? [...cardAnswer.selected_options, cardAnswer.text].filter(Boolean).join('\n')
     : original.trim() ? original : attachmentOnlyQuestion
@@ -658,7 +659,7 @@ onBeforeUnmount(() => {
               :progress-target="run && run.id === message.run_id ? progressTarget : null"
               :status-label="run && run.id === message.run_id ? statuses[run.status] : undefined"
               :follow-up-disabled="loading || submitting || switchingAgent || Boolean(input.trim())"
-              :clarification-disabled="loading || submitting || switchingAgent || active || message.clarification?.id !== pendingQuestion?.id"
+              :clarification-disabled="loading || submitting || stopping || switchingAgent || active || message.clarification?.id !== pendingQuestion?.id || (newTopic && Boolean(message.clarification?.browser_task_id))"
               :reuse-files-disabled="submitting || loading"
               :draft-file-ids="draftFileIds"
               @sources="openSources"
@@ -756,13 +757,13 @@ onBeforeUnmount(() => {
           v-if="pendingQuestion"
           class="chat__reply-mode"
         >
-          <span>{{ newTopic ? '发送新话题' : '回复序列的询问' }}</span>
+          <span>{{ newTopic ? '发送新话题' : waitingBrowserTask ? '在浏览器任务卡中继续' : '回复序列的询问' }}</span>
           <button
             type="button"
             :disabled="submitting || loading"
             @click="newTopic = !newTopic; composer?.focus()"
           >
-            {{ newTopic ? '返回询问' : '另起话题' }}
+            {{ newTopic ? (pendingQuestion.browser_task_id ? '返回浏览器任务' : '返回询问') : '另起话题' }}
           </button>
         </div>
         <ChatComposer
@@ -771,6 +772,7 @@ onBeforeUnmount(() => {
           :context-key="draftKey || currentId"
           :active="active"
           :loading="loading || switchingAgent || controls.compressing"
+          :send-blocked="waitingBrowserTask"
           :placeholder="home ? undefined : '继续追问…'"
           :submitting="submitting"
           :stopping="stopping"

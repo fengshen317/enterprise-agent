@@ -22,6 +22,9 @@ describe('问答接口', () => {
   it('解析询问快照并按原问题标识提交回复', async () => {
     const question = { id: 'q1', mode: 'single', question: '哪个部门？', options: ['财务'], status: 'pending', selected_options: [], answer_text: null }
     expect(parseSnapshot({ ...snapshot, clarification: question }).message.clarification).toEqual(question)
+    const browserQuestion = { ...question, browser_task_id: 'task-1' }
+    expect(parseSnapshot({ ...snapshot, clarification: browserQuestion }).message.clarification).toEqual(browserQuestion)
+    expect(() => parseSnapshot({ ...snapshot, clarification: { ...question, browser_task_id: 1 } })).toThrow('数据格式')
     expect(() => parseSnapshot({ ...snapshot, message: { ...snapshot.message, clarification: { ...question, options: [0] } } })).toThrow('数据格式')
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(snapshot), { status: 202 }))
     vi.stubGlobal('fetch', fetcher)

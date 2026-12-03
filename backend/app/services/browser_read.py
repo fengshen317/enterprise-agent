@@ -35,6 +35,7 @@ from app.schemas.browser import (
     page_origin,
     page_url,
 )
+from app.schemas.browser_task import BrowserField, BrowserFormPreview
 
 PAIRING_TTL = timedelta(minutes=5)
 DEVICE_TTL = timedelta(days=7)
@@ -176,19 +177,25 @@ class BrowserReadService:
     async def save_local(self, token: str, snapshot: BrowserSnapshot) -> BrowserResult:
         """由设备凭据决定用户边界，扩展无需接触序列会话 Cookie。"""
         self._require()
+        async with self.factory.begin() as db:
+            device = await self.authorized_device(db, token)
+            return await self._save_result(db, device.workspace_id, device.user_id, snapshot, mode="local")
+
+    async def authorized_device(self, db: AsyncSession, token: str) -> BrowserRecord:
+        """配对设备借用同一身份校验规则访问浏览器任务。"""
+        self._require()
         if not 32 <= len(token) <= 64:
             raise ApplicationError("BROWSER_DEVICE_UNAVAILABLE", "浏览器设备授权已失效", 401)
-        async with self.factory.begin() as db:
-            device = await db.scalar(select(BrowserRecord).where(
-                BrowserRecord.kind == "device", BrowserRecord.lookup == _digest(token),
-                BrowserRecord.expires_at > _now(),
-            ).with_for_update())
-            if device is None:
-                raise ApplicationError("BROWSER_DEVICE_UNAVAILABLE", "浏览器设备授权已失效", 401)
-            user = await self._membership(db, device.workspace_id, device.user_id)
-            if user.session_version != device.payload.get("session_version"):
-                raise ApplicationError("BROWSER_DEVICE_UNAVAILABLE", "账号凭据已变更，请重新配对", 401)
-            return await self._save_result(db, device.workspace_id, device.user_id, snapshot, mode="local")
+        device = await db.scalar(select(BrowserRecord).where(
+            BrowserRecord.kind == "device", BrowserRecord.lookup == _digest(token),
+            BrowserRecord.expires_at > _now(),
+        ))
+        if device is None:
+            raise ApplicationError("BROWSER_DEVICE_UNAVAILABLE", "浏览器设备授权已失效", 401)
+        user = await self._membership(db, device.workspace_id, device.user_id)
+        if user.session_version != device.payload.get("session_version"):
+            raise ApplicationError("BROWSER_DEVICE_UNAVAILABLE", "账号凭据已变更，请重新配对", 401)
+        return device
 
     async def local_results(self, scope: ResourceScope) -> list[BrowserResult]:
         """列出当前用户最近的本机读取结果。"""
@@ -229,6 +236,8 @@ class BrowserReadService:
             message = {
                 "login_required": "请在实时画面完成站点登录后再读取",
                 "columns_not_found": "指定字段在当前页面尚未找到，请核对页面与字段名称",
+                "unreadable_table": "当前页面没有找到能读取指定列的唯一表格",
+                "unreadable_form": "当前页面找不到符合拟填内容的唯一表单，请核对字段和选项",
             }.get(str(code), "当前页面未就绪，请核对登录状态与页面内容")
             raise ApplicationError("BROWSER_PAGE_NOT_READY", message, 409)
         if not response.is_success or len(response.content) > MAX_WORKER_RESPONSE:
@@ -283,6 +292,17 @@ class BrowserReadService:
                         raise ApplicationError(
                             "BROWSER_STATE_INVALID", "保存的登录状态无效，请断开后重新登录", 409
                         ) from exc
+        return await self.open_task_cloud(
+            scope, target, body.columns, state=state, account=body.account, reuse=body.reuse,
+        )
+
+    async def open_task_cloud(
+        self, scope: ResourceScope, url: str, columns: list[str], *,
+        state: dict[str, Any] | None = None, account: str | None = None, reuse: bool = False,
+    ) -> BrowserCloudView:
+        """为读取或表单预览建立经过部署方来源校验的同一类会话。"""
+        self._require(cloud=True)
+        target = self._target(url)
         identifier = uuid4()
         response = await self._runner("POST", "/sessions", body={
             "id": str(identifier), "url": target, "storage_state": state,
@@ -292,7 +312,7 @@ class BrowserReadService:
             record = BrowserRecord(
                 id=identifier, workspace_id=scope.workspace_id, user_id=scope.user_id, kind="cloud",
                 expires_at=_now() + CLOUD_TTL, payload={
-                    "target": target, "columns": body.columns, "account": body.account, "reuse": body.reuse,
+                    "target": target, "columns": columns, "account": account, "reuse": reuse,
                     "status": "active", "title": str(data.get("title", ""))[:240],
                 },
             )
@@ -384,6 +404,24 @@ class BrowserReadService:
             result = await self._save_result(db, scope.workspace_id, scope.user_id, snapshot, mode="cloud")
             row.payload = {**row.payload, "title": snapshot.title, "status": "read", "result": str(result.id)}
             return result
+
+    async def preview_cloud(
+        self, scope: ResourceScope, identifier: UUID, fields: list[BrowserField],
+    ) -> BrowserFormPreview:
+        """核对远端页面的表单控件，预览拟填数据。"""
+        async with self.factory() as db:
+            target = (await self._cloud(db, scope, identifier)).payload["target"]
+        response = await self._runner("POST", f"/sessions/{identifier}/preview", body={
+            "fields": [field.model_dump() for field in fields],
+        })
+        try:
+            preview = BrowserFormPreview.model_validate(self._response_data(response))
+        except ValidationError as exc:
+            raise ApplicationError("BROWSER_RUNNER_RESPONSE", "云浏览器返回的预览格式异常", 502) from exc
+        actual = self._target(preview.url)
+        if urlsplit(actual).path.rstrip("/") != urlsplit(target).path.rstrip("/") or preview.fields != fields:
+            raise ApplicationError("BROWSER_RUNNER_RESPONSE", "云浏览器返回的页面或字段与请求不同", 502)
+        return preview.model_copy(update={"url": page_url(actual, redact=True)})
 
     async def close_cloud(self, scope: ResourceScope, identifier: UUID) -> None:
         """先停止所有前端访问，再通知执行器释放浏览器。"""

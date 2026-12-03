@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Protocol
 from app.agents.llm import create_llm, validate_llm
 from app.core.config import Settings
 from app.core.errors import ApplicationError
-from app.schemas.chat import ClarificationRequest
+from app.schemas.browser_task import BROWSER_TASK_TOOL
+from app.schemas.chat import BrowserTaskClarification, ClarificationRequest
 from app.schemas.chat_agent import ASK_USER_TOOL, PROGRESS_TOOL
 
 if TYPE_CHECKING:
@@ -194,6 +195,10 @@ class DeepSeekProvider:
                 envelope = json.loads(result)
                 if envelope["ok"]:
                     self.clarification = ClarificationRequest.model_validate(envelope["data"])
+            elif name == BROWSER_TASK_TOOL:
+                envelope = json.loads(result)
+                if envelope["ok"] and envelope["data"].get("clarification"):
+                    self.clarification = BrowserTaskClarification.model_validate(envelope["data"]["clarification"])
             return ToolMessage(content=result, tool_call_id=request.tool_call["id"])
 
         @wrap_model_call
@@ -278,7 +283,8 @@ class DeepSeekProvider:
                         if call["name"] not in permitted:
                             raise ApplicationError("TOOL_NOT_ALLOWED", "当前工具未获授权", 403)
                     # 图会并发执行同批工具；一旦需要用户决定，同批其余动作必须先暂停。
-                    question = next((call for call in message.tool_calls if call["name"] == ASK_USER_TOOL), None)
+                    question = next((call for call in message.tool_calls
+                                     if call["name"] in {ASK_USER_TOOL, BROWSER_TASK_TOOL}), None)
                     approval = next((call for call in message.tool_calls if call["name"] in approved_tools), None)
                     interactive = question if question is not None else approval
                     if interactive is not None:

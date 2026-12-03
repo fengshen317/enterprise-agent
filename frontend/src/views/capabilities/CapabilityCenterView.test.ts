@@ -11,6 +11,9 @@ import { legacyConnectorsRoute, legacyPluginsRoute } from './capabilityRoutes'
 import * as connectorApi from '../../api/connectors'
 
 vi.mock('../../api/tools', () => ({ listTools: vi.fn(), setToolEnabled: vi.fn() }))
+vi.mock('../../api/browser', () => ({
+  getBrowserCapabilities: vi.fn(async () => ({ local_enabled: false, cloud_enabled: false })),
+}))
 vi.mock('../../api/skills', () => ({ listSkills: vi.fn() }))
 vi.mock('../../api/connectors', async original => ({
   ...await original<typeof connectorApi>(), listConnectors: vi.fn(), listBuiltinConnectors: vi.fn(), getConnector: vi.fn(),

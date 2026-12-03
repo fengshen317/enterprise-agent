@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import type { BrowserResult } from '../../api/browser'
+import type { BrowserTablePreview } from '../../api/browser'
 
-defineProps<{ result: BrowserResult }>()
+defineProps<{ result: BrowserTablePreview }>()
 </script>
 
 <template>

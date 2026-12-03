@@ -4,7 +4,10 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import ChatView from './ChatView.vue'
 import * as composerApi from '../api/chatComposer'
-import { createBrowserPairing, getBrowserCapabilities, listLocalBrowserResults } from '../api/browser'
+import {
+  createBrowserPairing, executeBrowserTask, getBrowserCapabilities, getBrowserTask, getCloudBrowserFrame,
+  getCloudBrowserSession, listLocalBrowserResults, setBrowserTaskMode, type BrowserTask,
+} from '../api/browser'
 import { getConnector, savePersonalAccount, type ConnectorDetail } from '../api/connectors'
 import { listPersonalModels } from '../api/personalModels'
 
@@ -19,7 +22,11 @@ import { getToolCalls, type ToolCall } from '../api/tools'
 import { useAuthStore } from '../stores/auth'
 
 vi.mock('../api/agents', () => ({ listAgents: vi.fn() }))
-vi.mock('../api/browser', () => ({ createBrowserPairing: vi.fn(), getBrowserCapabilities: vi.fn(), listLocalBrowserResults: vi.fn() }))
+vi.mock('../api/browser', () => ({
+  createBrowserPairing: vi.fn(), getBrowserCapabilities: vi.fn(), listLocalBrowserResults: vi.fn(),
+  getBrowserTask: vi.fn(), setBrowserTaskMode: vi.fn(), executeBrowserTask: vi.fn(),
+  getCloudBrowserFrame: vi.fn(), getCloudBrowserSession: vi.fn(),
+}))
 vi.mock('../api/connectors', async original => ({
   ...await original<typeof import('../api/connectors')>(), getConnector: vi.fn(), savePersonalAccount: vi.fn(),
 }))
@@ -99,6 +106,113 @@ beforeEach(() => {
   vi.mocked(api.getMessages).mockResolvedValue({ items: [first, old.message], has_more: false, active_run_id: null })
   vi.mocked(api.getRun).mockImplementation(async id => id === 'r1' ? old : current)
   vi.mocked(api.watchRun).mockReturnValue(vi.fn())
+})
+
+it('浏览器任务完成后自动接续，并允许用同一幂等键重试和回看结果', async () => {
+  const clarification: api.Clarification = {
+    ...pendingQuestion, id: 'r1', options: [], mode: 'text', question: '请完成浏览器任务',
+    browser_task_id: 'browser-task',
+  }
+  const question: Message = { ...old.message, content: clarification.question, clarification }
+  const base: BrowserTask = {
+    id: 'browser-task', url: 'https://example.test/table', operation: 'read', mode: null,
+    status: 'choose_mode', cloud_session_id: null, result: null, local_enabled: true, cloud_enabled: true,
+  }
+  const completed: BrowserTask = {
+    ...base, status: 'completed', mode: 'local',
+    result: { url: base.url, title: '我的表格', columns: ['状态'], rows: [['已读取']] },
+  }
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [first, question], has_more: false, active_run_id: null })
+  vi.mocked(api.getRun).mockResolvedValue({ ...old, message: question })
+  vi.mocked(getBrowserTask).mockResolvedValueOnce(base).mockResolvedValue(completed)
+  vi.mocked(setBrowserTaskMode).mockResolvedValue({ ...base, status: 'waiting_device', mode: 'local' })
+  vi.mocked(api.createRun).mockRejectedValueOnce(new Error('网络暂时不可用')).mockImplementation(async () => {
+    const user = { ...first, id: 'm3', sequence: 3, content: '已完成浏览器任务' }
+    const previous = { ...question, clarification: { ...clarification, status: 'answered' as const, answer_text: user.content } }
+    const answer = {
+      ...current.message, status: 'completed' as const, content: '已读取表格。',
+      execution: { input_sequence: 3, continued_from: 'r1', has_activity: false, started_at: null, finished_at: null },
+    }
+    const snapshot: Snapshot = { run: { ...current.run, status: 'completed' }, message: answer }
+    vi.mocked(api.getMessages).mockResolvedValue({ items: [first, previous, user, answer], has_more: false, active_run_id: null })
+    vi.mocked(api.getRun).mockResolvedValue(snapshot)
+    return snapshot
+  })
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/chat/:conversationId?', component: ChatView },
+      { path: '/capabilities', component: { template: '<div />' } },
+    ],
+  })
+  await router.push('/chat/c1')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  const card = wrapper.get('.browser-task')
+  const composer = wrapper.get('textarea')
+  await composer.setValue('保留的草稿')
+  expect(wrapper.get<HTMLButtonElement>('button[aria-label="发送"]').element.disabled).toBe(true)
+  expect(wrapper.find('.clarification').exists()).toBe(false)
+  await card.findAll('button').find(button => button.text().includes('使用本机扩展'))!.trigger('click')
+  await flushPromises()
+  expect(setBrowserTaskMode).toHaveBeenCalledWith(base.id, 'local')
+  expect(card.get('a[href="https://example.test/table"]').text()).toContain('打开目标网页')
+  await card.findAll('button').find(button => button.text() === '刷新状态')!.trigger('click')
+  await flushPromises()
+  expect(api.createRun).toHaveBeenCalledOnce()
+  expect(api.createRun).toHaveBeenCalledWith('c1', '已完成浏览器任务', expect.any(String), [], undefined, {
+    question_id: 'r1', selected_options: [], text: '已完成浏览器任务',
+  })
+  expect(card.get('td').text()).toBe('已读取')
+  await card.findAll('button').find(button => button.text() === '继续问答')!.trigger('click')
+  await flushPromises()
+  expect(vi.mocked(api.createRun).mock.calls[0]?.[2]).toBe(vi.mocked(api.createRun).mock.calls[1]?.[2])
+  expect(api.createRun).toHaveBeenCalledTimes(2)
+  expect(wrapper.get('.browser-task td').text()).toBe('已读取')
+  expect(wrapper.get('.browser-task').text()).not.toContain('继续问答')
+  expect(composer.element.value).toBe('保留的草稿')
+  wrapper.unmount()
+})
+
+it('云端任务从历史恢复登录状态，允许继续执行后查看填表字段', async () => {
+  const clarification: api.Clarification = {
+    ...pendingQuestion, id: 'r1', options: [], mode: 'text', question: '请完成浏览器任务',
+    browser_task_id: 'cloud-fill',
+  }
+  const question: Message = { ...old.message, content: clarification.question, clarification }
+  const waiting: BrowserTask = {
+    id: 'cloud-fill', url: 'https://example.test/form', operation: 'fill_preview', status: 'waiting_cloud',
+    mode: 'cloud', cloud_session_id: 'cloud-session', result: null, message: '请手动登录后继续。',
+    local_enabled: true, cloud_enabled: true,
+  }
+  vi.mocked(getBrowserTask).mockResolvedValue(waiting)
+  vi.mocked(getCloudBrowserSession).mockResolvedValue({
+    id: 'cloud-session', url: waiting.url, title: '填表', status: 'active',
+  })
+  vi.mocked(getCloudBrowserFrame).mockReturnValue(new Promise(() => {}))
+  vi.mocked(executeBrowserTask).mockResolvedValue({
+    ...waiting, status: 'completed', result: { url: waiting.url, title: '填表', fields: [{ label: '备注', value: '<b>请审核</b>' }] },
+  })
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [first, question], has_more: false, active_run_id: null })
+  vi.mocked(api.getRun).mockResolvedValue({ ...old, message: question })
+  vi.mocked(api.createRun).mockRejectedValue(new Error('网络暂时不可用'))
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat/c1')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  const card = wrapper.get('.browser-task')
+  expect(card.text()).toContain('请手动登录后继续。')
+  expect(getCloudBrowserSession).toHaveBeenCalledWith('cloud-session')
+  const request = vi.mocked(getCloudBrowserFrame).mock.calls[0]
+  expect(request?.[0]).toBe('cloud-session')
+  await card.findAll('button').find(button => button.text() === '继续任务')!.trigger('click')
+  await flushPromises()
+  expect(executeBrowserTask).toHaveBeenCalledWith(waiting.id)
+  expect(card.get('dd').text()).toBe('<b>请审核</b>')
+  expect(card.find('dd b').exists()).toBe(false)
+  expect(card.find('button[type="submit"]').exists()).toBe(false)
+  expect(request?.[1].aborted).toBe(true)
+  wrapper.unmount()
 })
 
 it('从 QQ 邮箱进入问答只预填草稿，且不覆盖正在编辑的内容', async () => {

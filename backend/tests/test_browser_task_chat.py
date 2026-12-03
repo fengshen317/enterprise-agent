@@ -1,0 +1,182 @@
+"""在真实问答图和 PostgreSQL 中验证浏览器执行端选择及任务续接。"""
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from pydantic import SecretStr
+from sqlalchemy import delete, select
+
+from app.agents.provider import DeepSeekProvider
+from app.core.errors import ApplicationError
+from app.models.browser import BrowserRecord
+from app.models.identity import Workspace
+from app.services.browser_read import BrowserReadService
+from app.services.browser_tasks import requested_browser_mode
+from tests.auth_helpers import add_identity
+from tests.test_chat_agent_integration import response
+from tests.test_chat_integration import ControlledProvider, new_conversation, settled, submit
+from tests.test_chat_integration import chat as chat
+
+
+@pytest.mark.parametrize(("text", "mode"), [
+    ("用本地浏览器读取", "local"), ("请通过远端浏览器执行", "cloud"),
+    ("云端执行即可", "cloud"), ("你决定用本地还是远端", None), ("读取这个网页", None),
+    ("别用本地，用远端浏览器读取", "cloud"),
+])
+def test_browser_execution_mode_from_user_text(text: str, mode: str | None) -> None:
+    """没有明确方向时等待用户选择，识别用户明确给出的执行位置。"""
+    assert requested_browser_mode(text) == mode
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("mode", "operation", "explicit"), [
+    ("local", "read", False), ("local", "fill_preview", True),
+    ("cloud", "read", True), ("cloud", "fill_preview", False),
+])
+async def test_browser_task_sdk_and_resume(
+    chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
+    mode: str, operation: str, explicit: bool,
+) -> None:
+    """同一问答内跨刷新选端和等待登录，再用核对后的结果继续原任务。"""
+    from langchain_deepseek import ChatDeepSeek
+
+    app, client, _ = chat
+    scope = app.state.test_scope
+    runtime = app.state.chat_runtime
+    settings = runtime.settings.model_copy(update={
+        "deepseek_api_key": SecretStr("test-only"),
+        "browser_pilot_enabled": True,
+        "browser_allowed_origin": "https://example.test",
+        "browser_runner_url": "http://unused-runner.test",
+        "browser_runner_token": SecretStr("runtime-test-only"),
+    })
+    runtime.settings = settings
+    runtime.provider = DeepSeekProvider(settings)
+    app.state.browser_read_service.settings = settings
+
+    target = "https://example.test/orders?period=week"
+    display_url = "https://example.test/orders"
+    result_value = "测试公司"
+    fields = [{"label": "公司", "value": result_value}]
+    read = operation == "read"
+    tool_args = {"operation": operation, "url": target, "columns": ["公司"]} if read else {
+        "operation": operation, "url": target, "fields": fields,
+    }
+    goal = ("请用本地浏览器 " if mode == "local" else "请用远端浏览器 ") if explicit else ""
+    goal += f"{'读取公司列' if read else '填写公司为测试公司并预览'} {target}"
+    model_calls = 0
+    runner_actions = 0
+    result_data = {"columns": ["公司"], "rows": [[result_value]]} if read else {"fields": fields}
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        """以受控模型回执覆盖真实工具装配和原对话上下文。"""
+        nonlocal model_calls
+        model_calls += 1
+        body = json.loads(request.content)
+        tools = {item["function"]["name"] for item in body["tools"]}
+        if model_calls == 1:
+            assert "run_browser_task" in tools
+            return response(name="run_browser_task", arguments=tool_args)
+        latest = body["messages"][-1]["content"]
+        assert model_calls == 2 and goal in latest and "已核验浏览器任务" in latest
+        assert result_value in latest and "run_browser_task" not in tools
+        return response("已根据浏览器任务结果完成原问题。")
+
+    def model(**kwargs: Any) -> ChatDeepSeek:
+        """只替换供应商 HTTP 传输。"""
+        return ChatDeepSeek(**kwargs, http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)))
+
+    async def runner(
+        service: BrowserReadService, method: str, path: str, *, body: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        """模拟远端先要求登录，再返回实际页面的结果。"""
+        nonlocal runner_actions
+        assert mode == "cloud" and method == "POST" and body is not None
+        if path == "/sessions":
+            assert body["url"] == target
+            return httpx.Response(200, json={"title": "订单"})
+        assert path.endswith("/read" if read else "/preview")
+        assert body == ({"columns": ["公司"]} if read else {"fields": fields})
+        runner_actions += 1
+        if runner_actions == 1:
+            raise ApplicationError("BROWSER_PAGE_NOT_READY", "请在实时画面完成登录", 409)
+        return httpx.Response(200, json={"url": display_url, "title": "订单", "account": "user", **result_data})
+
+    monkeypatch.setattr("langchain_deepseek.ChatDeepSeek", model)
+    monkeypatch.setattr(BrowserReadService, "_runner", runner)
+    try:
+        conversation = await new_conversation(client)
+        initial = await settled(client, (await submit(client, conversation, goal))["run"]["id"])
+        assert initial["run"]["status"] == "completed" and model_calls == 1, initial
+        card = initial["clarification"]
+        path = f"/api/browser/tasks/{card['browser_task_id']}"
+        queued = (await client.get(path)).json()
+        assert queued["mode"] == (mode if explicit else None)
+        if not explicit:
+            assert queued["status"] == "choose_mode"
+            selected = await client.post(f"{path}/mode", json={"mode": mode})
+            assert selected.status_code == 200, selected.text
+            queued = selected.json()
+        answer = {
+            "content": "已完成浏览器任务", "idempotency_key": "browser-continuation",
+            "clarification_answer": {"question_id": card["id"], "text": "已完成浏览器任务"},
+        }
+        resume = f"/api/conversations/{conversation}/runs"
+        assert (await client.post(resume, json=answer)).status_code == 409
+
+        if mode == "local":
+            assert queued["status"] == "waiting_device"
+            code = (await client.post("/api/browser/pairing")).json()["code"]
+            device = (await client.post("/api/browser/pairing/claim", json={"code": code, "name": "Chrome"})).json()
+            headers = {"Authorization": f"Bearer {device['token']}"}
+            assert (await client.get("/api/browser/devices")).json()[0]["name"] == "Chrome"
+            tasks_url = "/api/browser/device/tasks"
+            assert (await client.post(tasks_url, headers=headers, json={"url": display_url})).json() == []
+            received = (await client.post(tasks_url, headers=headers, json={"url": target})).json()
+            assert [entry["id"] for entry in received] == [queued["id"]]
+            result_url = f"{tasks_url}/{queued['id']}/result"
+            if read:
+                async with app.state.database.session_factory() as db:
+                    slug = await db.scalar(select(Workspace.slug).where(Workspace.id == scope.workspace_id))
+                assert slug
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as peer:
+                    await add_identity(app, peer, workspace=slug)
+                    assert (await peer.get(path)).status_code == 404
+                    peer_code = (await peer.post("/api/browser/pairing")).json()["code"]
+                    peer_device = (await peer.post("/api/browser/pairing/claim", json={
+                        "code": peer_code, "name": "Edge",
+                    })).json()
+                    peer_headers = {"Authorization": f"Bearer {peer_device['token']}"}
+                    assert (await peer.post(tasks_url, headers=peer_headers, json={"url": target})).json() == []
+                    foreign = await peer.post(result_url, headers=peer_headers, json={
+                        "url": target, "title": "订单", **result_data,
+                    })
+                    assert foreign.status_code == 404
+            wrong = await client.post(result_url, headers=headers, json={
+                "url": display_url, "title": "订单", **result_data,
+            })
+            assert wrong.status_code == 409
+            finished = await client.post(result_url, headers=headers, json={
+                "url": target, "title": "订单", **result_data,
+            })
+        else:
+            assert queued["status"] == "waiting_cloud" and queued["cloud_session_id"]
+            assert "登录" in queued["message"]
+            finished = await client.post(f"{path}/execute", json={})
+            assert runner_actions == 2
+        assert finished.status_code == 200, finished.text
+        assert finished.json()["status"] == "completed"
+        assert finished.json()["result"] == {"url": display_url, "title": "订单", **result_data}
+        assert (await client.get(path)).json() == finished.json()
+        resumed = await client.post(resume, json=answer)
+        assert resumed.status_code == 202, resumed.text
+        duplicate = await client.post(resume, json=answer)
+        assert duplicate.json()["run"]["id"] == resumed.json()["run"]["id"]
+        final = await settled(client, resumed.json()["run"]["id"])
+        assert final["run"]["status"] == "completed" and model_calls == 2, final
+    finally:
+        async with app.state.database.session_factory.begin() as db:
+            await db.execute(delete(BrowserRecord).where(BrowserRecord.workspace_id == scope.workspace_id))

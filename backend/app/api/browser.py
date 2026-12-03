@@ -17,10 +17,20 @@ from app.schemas.browser import (
     BrowserResult,
     BrowserSnapshot,
 )
+from app.schemas.browser_task import (
+    BrowserDeviceTarget,
+    BrowserDeviceTask,
+    BrowserDeviceView,
+    BrowserTaskModeIn,
+    BrowserTaskResult,
+    BrowserTaskView,
+)
 from app.services.browser_read import BrowserReadService
+from app.services.browser_tasks import BrowserTaskService
 
-router = APIRouter(prefix="/api/browser", tags=["浏览器只读试点"])
+router = APIRouter(prefix="/api/browser", tags=["浏览器连接器"])
 NO_STORE = {"Cache-Control": "no-store"}
+DeviceAuthorization = Annotated[str, Header(max_length=96)]
 
 
 def service(request: Request, response: Response) -> BrowserReadService:
@@ -28,6 +38,12 @@ def service(request: Request, response: Response) -> BrowserReadService:
     response.headers.update(NO_STORE)
     result: BrowserReadService = request.app.state.browser_read_service
     return result
+
+
+def _device_token(authorization: str) -> str:
+    """浏览器设备接口只接受配对服务签发的短期凭据。"""
+    prefix, _, token = authorization.partition(" ")
+    return token if prefix.lower() == "bearer" else ""
 
 
 @router.get("")
@@ -51,11 +67,66 @@ async def claim(body: BrowserClaim, request: Request, response: Response) -> Bro
 @router.post("/local/snapshot")
 async def snapshot(
     body: BrowserSnapshot, request: Request, response: Response,
-    authorization: Annotated[str, Header(max_length=96)] = "",
+    authorization: DeviceAuthorization = "",
 ) -> BrowserResult:
     """扩展上传当前标签页显式授权的字段。"""
-    prefix, _, token = authorization.partition(" ")
-    return await service(request, response).save_local(token if prefix.lower() == "bearer" else "", body)
+    return await service(request, response).save_local(_device_token(authorization), body)
+
+
+@router.get("/devices")
+async def devices(request: Request, response: Response, scope: ScopeDependency) -> list[BrowserDeviceView]:
+    """提供当前工作空间内的本机扩展配对状态。"""
+    return await BrowserTaskService(service(request, response)).devices(scope)
+
+
+@router.post("/device/status")
+async def device_status(
+    request: Request, response: Response, authorization: DeviceAuthorization = "",
+) -> BrowserDeviceView:
+    """扩展查询它自己的设备配对是否仍有效。"""
+    return await BrowserTaskService(service(request, response)).device_status(_device_token(authorization))
+
+
+@router.post("/device/tasks")
+async def device_tasks(
+    body: BrowserDeviceTarget, request: Request, response: Response, authorization: DeviceAuthorization = "",
+) -> list[BrowserDeviceTask]:
+    """只向目标标签页交付已选择本机执行的任务。"""
+    return await BrowserTaskService(service(request, response)).device_tasks(_device_token(authorization), body.url)
+
+
+@router.post("/device/tasks/{task_id}/result")
+async def device_result(
+    task_id: UUID, body: BrowserTaskResult, request: Request, response: Response,
+    authorization: DeviceAuthorization = "",
+) -> BrowserTaskView:
+    """校验设备上传结果并刷新原对话的任务状态。"""
+    tasks = BrowserTaskService(service(request, response))
+    return await tasks.save_device_result(_device_token(authorization), task_id, body)
+
+
+@router.get("/tasks/{task_id}")
+async def get_task(
+    task_id: UUID, request: Request, response: Response, scope: ScopeDependency,
+) -> BrowserTaskView:
+    """读取问答中的历史或待处理浏览器任务。"""
+    return await BrowserTaskService(service(request, response)).get(scope, task_id)
+
+
+@router.post("/tasks/{task_id}/mode")
+async def task_mode(
+    task_id: UUID, body: BrowserTaskModeIn, request: Request, response: Response, scope: ScopeDependency,
+) -> BrowserTaskView:
+    """把执行端选择绑定到同一个问答任务。"""
+    return await BrowserTaskService(service(request, response)).select_mode(scope, task_id, body.mode)
+
+
+@router.post("/tasks/{task_id}/execute")
+async def execute_task(
+    task_id: UUID, request: Request, response: Response, scope: ScopeDependency,
+) -> BrowserTaskView:
+    """从登过录的远端会话继续读取或核对拟填数据。"""
+    return await BrowserTaskService(service(request, response)).execute_cloud(scope, task_id)
 
 
 @router.get("/local")

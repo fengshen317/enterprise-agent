@@ -13,14 +13,42 @@ export interface BrowserPairing {
   expires_at: string
 }
 
-export interface BrowserResult {
+export interface BrowserDevice {
   id: string
+  name: string
+  expires_at: string
+}
+
+export interface BrowserTablePreview {
   url: string
   title: string
   columns: string[]
   rows: string[][]
-  mode: 'local' | 'cloud'
+}
+
+export interface BrowserFillPreview {
+  url: string
+  title: string
+  fields: { label: string; value: string }[]
+}
+
+export interface BrowserResult extends BrowserTablePreview {
+  id: string
+  mode: BrowserMode
   created_at: string
+}
+
+export type BrowserMode = 'local' | 'cloud'
+
+export interface BrowserTask extends BrowserCapabilities {
+  id: string
+  url: string
+  operation: 'read' | 'fill_preview'
+  mode: BrowserMode | null
+  status: 'choose_mode' | 'waiting_device' | 'waiting_cloud' | 'completed' | 'cancelled'
+  cloud_session_id: string | null
+  result: BrowserTablePreview | BrowserFillPreview | null
+  message?: string | null
 }
 
 export interface CloudBrowserOptions {
@@ -54,16 +82,49 @@ function invalid(): never {
   throw new ApiError('浏览器接口返回格式不正确', 502)
 }
 
-function parseResult(value: unknown): BrowserResult {
-  if (!record(value) || typeof value.id !== 'string' || !value.id || typeof value.url !== 'string'
-    || typeof value.title !== 'string' || typeof value.created_at !== 'string'
-    || (value.mode !== 'local' && value.mode !== 'cloud') || !strings(value.columns) || !Array.isArray(value.rows)) return invalid()
+function parseTablePreview(value: unknown): BrowserTablePreview {
+  if (!record(value) || typeof value.url !== 'string' || typeof value.title !== 'string'
+    || !strings(value.columns) || !Array.isArray(value.rows)) return invalid()
   const columns = value.columns
   const rows = value.rows.map((row: unknown) => {
     if (!strings(row) || row.length !== columns.length) return invalid()
     return row
   })
-  return { id: value.id, url: value.url, title: value.title, columns, rows, mode: value.mode, created_at: value.created_at }
+  return { url: value.url, title: value.title, columns, rows }
+}
+
+function parseResult(value: unknown): BrowserResult {
+  if (!record(value) || typeof value.id !== 'string' || !value.id || typeof value.created_at !== 'string'
+    || (value.mode !== 'local' && value.mode !== 'cloud')) return invalid()
+  return { ...parseTablePreview(value), id: value.id, mode: value.mode, created_at: value.created_at }
+}
+
+function parseFillPreview(value: unknown): BrowserFillPreview {
+  if (!record(value) || typeof value.url !== 'string' || typeof value.title !== 'string'
+    || !Array.isArray(value.fields)) return invalid()
+  const fields = value.fields.map((field: unknown) => {
+    if (!record(field) || typeof field.label !== 'string' || typeof field.value !== 'string') return invalid()
+    return { label: field.label, value: field.value }
+  })
+  return { url: value.url, title: value.title, fields }
+}
+
+function parseTask(value: unknown, id: string): BrowserTask {
+  if (!record(value) || value.id !== id || typeof value.url !== 'string'
+    || (value.operation !== 'read' && value.operation !== 'fill_preview')
+    || (value.mode !== null && value.mode !== 'local' && value.mode !== 'cloud')
+    || (value.status !== 'choose_mode' && value.status !== 'waiting_device' && value.status !== 'waiting_cloud'
+      && value.status !== 'completed' && value.status !== 'cancelled')
+    || (value.cloud_session_id !== null && typeof value.cloud_session_id !== 'string')
+    || !(value.message == null || typeof value.message === 'string')
+    || typeof value.local_enabled !== 'boolean' || typeof value.cloud_enabled !== 'boolean') return invalid()
+  const result = value.result == null ? null
+    : value.operation === 'read' ? parseTablePreview(value.result) : parseFillPreview(value.result)
+  return {
+    id, url: value.url, operation: value.operation, mode: value.mode, status: value.status,
+    cloud_session_id: value.cloud_session_id, result, local_enabled: value.local_enabled, cloud_enabled: value.cloud_enabled,
+    message: value.message,
+  }
 }
 
 function parseSession(value: unknown, expectedId?: string): CloudBrowserSession {
@@ -77,6 +138,10 @@ function cloudPath(id: string): string {
   return path + '/cloud/' + encodeURIComponent(id)
 }
 
+function taskPath(id: string): string {
+  return path + '/tasks/' + encodeURIComponent(id)
+}
+
 export async function getBrowserCapabilities(): Promise<BrowserCapabilities> {
   const value = await requestJson(path)
   if (!record(value) || typeof value.local_enabled !== 'boolean' || typeof value.cloud_enabled !== 'boolean') return invalid()
@@ -87,6 +152,30 @@ export async function createBrowserPairing(): Promise<BrowserPairing> {
   const value = await requestJson(path + '/pairing', { method: 'POST', body: '{}' })
   if (!record(value) || typeof value.code !== 'string' || typeof value.expires_at !== 'string') return invalid()
   return { code: value.code, expires_at: value.expires_at }
+}
+
+export async function listBrowserDevices(): Promise<BrowserDevice[]> {
+  const value = await requestJson(path + '/devices')
+  if (!Array.isArray(value)) return invalid()
+  return value.map((device: unknown) => {
+    if (!record(device) || typeof device.id !== 'string' || typeof device.name !== 'string'
+      || typeof device.expires_at !== 'string') return invalid()
+    return { id: device.id, name: device.name, expires_at: device.expires_at }
+  })
+}
+
+export async function getBrowserTask(id: string): Promise<BrowserTask> {
+  return parseTask(await requestJson(taskPath(id)), id)
+}
+
+export async function setBrowserTaskMode(id: string, mode: BrowserMode): Promise<BrowserTask> {
+  const value = await requestJson(taskPath(id) + '/mode', { method: 'POST', body: JSON.stringify({ mode }) })
+  return parseTask(value, id)
+}
+
+export async function executeBrowserTask(id: string): Promise<BrowserTask> {
+  const value = await requestJson(taskPath(id) + '/execute', { method: 'POST', body: '{}' }, cloudRequestTimeoutMs)
+  return parseTask(value, id)
 }
 
 export async function listLocalBrowserResults(): Promise<BrowserResult[]> {

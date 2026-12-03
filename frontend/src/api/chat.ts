@@ -15,6 +15,7 @@ export interface Clarification {
   status: 'pending' | 'answered' | 'dismissed'
   selected_options: string[]
   answer_text: string | null
+  browser_task_id?: string | null
 }
 export interface ClarificationAnswer { question_id: string; selected_options: string[]; text: string }
 export const clarificationTextLimit = 4000
@@ -60,6 +61,7 @@ function parseClarification(value: unknown): Clarification {
     || !stringList(value.options) || !stringList(value.selected_options)
     || !(value.exclusive_options === undefined || stringList(value.exclusive_options))
     || !(value.reason == null || typeof value.reason === 'string')
+    || !(value.browser_task_id == null || (typeof value.browser_task_id === 'string' && value.browser_task_id.length))
     || !(value.answer_text === null || typeof value.answer_text === 'string')) return invalid()
   return value as unknown as Clarification
 }

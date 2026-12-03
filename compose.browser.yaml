@@ -27,6 +27,9 @@ services:
     environment:
       BROWSER_ALLOWED_ORIGIN: ${EA_BROWSER_ALLOWED_ORIGIN:?请填写试点站点的 HTTPS origin}
       BROWSER_RUNNER_TOKEN: ${EA_BROWSER_RUNNER_TOKEN:?请配置独立的浏览器运行器令牌}
+      BROWSER_ACCOUNT_SELECTOR: ${EA_BROWSER_ACCOUNT_SELECTOR:-[data-sequence-account]}
+      BROWSER_LOGIN_PATH: ${EA_BROWSER_LOGIN_PATH:-/api/auth/login}
+      BROWSER_LOGIN_PAGE: ${EA_BROWSER_LOGIN_PAGE:-/login}
       BROWSER_CHROMIUM_SANDBOX: "1"
     networks:
       browser_backplane: {}

@@ -347,6 +347,7 @@ class ChatRuntime:
                         approval_service=self.approval_service,
                         schedule_store=self.schedule_store,
                         interactive=not scheduled,
+                        browser_interactive=not text_channel and not state.browser_result_ready,
                     ),
                 )
             if isinstance(provider, DeepSeekProvider):
