@@ -12,6 +12,8 @@ import { getConnector, savePersonalAccount, type ConnectorDetail } from '../api/
 import { listPersonalModels } from '../api/personalModels'
 
 import * as api from '../api/chat'
+import * as workApi from '../api/chatWork'
+import type { ChatWork } from '../api/chatWork'
 import { ApiError } from '../api/client'
 import * as agentApi from '../api/agents'
 import type { Message, Snapshot } from '../api/chat'
@@ -42,6 +44,12 @@ vi.mock('../api/chat', async () => {
   const original = await vi.importActual<typeof import('../api/chat')>('../api/chat')
   return { ...original, listConversations: vi.fn(), getMessages: vi.fn(), getRun: vi.fn(), createRun: vi.fn(), createRunWithFiles: vi.fn(), cancelRun: vi.fn(), watchRun: vi.fn(), createConversation: vi.fn() }
 })
+vi.mock('../api/chatWork', async original => ({
+  ...await original<typeof import('../api/chatWork')>(),
+  listConversationWork: vi.fn(),
+  listPendingWork: vi.fn(),
+  retryChatWork: vi.fn(),
+}))
 const first: Message = { id: 'm1', conversation_id: 'c1', run_id: null, sequence: 1, role: 'user', content: '旧问题', status: 'completed' }
 const mailAccount = { bound: false, guide_url: 'https://example.com/imap', fields: [
   { key: 'email', label: '邮箱地址', secret: false }, { key: 'auth_code', label: '授权码', secret: true },
@@ -53,6 +61,19 @@ const mailDetail: ConnectorDetail = {
 }
 const old: Snapshot = { run: { id: 'r1', conversation_id: 'c1', status: 'completed', model: 'test', error_code: null, error_message: null }, message: { ...first, id: 'm2', run_id: 'r1', sequence: 2, role: 'assistant', content: '旧回答' } }
 const current: Snapshot = { run: { ...old.run, id: 'r2', status: 'running' }, message: { ...old.message, id: 'm4', run_id: 'r2', sequence: 4, content: '部分内容', status: 'streaming' } }
+const dailyWork: ChatWork = {
+  id: 'r1', run_id: 'r1', conversation_id: 'c1', title: '整理早会日报',
+  status: 'waiting_login', reason: '报表平台需要登录', updated_at: '2026-12-04T00:00:00Z',
+  steps: [{
+    id: 'plan', title: '确定查询范围', status: 'completed', detail: '使用早班数据',
+    source_url: 'https://example.test/reports',
+    facts: [{ label: '日期', value: '12 月 4 日' }, { label: '车间', value: '冲压' }],
+    reason: null, started_at: null, finished_at: null,
+  }, {
+    id: 'read', title: '读取早会指标', status: 'waiting', detail: null,
+    source_url: 'javascript:alert(1)', facts: [], reason: '等待报表系统登录', started_at: null, finished_at: null,
+  }],
+}
 const imageAttachment = { id: 'f1', filename: '图表.png', media_type: 'image/png', size_bytes: 4, text_available: false, text_truncated: false }
 const pendingQuestion: api.Clarification = {
   id: 'q1', question: '通知适用于哪些员工？', reason: '不同人员适用的制度不同。', mode: 'multiple',
@@ -106,6 +127,109 @@ beforeEach(() => {
   vi.mocked(api.getMessages).mockResolvedValue({ items: [first, old.message], has_more: false, active_run_id: null })
   vi.mocked(api.getRun).mockImplementation(async id => id === 'r1' ? old : current)
   vi.mocked(api.watchRun).mockReturnValue(vi.fn())
+  vi.mocked(workApi.listConversationWork).mockResolvedValue([])
+  vi.mocked(workApi.listPendingWork).mockResolvedValue([])
+})
+
+it('从待处理进入对应对话并聚焦原浏览器任务卡，在进度中保留查询范围和来源', async () => {
+  const clarification: api.Clarification = {
+    ...pendingQuestion, id: 'r1', mode: 'text', options: [], browser_task_id: 'daily-report',
+  }
+  const question = { ...old.message, clarification }
+  vi.mocked(workApi.listConversationWork).mockResolvedValue([dailyWork])
+  vi.mocked(workApi.listPendingWork).mockResolvedValue([dailyWork])
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [first, question], has_more: false, active_run_id: null })
+  vi.mocked(api.getRun).mockResolvedValue({ ...old, message: question })
+  vi.mocked(getBrowserTask).mockResolvedValue({
+    id: 'daily-report', url: 'https://example.test/reports', operation: 'read', mode: null,
+    status: 'choose_mode', cloud_session_id: null, result: null, local_enabled: true, cloud_enabled: true,
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat')
+  const wrapper = mount(ChatView, { global: { plugins: [router] }, attachTo: document.body })
+  await flushPromises()
+  const pending = wrapper.get('.chat__pending')
+  expect(pending.text()).toContain('1')
+  await pending.trigger('click')
+  await flushPromises()
+  const link = wrapper.get('dialog .chat-pending__link')
+  expect(link.text()).toContain('整理早会日报')
+  expect(link.text()).toContain('等待登录')
+  await link.trigger('click')
+  await flushPromises()
+
+  expect(router.currentRoute.value.fullPath).toBe('/chat/c1?work=r1')
+  expect(wrapper.find('dialog').exists()).toBe(false)
+  expect(document.activeElement).toBe(wrapper.get('.browser-task').element)
+  expect(wrapper.get('.browser-task').text()).toContain('使用本机扩展')
+  const progress = wrapper.get<HTMLDetailsElement>('.chat-work-progress')
+  expect(progress.element.open).toBe(true)
+  expect(progress.text()).toContain('1 / 2 步已完成')
+  expect(progress.get('ol').text()).toContain('冲压')
+  expect(progress.get('ol').text()).toContain('等待报表系统登录')
+  expect(progress.get('ol a').attributes('href')).toBe('https://example.test/reports')
+  expect(progress.find('a[href^="javascript:"]').exists()).toBe(false)
+  expect(api.createRun).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('从同一次失败运行重试并连接新运行，保留聊天草稿', async () => {
+  const failed = { ...old, run: { ...old.run, status: 'failed' as const }, message: { ...old.message, status: 'interrupted' as const } }
+  const failedWork: ChatWork = { ...dailyWork, status: 'retryable', reason: '读取超时' }
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [first, failed.message], has_more: false, active_run_id: null })
+  vi.mocked(api.getRun).mockResolvedValue(failed)
+  vi.mocked(workApi.listConversationWork).mockResolvedValue([failedWork])
+  vi.mocked(workApi.listPendingWork).mockResolvedValue([failedWork])
+  vi.mocked(workApi.retryChatWork).mockImplementation(async () => {
+    vi.mocked(api.getMessages).mockResolvedValue({ items: [first, failed.message, current.message], has_more: false, active_run_id: 'r2' })
+    vi.mocked(api.getRun).mockResolvedValue(current)
+    vi.mocked(workApi.listConversationWork).mockResolvedValue([{ ...failedWork, run_id: 'r2', status: 'running', reason: null }])
+    vi.mocked(workApi.listPendingWork).mockResolvedValue([])
+    return current
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat/c1?work=r1')
+  const wrapper = mount(ChatView, { global: { plugins: [router] }, attachTo: document.body })
+  await flushPromises()
+
+  const composer = wrapper.get<HTMLTextAreaElement>('textarea')
+  await composer.setValue('还在编辑的另一条问题')
+  expect(document.activeElement).toBe(wrapper.get('#work-progress-r1').element)
+  await wrapper.get('.chat-work-progress__actions button').trigger('click')
+  await flushPromises()
+
+  expect(workApi.retryChatWork).toHaveBeenCalledExactlyOnceWith('r1', 'r1')
+  expect(api.createRun).not.toHaveBeenCalled()
+  expect(api.watchRun).toHaveBeenCalledWith('r2', expect.any(Function), expect.any(Function))
+  expect(wrapper.get('.chat-work-progress').element.closest('article')?.textContent).toContain('部分内容')
+  expect(wrapper.get('.chat__pending').text()).toBe('待处理')
+  expect(composer.element.value).toBe('还在编辑的另一条问题')
+  wrapper.unmount()
+})
+
+it('切换对话后丢弃旧进度响应，并在卸载时停止待处理轮询', async () => {
+  vi.useFakeTimers()
+  let finishOld!: (tasks: ChatWork[]) => void
+  vi.mocked(workApi.listConversationWork).mockImplementation(id => id === 'c1'
+    ? new Promise(resolve => { finishOld = resolve }) : Promise.resolve([]))
+  vi.mocked(workApi.listPendingWork).mockResolvedValue([dailyWork])
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat/c1')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+
+  await router.push('/chat/c2')
+  await flushPromises()
+  finishOld([dailyWork])
+  await flushPromises()
+  expect(workApi.listConversationWork).toHaveBeenLastCalledWith('c2')
+  expect(wrapper.find('.chat-work-progress').exists()).toBe(false)
+  const beforePolling = vi.mocked(workApi.listPendingWork).mock.calls.length
+  await vi.advanceTimersByTimeAsync(5_000)
+  expect(workApi.listPendingWork).toHaveBeenCalledTimes(beforePolling + 1)
+  wrapper.unmount()
+  await vi.advanceTimersByTimeAsync(10_000)
+  expect(workApi.listPendingWork).toHaveBeenCalledTimes(beforePolling + 1)
 })
 
 it('浏览器任务完成后自动接续，并允许用同一幂等键重试和回看结果', async () => {

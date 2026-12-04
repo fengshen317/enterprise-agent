@@ -177,9 +177,15 @@ async def workflow_evidence(db: AsyncSession, task: BrowserRecord) -> list[dict[
         BrowserRecord.payload["status"].astext == "completed",
         BrowserRecord.payload["workflow_step"].as_integer() < task.payload["workflow_step"],
     ).order_by(BrowserRecord.payload["workflow_step"].as_integer()).limit(_MAX_WORKFLOW_STEPS))
+    revision = task.payload.get("data_epoch", 0)
     return [
-        {"步骤": row.payload["workflow_step"], "动作": row.payload.get("action"),
-         "来源": row.payload["result"]["url"], "表格": row.payload["result"]["tables"]}
+        {
+            "步骤": row.payload["workflow_step"], "动作": row.payload.get("action"),
+            "来源": row.payload["result"]["url"],
+            **({"数据来源编号": str(row.id), "表格": row.payload["result"]["tables"]}
+               if row.payload.get("data_epoch", 0) == revision and not row.payload["result"].get("step_issue")
+               else {"结果状态": "保留执行记录，数据不用于当前查询范围"}),
+        }
         for row in rows
     ]
 
@@ -244,6 +250,9 @@ class BrowserTaskService:
                         "workflow_step": previous.payload["workflow_step"] + 1,
                         "automatic_target_confirmed": previous.payload["automatic_target_confirmed"],
                         "table_focus": arguments.table_focus or previous.payload.get("table_focus", []),
+                        "data_epoch": previous.payload.get("data_epoch", 0) + int(
+                            arguments.action is not None and arguments.action.kind == "filter"
+                        ),
                     }
                     if previous.payload.get("cloud_session_id"):
                         carry["cloud_session_id"] = previous.payload["cloud_session_id"]
@@ -252,7 +261,7 @@ class BrowserTaskService:
                 elif arguments.action is not None:
                     raise ApplicationError("BROWSER_OBSERVATION_REQUIRED", "请先读取目标页面的可用查询控件", 422)
                 else:
-                    carry = {"workflow_id": str(task_id), "workflow_step": 1}
+                    carry = {"workflow_id": str(task_id), "workflow_step": 1, "data_epoch": 0}
             if not target and mode != "local":
                 raise ApplicationError("BROWSER_TARGET_REQUIRED", "需要网站地址，或请用户指定使用当前本机标签页", 422)
             status = "waiting_device" if mode == "local" else "waiting_cloud" if mode == "cloud" else "choose_mode"
@@ -264,6 +273,7 @@ class BrowserTaskService:
                          "automatic_target_confirmed": bool(target) and user_named_browser_page(target, messages),
                          **carry},
             )
+            run.work_id = run.work_id or run.id
             db.add(record)
             await db.flush()
             view = self._view(record)
@@ -384,9 +394,14 @@ class BrowserTaskService:
                     cloud = await self.browser.open_task_cloud(scope, view.url, payload["columns"])
                     session_id = cloud.id
                     payload = {**payload, "cloud_session_id": str(session_id)}
+                    if payload.get("workflow_step", 1) > 1:
+                        # 新标签页没有原筛选状态，先观测，再由 Agent 选择合法控件。
+                        payload["observe_after_reopen"] = True
+                        payload["data_epoch"] = payload.get("data_epoch", 0) + 1
+                observe_again = bool(payload.get("observe_after_reopen"))
                 if view.blocker == "login_required":
                     await self.browser.check_task_cloud_ready(
-                        scope, session_id, initial=payload.get("workflow_step", 1) == 1,
+                        scope, session_id, initial=payload.get("workflow_step", 1) == 1 or observe_again,
                     )
                 result: BrowserTaskResult
                 if view.operation == "read":
@@ -397,18 +412,21 @@ class BrowserTaskService:
                         raise ApplicationError("BROWSER_WRONG_PAGE", "云端浏览器已离开任务指定页面", 409)
                     result = overview.model_copy(update={"url": page_url(overview.url, redact=True)})
                 elif view.operation == "workflow":
-                    action = BrowserPageAction.model_validate(payload["action"]) if payload.get("action") else None
+                    action = (BrowserPageAction.model_validate(payload["action"])
+                              if payload.get("action") and not observe_again else None)
                     result = await self.browser.workflow_cloud(
-                        scope, session_id, action, initial=payload.get("workflow_step") == 1,
+                        scope, session_id, action, initial=payload.get("workflow_step") == 1 or observe_again,
                         step_id=record.id, table_focus=payload.get("table_focus", []),
                     )
+                    if observe_again and payload.get("action"):
+                        result = result.model_copy(update={"step_issue": "control_changed"})
                 else:
                     fields = BrowserTaskArgs.model_validate({
                         name: payload[name] for name in ("url", "operation", "columns", "fields")
                     }).fields
                     result = await self.browser.preview_cloud(scope, session_id, fields)
                 payload = {**payload, "status": "completed", "result": result.model_dump(mode="json"),
-                           "message": "", "blocker": None}
+                           "message": "", "blocker": None, "completed_at": _now().isoformat()}
             except ApplicationError as exc:
                 blocker = {
                     "BROWSER_LOGIN_REQUIRED": "login_required",
@@ -570,5 +588,6 @@ class BrowserTaskService:
                 raise ApplicationError("BROWSER_TASK_RESULT_MISMATCH", "执行结果与问答要求的字段不一致", 422)
             saved = result.model_dump(mode="json")
             saved["url"] = page_url(result.url, redact=True)
-            record.payload = {**payload, "status": "completed", "result": saved, "message": "", "blocker": None}
+            record.payload = {**payload, "status": "completed", "result": saved, "message": "", "blocker": None,
+                              "completed_at": _now().isoformat()}
             return self._view(record)

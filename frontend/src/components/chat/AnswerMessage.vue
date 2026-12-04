@@ -103,6 +103,7 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
       @auto-chunks="chunks = $event"
     />
   </div>
+  <slot name="work-progress" />
   <p
     v-if="message.status === 'interrupted'"
     class="answer-message__notice"
@@ -140,7 +141,9 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
   </MarkdownBody>
   <BrowserTaskCard
     v-if="message.clarification?.browser_task_id"
+    :id="'work-action-' + message.id"
     :key="message.clarification.browser_task_id"
+    tabindex="-1"
     :task-id="message.clarification.browser_task_id"
     :question-id="message.clarification.id"
     :pending="message.clarification.status === 'pending'"
@@ -149,7 +152,9 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
   />
   <ClarificationCard
     v-else-if="message.clarification && !activityContinues"
+    :id="'work-action-' + message.id"
     :key="message.clarification.id"
+    tabindex="-1"
     :question="message.clarification"
     :disabled="clarificationDisabled"
     @answer="emit('answer', $event)"

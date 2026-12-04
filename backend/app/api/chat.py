@@ -27,6 +27,7 @@ from app.schemas.chat import (
     RunCreate,
     RunSnapshot,
 )
+from app.schemas.chat_work import WorkRetry, WorkView
 from app.schemas.report import ReportView
 from app.schemas.tools import ToolCallView
 from app.services.agents import AgentService
@@ -34,6 +35,7 @@ from app.services.approvals import ApprovalService
 from app.services.chat_attachments import PreparedAttachment, parse_attachment_run
 from app.services.chat_runtime import ChatRuntime
 from app.services.chat_store import ACTIVE
+from app.services.chat_work import list_work
 from app.services.composer_resources import available_resources
 from app.services.context_builder import assemble_history, summarize_history
 from app.services.materials import material_namespace
@@ -302,6 +304,33 @@ async def _submit_run(
     snapshot = await runtime.create_run(conversation_id, body, scope, uploads=uploads)
     if snapshot.run.status == "pending":
         request.state.diagnostic_run_id = snapshot.run.id
+        runtime.schedule(snapshot.run.id, request.state.request_id)
+    return snapshot
+
+
+@router.get("/conversations/{conversation_id}/work", response_model=list[WorkView])
+async def conversation_work(
+    conversation_id: UUID, scope: ScopeDependency, runtime: RuntimeDependency,
+) -> list[WorkView]:
+    """获取该对话内的问答任务与已提交的执行步骤。"""
+    async with runtime.database.session_factory() as session:
+        return await list_work(session, scope, conversation_id)
+
+
+@router.get("/chat-work/pending", response_model=list[WorkView])
+async def pending_work(scope: ScopeDependency, runtime: RuntimeDependency) -> list[WorkView]:
+    """列出当前用户仍可操作的登录、补充与失败续跑。"""
+    async with runtime.database.session_factory() as session:
+        return await list_work(session, scope)
+
+
+@router.post("/chat-work/{work_id}/retry", response_model=RunSnapshot, status_code=202)
+async def retry_work(
+    work_id: UUID, body: WorkRetry, request: Request, scope: ScopeDependency, runtime: RuntimeDependency,
+) -> RunSnapshot:
+    """从已提交回执重新启动未完成部分。"""
+    snapshot = await runtime.store.retry_work(scope, work_id, body.run_id)
+    if snapshot.run.status == "pending":
         runtime.schedule(snapshot.run.id, request.state.request_id)
     return snapshot
 

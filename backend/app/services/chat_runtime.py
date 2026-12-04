@@ -4,10 +4,11 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import text, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -119,7 +120,10 @@ class ChatRuntime:
                     raise ApplicationError("SINGLE_PROCESS_REQUIRED", "本地问答仅支持一个后端进程，请停止重复服务", 503)
                 await self.recover_schedules()
                 await self.store.recover()
+                resumed = await self.store.restart_interrupted_work()
                 self.lease = connection
+                for run_id in resumed:
+                    self.schedule(run_id, f"work-recovered-{run_id}")
             except BaseException:
                 await connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": EXECUTOR_LOCK})
                 await connection.close()
@@ -300,6 +304,9 @@ class ChatRuntime:
             if state is None:
                 return
             claimed = True
+            if state.work_report_ready and (report := await self.store.completed_work_report(run_id)):
+                content = f"已恢复已生成的《{report.title}》，可在下方查看报表和数据来源。"
+                return
             settings = self.settings
             provider = self.provider
             if isinstance(provider, DeepSeekProvider):
@@ -351,6 +358,16 @@ class ChatRuntime:
                 provider = DeepSeekProvider(settings, assembly=assembly)
             # 构建长对话上下文可能调用模型生成摘要，因此要等能力装配成功。
             history = await ContextBuilder(self.store, provider, settings).build(state)
+            if state.work_started_at is not None and BROWSER_TASK_TOOL in assembly.tool_keys:
+                timezone: tzinfo
+                try:
+                    timezone = ZoneInfo(settings.schedule_timezone)
+                except ZoneInfoNotFoundError:
+                    timezone = UTC
+                date = state.work_started_at.astimezone(timezone).date().isoformat()
+                role, question = history[-1]
+                history[-1] = (role, f"本任务开始日期为 {date}。相对日期沿用这一日期，用户明确改动的日期优先。\n\n"
+                                     f"{question}")
             if isinstance(choice, dict) and choice.get("connectors"):
                 keys = set(choice["connectors"])
                 selected_tools = [item.key for item in assembly.tools if item.connector_key in keys]
@@ -423,6 +440,8 @@ class ChatRuntime:
                 self._live_content.pop(run_id, None)
         if self.closing and status == "cancelled" and await self.store.recoverable_schedules(run_id):
             return
+        if self.closing and status == "cancelled" and await self.store.work_run_is_linked(run_id):
+            status, code, error = "failed", "PROCESS_RESTARTED", "服务重启中断了本步骤，可以从已完成的步骤继续"
         if not claimed and status == "completed":
             return
         # 终态提交期间保留已确认正文，避免前端先回到旧快照再显示结果。
@@ -497,7 +516,11 @@ class ChatRuntime:
         if self.closing and await self.store.recoverable_schedules(run_id):
             return
         if snapshot.run.status in ACTIVE:
-            terminal = await self.store.finish(run_id, snapshot.message.content, "cancelled")
+            if self.closing and await self.store.work_run_is_linked(run_id):
+                terminal = await self.store.finish(run_id, snapshot.message.content, "failed", "PROCESS_RESTARTED",
+                                                   "服务重启中断了本步骤，可以从已完成的步骤继续")
+            else:
+                terminal = await self.store.finish(run_id, snapshot.message.content, "cancelled")
             if terminal is not None and self.log_recorder is not None:
                 workspace_id = await self._diagnostic_workspace(run_id)
                 with system_log_context(recorder=self.log_recorder, workspace_id=workspace_id, run_id=run_id):

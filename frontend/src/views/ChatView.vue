@@ -13,6 +13,9 @@ import AnswerMessage from '../components/chat/AnswerMessage.vue'
 import ApprovalCard from '../components/chat/ApprovalCard.vue'
 import CapabilityDrawer from '../components/chat/CapabilityDrawer.vue'
 import ChatComposer from '../components/chat/ChatComposer.vue'
+import ChatPendingWork from '../components/chat/ChatPendingWork.vue'
+import ChatWorkProgress from '../components/chat/ChatWorkProgress.vue'
+import { useChatWork } from '../components/chat/useChatWork'
 import BrowserReadPanel from '../components/chat/BrowserReadPanel.vue'
 import ConnectorConfigDialog from './connectors/ConnectorConfigDialog.vue'
 import ChatFileCard from '../components/chat/ChatFileCard.vue'
@@ -21,6 +24,7 @@ import SourceDrawer from '../components/chat/SourceDrawer.vue'
 import MarkdownBody from '../components/MarkdownBody.vue'
 import { buildReplyEntries } from '../utils/replyThreads'
 import { bindConversationAgent, cancelRun, clarificationTextLimit, createConversation, createRun, createRunWithFiles, getMessages, getRun, isActive, listConversations, watchRun, type ClarificationAnswer, type Conversation, type Message, type Run, type Snapshot } from '../api/chat'
+import { isWaitingForChatWorkCard, retryChatWork, type ChatWork } from '../api/chatWork'
 import { attachmentAccept, attachmentOnlyQuestion, chatAttachmentUrl, isAttachmentImage, maxAttachmentBytes, maxAttachmentCount, maxTotalAttachmentBytes, type ChatAttachment } from '../api/chatAttachments'
 import { getMaterial, materialFileUrl } from '../api/materials'
 import { useAuthStore } from '../stores/auth'
@@ -61,7 +65,7 @@ const draftScope = computed(() => auth.session?.user.id && auth.selectedWorkspac
 const draftKey = computed(() => getDraftKey(currentId.value))
 const fileDraftKey = computed(() => draftKey.value || currentId.value)
 const controls = reactive(useComposerOptions(currentId, fileDraftKey, selectedAgentId, input))
-const dialog = ref<'models' | 'usage' | 'history' | null>(null)
+const dialog = ref<'models' | 'usage' | 'history' | 'pending-work' | null>(null)
 const headerTarget = ref<HTMLElement | null>(null)
 onMounted(() => { headerTarget.value = document.getElementById('chat-agent-target') })
 const home = computed(() => !currentId.value)
@@ -73,6 +77,32 @@ const sendModeKey = computed(() => auth.session?.user.id ? 'ea-chat-send-mode:' 
 const sendMode = ref<'enter' | 'modifier'>('enter')
 const draftFallback = new Map<string, string>()
 const active = computed(() => run.value !== null && isActive(run.value))
+const work = useChatWork(computed(() => draftScope.value ? JSON.stringify(draftScope.value) : ''), currentId, active)
+const { items: currentWork, error: currentWorkError } = work.current
+const { items: pendingWork, loading: pendingWorkLoading, error: pendingWorkError } = work.pending
+const selectedWorkId = computed(() => typeof route.query.work === 'string' ? route.query.work : '')
+const focusedWorkId = ref('')
+const retryingWorkId = ref('')
+const workEntries = computed(() => {
+  const messagesByRun = new Map<string, Message>()
+  for (const { message, priorRuns } of replyEntries.value) {
+    for (const previous of priorRuns) messagesByRun.set(previous.runId, message)
+    if (message.run_id) messagesByRun.set(message.run_id, message)
+  }
+  const byMessage = new Map<string, ChatWork[]>()
+  const byTask = new Map<string, Message>()
+  for (const task of currentWork.value) {
+    if (task.conversation_id !== currentId.value) continue
+    const message = messagesByRun.get(task.run_id) ?? messagesByRun.get(task.id)
+    if (!message) continue
+    const tasks = byMessage.get(message.id) ?? []
+    tasks.push(task)
+    byMessage.set(message.id, tasks)
+    byTask.set(task.id, message)
+  }
+  return { byMessage, byTask }
+})
+const selectedWorkMessage = computed(() => workEntries.value.byTask.get(selectedWorkId.value)?.id)
 const loadedTitle = ref('')
 const title = computed(() => conversations.value.find(item => item.id === currentId.value)?.title || loadedTitle.value || '新对话')
 const pendingQuestion = computed(() => {
@@ -300,6 +330,36 @@ function followUp(message: Message): void {
   if (!excerpt) return
   usePrompt('关于这条回答「' + excerpt.slice(0, limit) + (excerpt.length > limit ? '…' : '') + '」，我想追问：')
 }
+function hasWorkActionCard(task: ChatWork, message: Message): boolean {
+  return isWaitingForChatWorkCard(task.status) && task.run_id === message.run_id
+    && message.clarification?.status === 'pending' && message.clarification.id === pendingQuestion.value?.id
+}
+function focusWork(taskId: string): void {
+  const task = currentWork.value.find(item => item.id === taskId)
+  const message = workEntries.value.byTask.get(taskId)
+  if (!task || !message) return
+  const actionCard = hasWorkActionCard(task, message)
+  if (actionCard) newTopic.value = false
+  const progress = document.getElementById('work-progress-' + taskId)
+  const target = (actionCard && document.getElementById('work-action-' + message.id)) || progress
+  if (!target || !transcript.value?.contains(target)) return
+  if (target === progress && target.parentElement instanceof HTMLDetailsElement) target.parentElement.open = true
+  target.scrollIntoView?.({ block: 'nearest' })
+  target.focus({ preventScroll: true })
+  focusedWorkId.value = taskId
+}
+function openPendingWork(): void {
+  dialog.value = 'pending-work'
+  void work.pending.refresh()
+}
+async function selectPendingWork(task: ChatWork): Promise<void> {
+  dialog.value = null
+  if (task.conversation_id !== currentId.value) return
+  void work.current.refresh()
+  if (task.id !== selectedWorkId.value) return
+  await nextTick()
+  focusWork(task.id)
+}
 async function scrollToEnd(): Promise<void> {
   await nextTick()
   if (transcript.value && !sourceSelection.value) transcript.value.scrollTop = transcript.value.scrollHeight
@@ -330,6 +390,13 @@ function applySnapshot(snapshot: Snapshot): void {
     if (previousActive || submitting.value) void controls.refreshUsage()
   }
   void scrollToEnd()
+}
+async function restoreSubmittedRun(snapshot: Snapshot): Promise<void> {
+  // 历史加载已恢复最新正文及订阅，只在历史缺少本轮时使用提交回执。
+  const latest = messages.value.find(message => message.run_id && message.run_id === run.value?.id)
+  if (latest && latest.sequence >= snapshot.message.sequence) return
+  applySnapshot(snapshot)
+  if (isActive(snapshot.run)) await reconnect()
 }
 async function reconnect(): Promise<void> {
   if (!run.value || !active.value) return
@@ -462,12 +529,7 @@ async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
     if (currentId.value === id && draftKey.value === submissionKey && alive) {
       await loadConversation()
       if (!alive || currentId.value !== id || draftKey.value !== submissionKey) return
-      // 历史加载已经恢复最新正文及订阅，仅在历史缺少本轮时用提交回执恢复。
-      const latest = messages.value.find(message => message.run_id && message.run_id === run.value?.id)
-      if (!latest || latest.sequence < snapshot.message.sequence) {
-        applySnapshot(snapshot)
-        if (isActive(snapshot.run)) await reconnect()
-      }
+      await restoreSubmittedRun(snapshot)
       await refreshList()
     }
   } catch (value) {
@@ -503,6 +565,37 @@ function retry(): void {
     for (const item of previous.attachments ?? []) reuseFile(item, previous.conversation_id)
   }
 }
+async function retryWork(task: ChatWork): Promise<void> {
+  if (task.status !== 'retryable' || task.conversation_id !== currentId.value || active.value
+    || submitting.value || loading.value || stopping.value || switchingAgent.value || controls.compressing) return
+  const context = draftKey.value
+  let revisionForRetry = revision
+  const stillHere = () => alive && revision === revisionForRetry && draftKey.value === context
+    && currentId.value === task.conversation_id
+  submitting.value = true
+  retryingWorkId.value = task.id
+  error.value = ''
+  try {
+    const snapshot = await retryChatWork(task.id, task.run_id)
+    if (!stillHere()) return
+    const reload = loadConversation()
+    revisionForRetry = revision
+    await reload
+    if (stillHere()) await restoreSubmittedRun(snapshot)
+  } catch (value) {
+    if (!stillHere()) return
+    if (value instanceof ApiError && value.status === 409) {
+      const reload = loadConversation()
+      revisionForRetry = revision
+      await reload
+    }
+    if (stillHere()) showError(value)
+  } finally {
+    submitting.value = false
+    retryingWorkId.value = ''
+    if (stillHere()) work.refresh()
+  }
+}
 async function supplement(): Promise<void> {
   if (await stop()) await send()
 }
@@ -513,6 +606,13 @@ watch(sendModeKey, key => {
   catch { sendMode.value = 'enter' }
 }, { immediate: true })
 watch(currentId, loadConversation, { immediate: true })
+watch(() => run.value ? run.value.id + ':' + run.value.status : '', value => {
+  if (value) work.refresh()
+})
+watch([currentId, selectedWorkId], () => { focusedWorkId.value = '' }, { flush: 'sync' })
+watch([selectedWorkId, selectedWorkMessage, loading], ([id, messageId, busy]) => {
+  if (id && messageId && !busy && focusedWorkId.value !== id) focusWork(id)
+}, { flush: 'post' })
 watch(fileDraftKey, () => {
   mailDialogOpen.value = false
   browserPanelOpen.value = false
@@ -600,6 +700,15 @@ onBeforeUnmount(() => {
         </h1>
         <div class="chat__top-actions">
           <div ref="progressTarget" />
+          <button
+            type="button"
+            class="chat__pending"
+            aria-haspopup="dialog"
+            @click="openPendingWork"
+          >
+            待处理
+            <span v-if="pendingWork.length">{{ pendingWork.length }}</span>
+          </button>
         </div>
       </div>
       <div class="chat__stage">
@@ -668,8 +777,21 @@ onBeforeUnmount(() => {
               @follow-up="followUp(message)"
               @reuse-file="reuseFile($event, message.conversation_id); composer?.focus()"
             >
+              <template #work-progress>
+                <ChatWorkProgress
+                  v-for="task in workEntries.byMessage.get(message.id)"
+                  :key="task.id"
+                  :task="task"
+                  :selected="selectedWorkId === task.id"
+                  :has-action-card="hasWorkActionCard(task, message)"
+                  :retrying="retryingWorkId === task.id"
+                  :retry-disabled="loading || submitting || stopping || switchingAgent || active || controls.compressing"
+                  @locate="focusWork(task.id)"
+                  @retry="retryWork(task)"
+                />
+              </template>
               <template
-                v-if="retryable && run?.id === message.run_id"
+                v-if="retryable && run?.id === message.run_id && !workEntries.byMessage.has(message.id)"
                 #actions
               >
                 <button
@@ -707,6 +829,20 @@ onBeforeUnmount(() => {
               </ChatFileCard>
             </div>
           </article>
+          <p
+            v-if="currentWorkError"
+            class="chat__connection"
+            role="status"
+          >
+            任务进度暂不可用。
+            <button
+              class="chat__link"
+              type="button"
+              @click="work.current.refresh()"
+            >
+              重新读取任务进度
+            </button>
+          </p>
         </div>
         <CapabilityDrawer
           :agent="currentAgent"
@@ -960,6 +1096,15 @@ onBeforeUnmount(() => {
         </p>
       </section>
     </section>
+    <ChatPendingWork
+      v-if="dialog === 'pending-work'"
+      :tasks="pendingWork"
+      :loading="pendingWorkLoading"
+      :error="pendingWorkError"
+      @close="dialog = null"
+      @refresh="work.pending.refresh()"
+      @select="selectPendingWork"
+    />
     <ChatDialog
       v-if="dialog === 'history'"
       title="历史对话"
@@ -1129,7 +1274,20 @@ onBeforeUnmount(() => {
   &:not(&--home), &__workspace { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
   &__top { display: flex; align-items: center; gap: 12px; justify-content: space-between; padding: 18px 0 8px; }
   &__top h1 { min-width: 0; overflow-wrap: anywhere; font-size: 16px; }
-  &__top-actions { display: flex; align-items: center; margin-inline-start: auto; }
+  &__top-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px 8px; margin-inline-start: auto; }
+  &__pending {
+    @include secondary-action;
+    gap: 6px;
+    flex: none;
+    padding-inline: 9px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  &__pending span { padding: 0 5px; border-radius: 6px; background: $selection; font-variant-numeric: tabular-nums; }
+  &__pending:focus-visible, &__message :deep([id^='work-action-']:focus) {
+    outline: 2px solid $green;
+    outline-offset: 2px;
+  }
   &__stage { flex: 1; display: flex; min-height: 0; min-width: 0; }
   &__transcript { overflow-y: auto; overscroll-behavior-y: contain; flex: 1; min-width: 0; scrollbar-width: thin; padding: 4px 3px 24px; }
   &__welcome { padding-top: clamp(44px, 8.6vh, 87px); }
