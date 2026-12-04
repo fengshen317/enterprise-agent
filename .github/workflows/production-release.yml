@@ -43,10 +43,15 @@ jobs:
           set -euo pipefail
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           release_dir="$RUNNER_TEMP/release"
-          mkdir -p "$release_dir/deploy"
+          mkdir -p "$release_dir/deploy/production"
           cp compose.yaml compose.funnel.yaml compose.report.yaml compose.release.yaml compose.browser.yaml "$release_dir/"
           cp deploy/init-service-passwords.py "$release_dir/deploy/"
           cp -R deploy/ragflow "$release_dir/deploy/"
+          cp deploy/production/{receiver.sh,base-fingerprint.sh,windows-update.cmd} "$release_dir/deploy/production/"
+          seccomp="$release_dir/deploy/production/seccomp-playwright-1.60.0.json"
+          curl --fail --silent --show-error --retry 3 --max-time 30 \
+            'https://raw.githubusercontent.com/microsoft/playwright/v1.60.0/utils/docker/seccomp_profile.json' -o "$seccomp"
+          printf '%s  %s\n' cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849 "$seccomp" | sha256sum --check
           printf '%s\n' "$GITHUB_SHA" > "$release_dir/source-revision"
 
           for service in api web browser-runner; do
@@ -66,7 +71,7 @@ jobs:
             key="${service^^}"
             printf 'EA_RELEASE_%s_IMAGE=%s@%s\n' "${key//-/_}" "$image" "$digest" >> "$release_dir/release.env"
           done
-          bash deploy/production/base-fingerprint.sh > "$release_dir/deployment-base"
+          bash deploy/production/base-fingerprint.sh --with-browser > "$release_dir/deployment-base"
           tar -czf "$RUNNER_TEMP/production-release.tar.gz" -C "$release_dir" .
 
       - name: 保存发布包
@@ -108,6 +113,7 @@ jobs:
           release_dir="$RUNNER_TEMP/release"
           mkdir -p "$release_dir"
           tar -xzf "$RUNNER_TEMP/release-download/production-release.tar.gz" -C "$release_dir"
+          bash deploy/tests/browser-release-protocol.sh
           bash deploy/tests/release-rehearsal.sh "$release_dir"
 
   deploy:
@@ -159,6 +165,8 @@ jobs:
           base="$(cat "$release_dir/deployment-base")"
           api="$(sed -n 's/^EA_RELEASE_API_IMAGE=//p' "$release_dir/release.env")"
           web="$(sed -n 's/^EA_RELEASE_WEB_IMAGE=//p' "$release_dir/release.env")"
+          browser="$(sed -n 's/^EA_RELEASE_BROWSER_RUNNER_IMAGE=//p' "$release_dir/release.env")"
+          [[ "$browser" =~ @sha256:[a-f0-9]{64}$ ]]
           umask 077
           ssh_dir="$(mktemp -d)"
           printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$ssh_dir/key"
@@ -167,10 +175,14 @@ jobs:
             -o ServerAliveInterval=10 -o ServerAliveCountMax=6
             -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519
             -o "UserKnownHostsFile=$ssh_dir/known_hosts" -i "$ssh_dir/key" -l "$SSH_USER")
-          printf '%s\n' EA-VERIFY-1 | ssh "${ssh_args[@]}" "$SSH_HOST" verify
           if [[ "$AUTODEPLOY" != true ]]; then
+            printf '%s\n' EA-VERIFY-1 | ssh "${ssh_args[@]}" "$SSH_HOST" verify
             echo "生产接收端已通过只读检查，等待启用自动部署。"
             exit 0
           fi
-          printf '%s\n' EA-DEPLOY-1 "$GITHUB_SHA" "$base" "$api" "$web" \
+          if ! printf '%s\n' EA-VERIFY-2 | ssh "${ssh_args[@]}" "$SSH_HOST" verify; then
+            echo '::error::生产部署需要支持云端运行器的接收器和主机配置。请按发布文档完成首次配置。'
+            exit 1
+          fi
+          printf '%s\n' EA-DEPLOY-2 "$GITHUB_SHA" "$base" "$api" "$web" "$browser" \
             | ssh "${ssh_args[@]}" "$SSH_HOST" deploy

@@ -5,11 +5,19 @@ export MSYS_NO_PATHCONV=1
 
 state="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd -- "${EA_DEPLOY_ROOT:-/d/project/enterprise-agent}"
+browser_mode=0
 docker_engine() {
   "${EA_DOCKER_BIN:-docker.exe}" --context desktop-linux "$@"
 }
 compose() {
   docker_engine compose -p enterprise-agent -f compose.yaml -f compose.funnel.yaml "$@"
+}
+release_compose() {
+  if (( browser_mode )); then
+    compose --env-file .env --env-file "$(native_path "$state/browser.env")" -f compose.browser.yaml "$@"
+  else
+    compose "$@"
+  fi
 }
 sql() {
   compose exec -T db sh -ec 'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
@@ -33,13 +41,52 @@ health() {
 }
 container_image() {
   local id
-  id="$(compose ps -q "$1" | tr -d '\r')" || return
+  id="$(release_compose ps -q "$1" | tr -d '\r')" || return
   [[ "$id" =~ ^[a-f0-9]+$ ]] || return 1
   docker_engine inspect --format "$2" "$id" | tr -d '\r'
 }
 write_override() {
-  local api="$1" web="$2"
+  local api="$1" web="$2" runner="${3:-}"
   printf 'services:\n  api:\n    build: !reset null\n    image: "%s"\n  ragflow-init:\n    build: !reset null\n    image: "%s"\n  web:\n    build: !reset null\n    image: "%s"\n' "$api" "$api" "$web"
+  if [[ -n "$runner" ]]; then
+    printf '  browser-runner:\n    build: !reset null\n    image: "%s"\n' "$runner"
+  fi
+}
+browser_health() {
+  # 用不存在的会话验证 API 到运行器的私网和令牌，全程无需访问业务网站。
+  release_compose exec -T api python - <<'PY'
+from uuid import uuid4
+
+import httpx
+from cryptography.fernet import Fernet
+
+from app.core.config import Settings
+
+settings = Settings()
+assert settings.browser_pilot_enabled
+Fernet(settings.browser_state_key.get_secret_value().encode())
+response = httpx.get(
+    f"{settings.browser_runner_url.rstrip('/')}/sessions/{uuid4()}/frame",
+    headers={"Authorization": f"Bearer {settings.browser_runner_token.get_secret_value()}"},
+    timeout=5,
+    trust_env=False,
+)
+assert response.status_code == 404 and response.json().get("code") == "session_gone"
+PY
+}
+browser_smoke() {
+  release_compose exec -T browser-runner python - <<'PY'
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch(chromium_sandbox=True, timeout=10_000)
+    try:
+        page = browser.new_page()
+        page.set_content("<title>browser release check</title>")
+        assert page.title() == "browser release check"
+    finally:
+        browser.close()
+PY
 }
 backup() {
   local output="$1"
@@ -64,21 +111,48 @@ SQL
 }
 
 IFS= read -r protocol
-if [[ "$protocol" == EA-VERIFY-1 ]]; then
+case "$protocol" in
+  EA-VERIFY-2|EA-DEPLOY-2)
+    browser_mode=1
+    if [[ ! -s "$state/browser.env" || ! -s compose.browser.yaml ]] \
+      || ! release_compose config --quiet >/dev/null 2>&1; then
+      printf 'STOP: install the browser Compose file and provision the protected browser.env on the deployment host.\n'
+      exit 65
+    fi
+    ;;
+  EA-DEPLOY-1)
+    if [[ -e "$state/browser.env" ]]; then
+      printf 'STOP: browser deployment is configured and requires EA-DEPLOY-2.\n'
+      exit 65
+    fi
+    ;;
+  EA-VERIFY-1) ;;
+  *) exit 64 ;;
+esac
+if [[ "$protocol" == EA-VERIFY-1 || "$protocol" == EA-VERIFY-2 ]]; then
   origin="$(compose port web 8080 | tr -d '\r')"
   [[ "$origin" =~ ^127\.0\.0\.1:[0-9]+$ ]]
   health
   printf 'PASS: production receiver, Docker and HTTP readiness.\n'
+  if (( browser_mode )); then
+    printf 'PASS: production receiver supports browser deployment protocol 2.\n'
+  fi
   exit 0
 fi
-[[ "$protocol" == EA-DEPLOY-1 ]] || exit 64
 IFS= read -r commit
 IFS= read -r base
 IFS= read -r api
 IFS= read -r web
+browser=
+fingerprint_args=()
 [[ "$commit" =~ ^[a-f0-9]{40}$ && "$base" =~ ^[a-f0-9]{64}$ ]] || exit 64
 registry='ghcr.io/fengshen317/enterprise-agent-release-test'
 [[ "$api" =~ ^"$registry"-api@sha256:[a-f0-9]{64}$ && "$web" =~ ^"$registry"-web@sha256:[a-f0-9]{64}$ ]] || exit 64
+if (( browser_mode )); then
+  IFS= read -r browser
+  [[ "$browser" =~ ^"$registry"-browser-runner@sha256:[a-f0-9]{64}$ ]] || exit 64
+  fingerprint_args+=(--with-browser)
+fi
 
 head="$(current_main)"
 [[ "$head" =~ ^[a-f0-9]{40}$ ]]
@@ -86,7 +160,7 @@ if [[ "$head" != "$commit" ]]; then
   printf 'SKIP: main has advanced, deploy its latest commit instead.\n'
   exit 0
 fi
-if [[ "$(bash "$state/base-fingerprint.sh")" != "$base" ]]; then
+if [[ "$(bash "$state/base-fingerprint.sh" "${fingerprint_args[@]}")" != "$base" ]]; then
   printf 'STOP: installed Compose or infrastructure files differ from this release. Review the deployment configuration first.\n'
   exit 65
 fi
@@ -102,7 +176,20 @@ fi
 phase=prepare
 maintenance=0
 work=
+old_browser=
+rollback_services=(api web)
 exec 3>&1
+restore_release() {
+  if [[ -n "$old_browser" ]]; then
+    release_compose -f "$rollback_file" up -d --no-deps --no-build --pull never \
+      --wait --wait-timeout 150 "${rollback_services[@]}" && browser_health
+  else
+    if (( browser_mode )); then
+      release_compose -f "$next_file" stop browser-runner || return
+    fi
+    compose -f "$rollback_file" up -d --no-deps --no-build --pull never --wait --wait-timeout 150 api web
+  fi
+}
 finish() {
   local result=$? revision
   trap - EXIT
@@ -111,13 +198,16 @@ finish() {
     printf 'FAIL: %s. Evidence remains in the deployment host operations directory.\n' "$phase" >&3
   fi
   if (( result != 0 && maintenance )); then
-    compose -f "$next_file" stop web api
+    release_compose -f "$next_file" stop web api
     revision="$(printf 'SELECT version_num FROM alembic_version;\n' | sql | tr -d '\r')"
     if [[ "$revision" == "$old_revision" ]] \
-      && compose -f "$rollback_file" up -d --no-deps --no-build --pull never --wait --wait-timeout 150 api web \
-      && health; then
-      printf 'ROLLBACK OK: previous API and Web are serving on the original schema.\n' >&3
+      && restore_release && health; then
+      printf '%s\n' "$rollback_file" > "$state/current-compose-override"
+      printf 'ROLLBACK OK: previous services are serving on the original schema.\n' >&3
     else
+      if (( browser_mode )); then
+        release_compose -f "$next_file" stop browser-runner
+      fi
       printf '%s\n' "$work" > "$state/recovery-required"
       printf 'RECOVERY REQUIRED: backups and old images are preserved for recovery.\n' >&3
     fi
@@ -141,7 +231,21 @@ origin="$(compose port web 8080 | tr -d '\r')"
 health
 old_api="$(container_image api '{{.Image}}')"
 old_web="$(container_image web '{{.Image}}')"
-if [[ "$(container_image api '{{.Config.Image}}')" == "$api" && "$(container_image web '{{.Config.Image}}')" == "$web" ]]; then
+images=("$api" "$web")
+matching_browser=1
+if (( browser_mode )); then
+  images+=("$browser")
+  if [[ -n "$(release_compose ps -q browser-runner | tr -d '\r')" ]]; then
+    old_browser="$(container_image browser-runner '{{.Image}}')"
+    rollback_services=(browser-runner api web)
+  fi
+  if [[ -z "$old_browser" ]] || [[ "$(container_image browser-runner '{{.Config.Image}}')" != "$browser" ]] \
+    || ! browser_health; then
+    matching_browser=0
+  fi
+fi
+if (( matching_browser )) \
+  && [[ "$(container_image api '{{.Config.Image}}')" == "$api" && "$(container_image web '{{.Config.Image}}')" == "$web" ]]; then
   printf 'PASS: the requested images are already running and healthy.\n' >&3
   exit 0
 fi
@@ -154,7 +258,7 @@ mkdir "$work/anonymous-docker"
 printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$work/anonymous-docker/config.json"
 anonymous_config="$(native_path "$work/anonymous-docker")"
 
-for image in "$api" "$web"; do
+for image in "${images[@]}"; do
   phase=pull
   env -u DOCKER_CONTEXT -u DOCKER_HOST -u DOCKER_AUTH_CONFIG "${EA_DOCKER_BIN:-docker.exe}" \
     --config "$anonymous_config" --host "$desktop_endpoint" image pull --platform linux/amd64 "$image"
@@ -170,12 +274,22 @@ docker_engine run --rm --pull never --network none --entrypoint alembic "$api" h
 suffix="$(basename -- "$work" | tr '[:upper:]' '[:lower:]')"
 docker_engine image tag "$old_api" "ea-prod-rollback-api:$suffix"
 docker_engine image tag "$old_web" "ea-prod-rollback-web:$suffix"
-write_override "$api" "$web" > "$work/compose.release-selected.yaml"
-write_override "ea-prod-rollback-api:$suffix" "ea-prod-rollback-web:$suffix" > "$work/compose.release-rollback.yaml"
+rollback_browser=
+if [[ -n "$old_browser" ]]; then
+  rollback_browser="ea-prod-rollback-browser:$suffix"
+  docker_engine image tag "$old_browser" "$rollback_browser"
+fi
+write_override "$api" "$web" "$browser" > "$work/compose.release-selected.yaml"
+write_override "ea-prod-rollback-api:$suffix" "ea-prod-rollback-web:$suffix" "$rollback_browser" \
+  > "$work/compose.release-rollback.yaml"
 next_file="$(native_path "$work/compose.release-selected.yaml")"
 rollback_file="$(native_path "$work/compose.release-rollback.yaml")"
-compose -f "$next_file" config --quiet
-compose -f "$rollback_file" config --quiet
+release_compose -f "$next_file" config --quiet
+if [[ -n "$old_browser" ]]; then
+  release_compose -f "$rollback_file" config --quiet
+else
+  compose -f "$rollback_file" config --quiet
+fi
 
 phase=backup
 backup "$work/postgres-before-switch.dump"
@@ -199,24 +313,37 @@ fi
 
 phase=stop_ingress_and_api
 maintenance=1
-compose stop -t 30 web api
+release_compose stop -t 30 web api
 phase=maintenance_backup
 cutoff="$(printf 'SELECT extract(epoch from clock_timestamp())::numeric(20,6);\n' | sql | tr -d '\r')"
 [[ "$cutoff" =~ ^[0-9]+\.[0-9]{6}$ ]]
 snapshot > "$work/data-before.txt"
 backup "$work/postgres-at-cutover.dump"
 printf 'PASS: maintenance-window PostgreSQL backup is fully readable.\n' >&3
+if (( browser_mode )); then
+  phase=start_browser
+  release_compose -f "$next_file" up -d --no-deps --no-build --pull never --wait --wait-timeout 150 browser-runner
+  browser_smoke
+fi
 phase=start_api
-compose -f "$next_file" up -d --no-deps --no-build --pull never --wait --wait-timeout 150 api
+release_compose -f "$next_file" up -d --no-deps --no-build --pull never --wait --wait-timeout 150 api
 [[ "$(printf 'SELECT version_num FROM alembic_version;\n' | sql | tr -d '\r')" == "$new_revision" ]]
 phase=check_data
 snapshot > "$work/data-after.txt"
 cmp "$work/data-before.txt" "$work/data-after.txt"
+if (( browser_mode )); then
+  phase=check_browser
+  browser_health
+  [[ "$(container_image browser-runner '{{.Config.Image}}')" == "$browser" ]]
+fi
 phase=start_web
-compose -f "$next_file" up -d --no-deps --no-build --pull never --wait --wait-timeout 150 web
+release_compose -f "$next_file" up -d --no-deps --no-build --pull never --wait --wait-timeout 150 web
 health
 [[ "$(container_image api '{{.Config.Image}}')" == "$api" ]]
 [[ "$(container_image web '{{.Config.Image}}')" == "$web" ]]
 printf '%s\n' "$next_file" > "$state/current-compose-override"
 maintenance=0
+if (( browser_mode )); then
+  printf 'PASS: production browser runner and API connection verified at %s.\n' "$commit" >&3
+fi
 printf 'PASS: production API, Web and existing data verified at %s.\n' "$commit" >&3

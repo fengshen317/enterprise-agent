@@ -210,13 +210,15 @@ docker compose logs --tail=100 api web db
 
 ### `main` 自动发布和部署
 
-GitHub Actions 从 `main` 构建 API 和 Web 镜像，推送到已验收的 GHCR 镜像包，并生成包含源码提交、镜像摘要和 Compose 基线的发布包。独立 Runner 拉取实际发布镜像，演练 PostgreSQL 升级、页面与 API 就绪检查，以及从备份恢复旧版。通过后，GitHub 托管 Runner 通过 Tailscale OIDC 和固定命令的 OpenSSH 密钥访问 Windows 部署机。
+GitHub Actions 从 `main` 构建 API、Web 和云端浏览器运行器镜像，推送到 GHCR，并生成包含源码提交、三个镜像摘要和 Compose 基线的发布包。独立 Runner 拉取同版本镜像，演练 PostgreSQL 升级、页面与 API 就绪检查、云端 Chromium 沙箱、API 到运行器鉴权，以及从备份恢复旧版。通过后，GitHub 托管 Runner 通过 Tailscale OIDC 和固定命令的 OpenSSH 密钥访问 Windows 部署机。
 
-生产环境 `deploy-production` 只允许 `main`，部署开关 `EA_PRODUCTION_AUTODEPLOY_ENABLED` 设为 `true` 后才会执行更新。部署节点只需 TCP 22，仓库凭据使用环境 Secret 保存，主机指纹按已确认值校验。部署机应以管理员身份安装 `deploy/production` 中的固定接收脚本，部署 SSH 密钥指向 `windows-entry.cmd`，具体安装由运维人员执行。升级已安装的接收脚本时，在管理员 CMD 里运行与新版 receiver.sh 同目录的 windows-update.cmd。接收脚本和备份写入部署机受管理员与系统账号保护的 `C:\ProgramData\ssh\enterprise-agent-auto`。
+生产环境 `deploy-production` 只允许 `main`，部署开关 `EA_PRODUCTION_AUTODEPLOY_ENABLED` 设为 `true` 后才会执行更新。部署节点只需 TCP 22，仓库凭据使用环境 Secret 保存，主机指纹按已确认值校验。部署机应以管理员身份安装 `deploy/production` 中的固定接收脚本，部署 SSH 密钥指向 `windows-entry.cmd`。接收脚本和备份写入部署机受管理员与系统账号保护的 `C:\ProgramData\ssh\enterprise-agent-auto`。
 
-每次更新前，部署机核对 `main` 当前提交、基础 Compose 文件、镜像摘要及构建提交。Compose 基线会统一换行和 SHA-256 输出格式，供 Linux Runner 与 Git for Windows 比对。为适配非交互式 SSH，公开 GHCR 镜像使用本次部署独立的 Docker 客户端配置匿名拉取，仍连接现有 Docker Desktop Linux 引擎。镜像下载、在线备份和空闲检查完成后暂停 Web 和 API，再确认维护窗口备份可读。先启动 API 并核对数据和数据库迁移版本，再启动 Web 验证入口。基础服务和数据卷沿用现有部署。一旦基础 Compose 或 RAGFlow 配置发生变更，应先安排对应配置更新，再执行发布。仅文档提交不会触发应用发布。
+首次启用联合发布时，从同一发布包将 `compose.browser.yaml` 放入生产项目根目录。在受保护的接收器目录中保留包内 seccomp 配置和 `browser.env`，并在管理员 CMD 中运行包内的 `deploy\production\windows-update.cmd`，同步升级接收器及指纹脚本。`browser.env` 使用 Compose 环境文件格式，包含 `EA_BROWSER_ALLOWED_ORIGIN`、`EA_BROWSER_RUNNER_TOKEN`、`EA_BROWSER_STATE_KEY`、`EA_BROWSER_SECCOMP_PROFILE` 与需要的目标站点登录配置。密钥在生产机生成和保存，镜像摘要由每次工作流下发。缺少升级或配置时，预检失败，现有服务继续运行。首次配置完成后，对 `main` 重跑对应工作流即可。
 
-GitHub 串行运行发布，部署机另持有更新锁。若部署机离线，可在上线后对 `main` 手动触发工作流。新版失败时，数据库仍在旧迁移版本则自动恢复旧镜像和入口；数据库版本变化或回退失败时，入口保持维护状态，保留旧镜像、备份及本地日志，等待恢复检查。Windows 部署机的 `current-compose-override` 记录当前发布的 Compose 覆盖文件，手动重建服务时需要追加该文件。
+每次更新前，部署机核对 `main` 当前提交、包含浏览器覆盖的 Compose 基线、三个镜像摘要及构建提交。Compose 基线会统一换行和 SHA-256 输出格式，供 Linux Runner 与 Git for Windows 比对。公开 GHCR 镜像使用本次部署独立的 Docker 客户端配置匿名拉取，仍连接现有 Docker Desktop Linux 引擎。镜像下载、在线备份和空闲检查完成后暂停 Web 和 API，再确认维护窗口备份可读。先启动浏览器运行器并检查 Chromium 沙箱，再启动 API 并核对私网鉴权、数据和数据库迁移版本，最后启动 Web 验证入口。基础服务和数据卷沿用现有部署。一旦基础 Compose、浏览器 Compose 或 RAGFlow 配置发生变更，应先安排对应配置更新，再执行发布。仅文档提交不会触发应用发布。
+
+GitHub 串行运行发布，部署机另持有更新锁。若部署机离线，可在上线后对 `main` 手动触发工作流。新版失败时，数据库仍在旧迁移版本则自动恢复旧镜像和入口。首次启用失败时，停止新运行器并恢复原来的 API 和 Web。数据库版本变化或回退失败时，入口保持维护状态，保留旧镜像、备份及本地日志，等待恢复检查。Windows 部署机的 `current-compose-override` 记录当前发布的 Compose 覆盖文件。手动重建启用云端浏览器的服务时，应同时加载 `compose.browser.yaml`、生产项目 `.env`、受保护的 `browser.env` 和当前的镜像覆盖文件。
 
 ### 启动排障
 
