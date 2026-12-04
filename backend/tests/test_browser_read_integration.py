@@ -63,6 +63,10 @@ async def test_browser_read_isolates_paired_devices_and_cloud_accounts(monkeypat
             })
         if path.endswith("/state"):
             return httpx.Response(200, json={"storage_state": {"cookies": [{"value": "pilot-private"}]}})
+        if path.endswith("/frame"):
+            return httpx.Response(200, content=b"frame", headers={
+                "Content-Type": "image/jpeg", "X-Sequence-Browser-Login": "waiting",
+            })
         return httpx.Response(200, json={"title": "定时任务"})
 
     monkeypatch.setattr(BrowserReadService, "_runner", worker)
@@ -111,6 +115,10 @@ async def test_browser_read_isolates_paired_devices_and_cloud_accounts(monkeypat
                 started = await a.post("/api/browser/cloud", json=opts)
                 assert started.status_code == 200
                 path = f"/api/browser/cloud/{started.json()['id']}"
+                frame = await a.get(f"{path}/frame")
+                assert frame.status_code == 200 and frame.content == b"frame"
+                assert frame.headers["x-sequence-browser-login"] == "waiting"
+                assert frame.headers["cache-control"] == "no-store"
                 assert (await b.get(f"{path}/frame")).status_code == 404
                 assert (await b.post(f"{path}/read")).status_code == 404
                 read = await a.post(f"{path}/read")

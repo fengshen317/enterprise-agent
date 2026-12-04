@@ -52,6 +52,7 @@ it('云端坐标操作失败时清除尚未发送的输入', async () => {
   finishClick(false)
   await flushPromises()
   expect(sendInput).toHaveBeenCalledTimes(1)
+  expect(wrapper.get('[role="status"]').text()).toContain('远程输入未确认')
   wrapper.unmount()
 })
 
@@ -67,7 +68,22 @@ it('输入法选字时只发送最终提交的文字', async () => {
   capture.element.value = '验证'
   capture.element.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '验证' }))
   capture.element.dispatchEvent(new InputEvent('input', { bubbles: true, data: '验证' }))
-  await flushPromises()
-  expect(sendInput).toHaveBeenCalledExactlyOnceWith({ kind: 'text', text: '验证' })
+  await vi.waitFor(() => expect(sendInput).toHaveBeenCalledExactlyOnceWith({ kind: 'text', text: '验证' }))
+  wrapper.unmount()
+})
+
+it('合并连续文字输入并在回执后提示正在刷新画面', async () => {
+  const sendInput = vi.fn<(input: CloudBrowserInput) => Promise<boolean>>().mockResolvedValue(true)
+  const wrapper = mount(CloudBrowserControl, {
+    props: { frame: 'blob:frame', previewError: '', disabled: false, sendInput },
+  })
+  await wrapper.get('textarea').setValue('ab')
+  await wrapper.get('textarea').setValue('cd')
+  expect(sendInput).not.toHaveBeenCalled()
+  expect(wrapper.get('[role="status"]').text()).toContain('正在发送')
+  await vi.waitFor(() => expect(sendInput).toHaveBeenCalledExactlyOnceWith({ kind: 'text', text: 'abcd' }))
+  expect(wrapper.get('[role="status"]').text()).toContain('已送达')
+  await wrapper.setProps({ frame: 'blob:updated' })
+  expect(wrapper.find('[role="status"]').exists()).toBe(false)
   wrapper.unmount()
 })

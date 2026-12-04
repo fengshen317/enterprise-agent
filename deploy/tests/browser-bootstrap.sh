@@ -56,5 +56,11 @@ cmp "$host/compose.browser.yaml" "$release/compose.browser.yaml"
 original="$(sha256sum "$state/browser.env")"
 bash "$setup" daily-report </dev/null > "$work/result"
 [[ "$(sha256sum "$state/browser.env")" == "$original" && "$(cat "$MOCK_LOG")" == generated ]]
+bash "$setup" daily-report /ahyh/login </dev/null > "$work/result"
+grep -Fqx 'EA_BROWSER_LOGIN_PATH=/ahyh/login' "$state/browser.env"
+[[ "$(grep -c '^EA_BROWSER_LOGIN_PATH=' "$state/browser.env")" == 1 ]]
+grep -Fqx 'EA_BROWSER_RUNNER_TOKEN=bootstrap-test-token' "$state/browser.env"
+grep -Fqx 'EA_BROWSER_STATE_KEY=bootstrap-test-key' "$state/browser.env"
+[[ "$(cat "$MOCK_LOG")" == generated ]]
 [[ ! -s "$host/.env" && ! -e "$state/deploy.lock" ]]
 printf 'PASS: 首次配置、失败重试和令牌保留通过。\n'

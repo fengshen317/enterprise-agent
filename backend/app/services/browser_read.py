@@ -378,14 +378,15 @@ class BrowserReadService:
         async with self.factory() as db:
             return self._cloud_view(await self._cloud(db, scope, identifier))
 
-    async def frame(self, scope: ResourceScope, identifier: UUID) -> bytes:
+    async def frame(self, scope: ResourceScope, identifier: UUID) -> tuple[bytes, str | None]:
         """每次请求画面都要经过当前用户身份和会话归属校验。"""
         async with self.factory() as db:
             await self._cloud(db, scope, identifier)
         response = await self._runner("GET", f"/sessions/{identifier}/frame")
         if response.headers.get("content-type", "").split(";")[0] != "image/jpeg":
             raise ApplicationError("BROWSER_RUNNER_RESPONSE", "云浏览器画面格式异常", 502)
-        return response.content
+        login_state = response.headers.get("X-Sequence-Browser-Login")
+        return response.content, login_state if login_state in {"waiting", "changed"} else None
 
     async def cloud_input(
         self, scope: ResourceScope, identifier: UUID, action: BrowserInput

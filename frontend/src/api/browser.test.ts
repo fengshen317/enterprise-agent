@@ -44,14 +44,17 @@ it('浏览器任务请求编码编号，并校验执行状态与设备数据', a
 
 it('云端画面使用当前登录和工作空间范围，直接读取 JPEG 并禁止缓存', async () => {
   const fetch = vi.fn()
-    .mockResolvedValueOnce(new Response(new Uint8Array([255, 216, 255, 217]), { headers: { 'Content-Type': 'image/jpeg' } }))
+    .mockResolvedValueOnce(new Response(new Uint8Array([255, 216, 255, 217]), {
+      headers: { 'Content-Type': 'image/jpeg', 'X-Sequence-Browser-Login': 'waiting' },
+    }))
     .mockResolvedValueOnce(new Response('<html>登录</html>', { headers: { 'Content-Type': 'text/html' } }))
   vi.stubGlobal('fetch', fetch)
   setSecurityContext('csrf-test', 'workspace-test')
   const controller = new AbortController()
   const frame = await getCloudBrowserFrame('cloud/id', controller.signal)
-  expect(frame.type).toBe('image/jpeg')
-  expect(frame.size).toBe(4)
+  expect(frame.blob.type).toBe('image/jpeg')
+  expect(frame.blob.size).toBe(4)
+  expect(frame.loginState).toBe('waiting')
   expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/api\/browser\/cloud\/cloud%2Fid\/frame$/), expect.objectContaining({
     credentials: 'include',
     cache: 'no-store',

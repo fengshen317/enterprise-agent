@@ -50,6 +50,10 @@ function mountCard() {
 }
 
 beforeEach(() => {
+  vi.stubGlobal('URL', Object.assign(class extends URL {}, {
+    createObjectURL: vi.fn(() => 'blob:test-frame'),
+    revokeObjectURL: vi.fn(),
+  }))
   vi.mocked(getBrowserTask).mockReset().mockResolvedValue(waiting)
   vi.mocked(retryLocalBrowserTask).mockReset().mockResolvedValue(waiting)
   vi.mocked(executeBrowserTask).mockReset()
@@ -59,6 +63,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
   vi.useRealTimers()
 })
@@ -232,7 +237,7 @@ it('自动检查登录期间点击画面，检查结束后向原会话发送一�
   }
   vi.mocked(getBrowserTask).mockResolvedValue(locked)
   vi.mocked(getCloudBrowserSession).mockResolvedValue(active)
-  vi.mocked(getCloudBrowserFrame).mockResolvedValue(new Blob())
+  vi.mocked(getCloudBrowserFrame).mockResolvedValue({ blob: new Blob(), loginState: null })
   vi.mocked(sendCloudBrowserInput).mockResolvedValue(active)
   let finishCheck: (value: BrowserTask) => void = () => { throw new Error('登录检查尚未启动') }
   vi.mocked(executeBrowserTask).mockImplementation(() => new Promise(resolve => { finishCheck = resolve }))
@@ -250,5 +255,33 @@ it('自动检查登录期间点击画面，检查结束后向原会话发送一�
   await forwarded
   await flushPromises()
   expect(sendCloudBrowserInput).toHaveBeenCalledExactlyOnceWith(active.id, click)
+  wrapper.unmount()
+})
+
+it('画面仍是登录页时不执行后台登录检查，返回业务页后立即继续原任务', async () => {
+  vi.useFakeTimers()
+  const active = { id: 'cloud-session', status: 'active' } as CloudBrowserSession
+  const locked: BrowserTask = {
+    ...waiting, mode: 'cloud', status: 'waiting_cloud', cloud_session_id: active.id, blocker: 'login_required',
+  }
+  vi.mocked(getBrowserTask).mockResolvedValue(locked)
+  vi.mocked(getCloudBrowserSession).mockResolvedValue(active)
+  vi.mocked(getCloudBrowserFrame).mockResolvedValue({ blob: new Blob(), loginState: 'waiting' })
+  vi.mocked(sendCloudBrowserInput).mockResolvedValue(active)
+  vi.mocked(executeBrowserTask).mockResolvedValue({ ...locked, status: 'completed', blocker: undefined })
+  const wrapper = mountCard()
+  await flushPromises()
+  await vi.advanceTimersByTimeAsync(6_000)
+  expect(executeBrowserTask).not.toHaveBeenCalled()
+
+  const frameCount = vi.mocked(getCloudBrowserFrame).mock.calls.length
+  vi.mocked(getCloudBrowserFrame).mockResolvedValue({ blob: new Blob(), loginState: 'changed' })
+  const click = { kind: 'click', x: 0.5, y: 0.5 } as const
+  await wrapper.getComponent(CloudBrowserControl).props('sendInput')(click)
+  await flushPromises()
+  expect(sendCloudBrowserInput).toHaveBeenCalledExactlyOnceWith(active.id, click)
+  expect(vi.mocked(getCloudBrowserFrame).mock.calls.length).toBeGreaterThan(frameCount)
+  expect(executeBrowserTask).toHaveBeenCalledExactlyOnceWith(taskId, true)
+  expect(wrapper.emitted('answer')).toHaveLength(1)
   wrapper.unmount()
 })

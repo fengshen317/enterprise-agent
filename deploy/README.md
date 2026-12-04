@@ -218,6 +218,8 @@ GitHub Actions 从 `main` 构建 API、Web 和云端浏览器运行器镜像，�
 
 初始化脚本核对生产 Compose 基线，安装浏览器覆盖，升级接收器及指纹脚本，并在受保护的接收器目录中保存 seccomp 配置和 `browser.env`。密钥由现有 API 容器生成，重复执行保留已有密钥。需要自定义登录页、账号标记或只读 POST 路径时，在部署机的 `browser.env` 中维护。镜像摘要由每次工作流下发。缺少升级或配置时，预检失败，现有服务继续运行。
 
+日报站点有不同的登录接口前缀。已核实目标站点使用 `/ahyh/login` 时，运行 `deploy\production\setup-cloud-release.cmd daily-report /ahyh/login`。对已启用的部署，显式路径只更新 `browser.env` 的登录接口；已有密钥、站点来源和登录页配置仍保留。发布包含此改动的新版本时，工作流重建运行器并加载新路径。运行器继续只放行所配置的同源登录提交。
+
 每次更新前，部署机核对 `main` 当前提交、包含浏览器覆盖的 Compose 基线、三个镜像摘要及构建提交。Compose 基线会统一换行和 SHA-256 输出格式，供 Linux Runner 与 Git for Windows 比对。公开 GHCR 镜像使用本次部署独立的 Docker 客户端配置匿名拉取，仍连接现有 Docker Desktop Linux 引擎。镜像下载、在线备份和空闲检查完成后暂停 Web 和 API，再确认维护窗口备份可读。先启动浏览器运行器并检查 Chromium 沙箱，再启动 API 并核对私网鉴权、数据和数据库迁移版本，最后启动 Web 验证入口。基础服务和数据卷沿用现有部署。一旦基础 Compose、浏览器 Compose 或 RAGFlow 配置发生变更，应先安排对应配置更新，再执行发布。仅文档提交不会触发应用发布。
 
 GitHub 串行运行发布，部署机另持有更新锁。若部署机离线，可在上线后对 `main` 手动触发工作流。新版失败时，数据库仍在旧迁移版本则自动恢复旧镜像和入口。首次启用失败时，停止新运行器并恢复原来的 API 和 Web。数据库版本变化或回退失败时，入口保持维护状态，保留旧镜像、备份及本地日志，等待恢复检查。Windows 部署机的 `current-compose-override` 记录当前发布的 Compose 覆盖文件。手动重建启用云端浏览器的服务时，应同时加载 `compose.browser.yaml`、生产项目 `.env`、受保护的 `browser.env` 和当前的镜像覆盖文件。

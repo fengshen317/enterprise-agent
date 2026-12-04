@@ -83,7 +83,7 @@ export async function getJson(path: string): Promise<unknown> {
   return requestJson(path)
 }
 
-export async function requestJpeg(path: string, signal: AbortSignal): Promise<Blob> {
+export async function requestJpeg(path: string, signal: AbortSignal): Promise<{ blob: Blob; headers: Headers }> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), READ_TIMEOUT_MS)
   try {
@@ -97,7 +97,7 @@ export async function requestJpeg(path: string, signal: AbortSignal): Promise<Bl
     if (response.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase() !== 'image/jpeg') {
       throw new ApiError('浏览器画面格式不正确', 502)
     }
-    return await response.blob()
+    return { blob: await response.blob(), headers: response.headers }
   } catch (error) {
     if (signal.aborted || error instanceof ApiError) throw error
     if (controller.signal.aborted) throw new ApiError('读取浏览器画面超时', HTTP_TIMEOUT_STATUS)

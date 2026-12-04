@@ -467,6 +467,7 @@ def test_live_login_and_storage_restore(chromium_path: str | None) -> None:
         assert frame.status_code == 200
         assert frame.headers["content-type"] == "image/jpeg"
         assert frame.headers["cache-control"] == "no-store"
+        assert frame.headers["x-sequence-browser-login"] == "waiting"
         assert frame.content.startswith(b"\xff\xd8")
         assert client.get(session + "/state").json()["code"] == "login_required"
         assert client.post(session + "/read", json={"columns": ["名称"]}).json()["code"] == "login_required"
@@ -585,6 +586,7 @@ def test_hashed_password_login_needs_its_exact_post_path(chromium_path: str | No
             assert client.post(session + "/ready", json={"initial": True}).json()["code"] == "login_required"
             _manual_login(client, session)
             assert _post_when_ready(client, session + "/ready", {"initial": True}).json() == {"ready": True}
+            assert client.get(session + "/frame").headers["x-sequence-browser-login"] == "changed"
             assert ("POST", _HASHED_LOGIN_PATH) in site.requests
             report = client.post(session + "/workflow", json={"initial": True})
             assert report.status_code == 200, report.json()

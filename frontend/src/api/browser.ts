@@ -247,8 +247,15 @@ export async function getCloudBrowserSession(id: string): Promise<CloudBrowserSe
   return parseSession(await requestJson(cloudPath(id)), id)
 }
 
-export function getCloudBrowserFrame(id: string, signal: AbortSignal): Promise<Blob> {
-  return requestJpeg(cloudPath(id) + '/frame', signal)
+export interface CloudBrowserFrame {
+  blob: Blob
+  loginState: 'waiting' | 'changed' | null
+}
+
+export async function getCloudBrowserFrame(id: string, signal: AbortSignal): Promise<CloudBrowserFrame> {
+  const { blob, headers } = await requestJpeg(cloudPath(id) + '/frame', signal)
+  const state = headers.get('X-Sequence-Browser-Login')
+  return { blob, loginState: state === 'waiting' || state === 'changed' ? state : null }
 }
 
 export async function sendCloudBrowserInput(id: string, input: CloudBrowserInput): Promise<CloudBrowserSession> {

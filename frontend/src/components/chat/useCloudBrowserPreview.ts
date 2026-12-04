@@ -1,5 +1,5 @@
 import { ref, watch, type Ref } from 'vue'
-import { getCloudBrowserFrame, getCloudBrowserSession, type CloudBrowserSession } from '../../api/browser'
+import { getCloudBrowserFrame, getCloudBrowserSession, type CloudBrowserFrame, type CloudBrowserSession } from '../../api/browser'
 import { ApiError } from '../../api/client'
 
 const previewIntervalMs = 700
@@ -18,9 +18,10 @@ export function useCloudBrowserPreview(
   session: Ref<CloudBrowserSession | null>,
   paused: Readonly<Ref<boolean>>,
   ended: (message: string) => void,
-): { frame: Ref<string>; previewError: Ref<string> } {
+): { frame: Ref<string>; previewError: Ref<string>; loginState: Ref<CloudBrowserFrame['loginState']> } {
   const frame = ref('')
   const previewError = ref('')
+  const loginState = ref<CloudBrowserFrame['loginState']>(null)
 
   function replaceFrame(value = ''): void {
     if (frame.value) URL.revokeObjectURL(frame.value)
@@ -32,6 +33,7 @@ export function useCloudBrowserPreview(
     const sessionId = id
     const controller = new AbortController()
     let timer: number | undefined
+    let frameRequest: AbortController | undefined
     let lastStatus = Date.now()
     let checkingStatus = false
 
@@ -52,17 +54,19 @@ export function useCloudBrowserPreview(
     }
 
     async function poll(): Promise<void> {
+      if (paused.value || controller.signal.aborted || frameRequest) return
+      const request = new AbortController()
+      frameRequest = request
       let next = previewIntervalMs
       try {
-        if (!paused.value) {
-          const jpeg = await getCloudBrowserFrame(sessionId, controller.signal)
-          if (controller.signal.aborted) return
-          replaceFrame(URL.createObjectURL(jpeg))
-          previewError.value = ''
-          if (!checkingStatus && Date.now() - lastStatus >= sessionIntervalMs) void checkSession()
-        }
+        const preview = await getCloudBrowserFrame(sessionId, request.signal)
+        if (request.signal.aborted || controller.signal.aborted) return
+        replaceFrame(URL.createObjectURL(preview.blob))
+        loginState.value = preview.loginState
+        previewError.value = ''
+        if (!checkingStatus && Date.now() - lastStatus >= sessionIntervalMs) void checkSession()
       } catch (error) {
-        if (controller.signal.aborted) return
+        if (request.signal.aborted || controller.signal.aborted) return
         if (browserSessionGone(error)) {
           ended(browserError(error))
           return
@@ -70,19 +74,29 @@ export function useCloudBrowserPreview(
         previewError.value = browserError(error)
         next = retryIntervalMs
       } finally {
-        if (!controller.signal.aborted && session.value?.status === 'active' && session.value.id === id) {
-          timer = window.setTimeout(() => void poll(), next)
+        frameRequest = undefined
+        if (!paused.value && !controller.signal.aborted && session.value?.status === 'active' && session.value.id === id) {
+          timer = window.setTimeout(() => void poll(), request.signal.aborted ? 0 : next)
         }
       }
     }
 
+    const stopPause = watch(paused, (waiting) => {
+      if (timer !== undefined) window.clearTimeout(timer)
+      if (waiting) frameRequest?.abort()
+      // 操作完成后立即取反馈帧，缩短输入到画面可见的等待时间。
+      else void poll()
+    })
     onCleanup(() => {
+      stopPause()
       controller.abort()
+      frameRequest?.abort()
       if (timer !== undefined) window.clearTimeout(timer)
       replaceFrame()
       previewError.value = ''
+      loginState.value = null
     })
     void poll()
   })
-  return { frame, previewError }
+  return { frame, previewError, loginState }
 }

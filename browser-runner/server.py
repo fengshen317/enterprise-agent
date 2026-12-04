@@ -104,8 +104,11 @@ async def create_session(request: Request) -> JSONResponse:
 
 async def get_frame(request: Request) -> Response:
     """返回当前页面的 JPEG 画面。"""
-    result = await _session_manager(request).use(_session_id(request.path_params["id"]), Session.frame)
-    return Response(result, media_type="image/jpeg")
+    result, waiting_for_login = await _session_manager(request).use(
+        _session_id(request.path_params["id"]), Session.frame,
+    )
+    return Response(result, media_type="image/jpeg",
+                    headers={"X-Sequence-Browser-Login": "waiting" if waiting_for_login else "changed"})
 
 
 async def input_action(request: Request) -> JSONResponse:

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import type { CloudBrowserInput } from '../../api/browser'
 
 const props = defineProps<{
@@ -10,12 +10,15 @@ const frameButton = ref<HTMLButtonElement | null>(null)
 const keyboard = ref<HTMLTextAreaElement | null>(null)
 const remoteText = ref('')
 const inputError = ref('')
+const inputStatus = ref('')
 const maxRemoteTextLength = 1024
 const maxQueuedInputs = 64
+const textBatchDelayMs = 60
 const remoteKeys = new Set(['Tab', 'Enter', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'])
 const queue: CloudBrowserInput[] = []
 let draining = false
 let disposed = false
+let textTimer: number | undefined
 const keyButtons = [
   { label: 'Tab', key: 'Tab' },
   { label: '回车', key: 'Enter' },
@@ -71,10 +74,10 @@ function sendText(): void {
   const text = remoteText.value
   // 输入发送后立即清空，避免网页登录凭据留在表单或聊天草稿里。
   remoteText.value = ''
-  enqueue({ kind: 'text', text })
+  enqueue({ kind: 'text', text }, true)
 }
 
-function enqueue(input: CloudBrowserInput): void {
+function enqueue(input: CloudBrowserInput, immediate = false): void {
   if (disposed || props.disabled || props.previewError) return
   const last = queue.at(-1)
   if (input.kind === 'text' && last?.kind === 'text' && last.text.length + input.text.length <= maxRemoteTextLength) {
@@ -85,26 +88,43 @@ function enqueue(input: CloudBrowserInput): void {
     inputError.value = '远程输入太快，请等画面更新后重试。'
     return
   }
-  if (!draining) void drain()
+  if (draining) return
+  inputStatus.value = '正在发送到云端网页…'
+  if (input.kind === 'text' && !immediate) {
+    textTimer ??= window.setTimeout(() => void drain(), textBatchDelayMs)
+  } else {
+    void drain()
+  }
 }
 
 async function drain(): Promise<void> {
+  if (textTimer !== undefined) window.clearTimeout(textTimer)
+  textTimer = undefined
   draining = true
   inputError.value = ''
   try {
     for (let input = queue.shift(); input && !disposed; input = queue.shift()) {
-      if (props.disabled || !await props.sendInput(input)) break
+      if (props.disabled || !await props.sendInput(input)) {
+        if (!disposed) inputError.value = '远程输入未确认，请查看画面后重试。'
+        break
+      }
     }
   } catch {
     inputError.value = '远程输入未送达，请重新点击画面后重试。'
   } finally {
     queue.length = 0
     draining = false
+    inputStatus.value = disposed || inputError.value ? '' : '操作已送达，正在刷新画面…'
   }
 }
 
+watch(() => props.frame, () => {
+  if (!draining && textTimer === undefined) inputStatus.value = ''
+})
+
 onBeforeUnmount(() => {
   disposed = true
+  if (textTimer !== undefined) window.clearTimeout(textTimer)
   queue.length = 0
 })
 </script>
@@ -164,6 +184,13 @@ onBeforeUnmount(() => {
       role="status"
     >
       {{ inputError }}
+    </p>
+    <p
+      v-else-if="inputStatus"
+      class="cloud-browser__notice"
+      role="status"
+    >
+      {{ inputStatus }}
     </p>
     <div
       v-if="frame"

@@ -72,7 +72,7 @@ const targetPage = computed(() => {
 })
 const externalTarget = computed(() => targetPage.value?.origin !== window.location.origin)
 const previewPaused = computed(() => !canOperate.value || !!busy.value || !current())
-const { frame, previewError } = useCloudBrowserPreview(session, previewPaused, endSession)
+const { frame, previewError, loginState } = useCloudBrowserPreview(session, previewPaused, endSession)
 
 function endSession(message: string): void {
   session.value = null
@@ -141,14 +141,18 @@ function execute(): void {
 watch(cloudLoginTaskId, (taskId, _, onCleanup) => {
   showManualLogin.value = false
   if (!taskId || !current()) return
-  const timer = window.setInterval(() => {
-    if (cloudLoginTaskId.value !== taskId || !current() || inputPending.value || busy.value) return
+  function checkLogin() {
+    if (!taskId || cloudLoginTaskId.value !== taskId || !current() || inputPending.value || busy.value
+      || loginState.value === 'waiting') return
     const check = update('poll', () => executeBrowserTask(taskId, true))
     activeLoginCheck = check
     void check.finally(() => { if (activeLoginCheck === check) activeLoginCheck = null })
-  }, pollIntervalMs)
+  }
+  const timer = window.setInterval(checkLogin, pollIntervalMs)
+  const stopPreviewCheck = watch(loginState, (state) => { if (state === 'changed') checkLogin() })
   const fallback = window.setTimeout(() => { showManualLogin.value = true }, loginFallbackMs)
   onCleanup(() => {
+    stopPreviewCheck()
     window.clearInterval(timer)
     window.clearTimeout(fallback)
   })

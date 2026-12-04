@@ -33,7 +33,9 @@ beforeEach(() => {
   vi.mocked(browserApi.getBrowserCapabilities).mockResolvedValue({ local_enabled: false, cloud_enabled: true })
   vi.mocked(browserApi.listCloudBrowserSessions).mockResolvedValue([])
   vi.mocked(browserApi.startCloudBrowser).mockResolvedValue(session)
-  vi.mocked(browserApi.getCloudBrowserFrame).mockResolvedValue(new Blob(['jpeg'], { type: 'image/jpeg' }))
+  vi.mocked(browserApi.getCloudBrowserFrame).mockResolvedValue({
+    blob: new Blob(['jpeg'], { type: 'image/jpeg' }), loginState: null,
+  })
   vi.mocked(browserApi.sendCloudBrowserInput).mockResolvedValue(session)
   vi.mocked(browserApi.closeCloudBrowser).mockResolvedValue()
   vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL }))
@@ -87,7 +89,6 @@ it('实际读取前可接管画面并重试登录，成功后把结果交给聊�
   await flushPromises()
   expect(wrapper.get('th').text()).toBe('名称')
   expect(wrapper.get('td').text()).toBe('日报')
-  expect(frameRequest?.[1].aborted).toBe(true)
   expect(revokeObjectURL).toHaveBeenCalledWith('blob:test-frame')
   expect(useResult).not.toHaveBeenCalled()
 

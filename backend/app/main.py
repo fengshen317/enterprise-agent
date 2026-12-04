@@ -236,7 +236,7 @@ def create_app(
         allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["Content-Type", "X-Request-ID", "X-CSRF-Token", "X-Workspace-ID", SESSION_SLOT_HEADER],
         allow_credentials=True,
-        expose_headers=["X-Request-ID"],
+        expose_headers=["X-Request-ID", "X-Sequence-Browser-Login"],
     )
 
     @app.middleware("http")

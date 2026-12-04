@@ -511,12 +511,12 @@ class Session:
         url = urlsplit(self.active_page().url)
         return {"url": urlunsplit((url.scheme, url.netloc, url.path, "", "")), "title": title}
 
-    async def frame(self) -> bytes:
+    async def frame(self) -> tuple[bytes, bool]:
         """从批准页面获取和输入坐标对应的 JPEG。"""
         page = self.active_page()
         frame = await page.screenshot(type="jpeg", quality=65, timeout=_ACTION_TIMEOUT * 1000)
-        self.active_page()
-        return frame
+        # 与画面一并报告登录页状态，避免用户输入时另起一次执行任务来探测。
+        return frame, self._is_login_page(urlsplit(self.active_page().url))
 
     async def input(self, payload: dict[str, Any]) -> dict[str, str]:
         """将人工指令转成固定的鼠标、键盘或纯文字输入。"""

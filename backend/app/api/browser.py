@@ -210,8 +210,9 @@ async def cloud_frame(
     session_id: UUID, request: Request, response: Response, scope: ScopeDependency
 ) -> Response:
     """将实时画面交给当前已认证的所有者，不写入文件或浏览器缓存。"""
-    frame = await service(request, response).frame(scope, session_id)
-    return Response(frame, media_type="image/jpeg", headers=NO_STORE)
+    frame, login_state = await service(request, response).frame(scope, session_id)
+    headers = {**NO_STORE, "X-Sequence-Browser-Login": login_state} if login_state else NO_STORE
+    return Response(frame, media_type="image/jpeg", headers=headers)
 
 
 @router.post("/cloud/{session_id}/input")
