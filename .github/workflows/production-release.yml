@@ -48,6 +48,7 @@ jobs:
           cp deploy/init-service-passwords.py "$release_dir/deploy/"
           cp -R deploy/ragflow "$release_dir/deploy/"
           cp deploy/production/{receiver.sh,base-fingerprint.sh,windows-update.cmd} "$release_dir/deploy/production/"
+          cp deploy/production/{setup-cloud-release.cmd,stage-cloud-config.sh} "$release_dir/deploy/production/"
           seccomp="$release_dir/deploy/production/seccomp-playwright-1.60.0.json"
           curl --fail --silent --show-error --retry 3 --max-time 30 \
             'https://raw.githubusercontent.com/microsoft/playwright/v1.60.0/utils/docker/seccomp_profile.json' -o "$seccomp"
@@ -114,6 +115,7 @@ jobs:
           mkdir -p "$release_dir"
           tar -xzf "$RUNNER_TEMP/release-download/production-release.tar.gz" -C "$release_dir"
           bash deploy/tests/browser-release-protocol.sh
+          bash deploy/tests/browser-bootstrap.sh "$release_dir/deploy/production/seccomp-playwright-1.60.0.json"
           bash deploy/tests/release-rehearsal.sh "$release_dir"
 
   deploy:

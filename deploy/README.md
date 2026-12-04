@@ -214,7 +214,9 @@ GitHub Actions 从 `main` 构建 API、Web 和云端浏览器运行器镜像，�
 
 生产环境 `deploy-production` 只允许 `main`，部署开关 `EA_PRODUCTION_AUTODEPLOY_ENABLED` 设为 `true` 后才会执行更新。部署节点只需 TCP 22，仓库凭据使用环境 Secret 保存，主机指纹按已确认值校验。部署机应以管理员身份安装 `deploy/production` 中的固定接收脚本，部署 SSH 密钥指向 `windows-entry.cmd`。接收脚本和备份写入部署机受管理员与系统账号保护的 `C:\ProgramData\ssh\enterprise-agent-auto`。
 
-首次启用联合发布时，从同一发布包将 `compose.browser.yaml` 放入生产项目根目录。在受保护的接收器目录中保留包内 seccomp 配置和 `browser.env`，并在管理员 CMD 中运行包内的 `deploy\production\windows-update.cmd`，同步升级接收器及指纹脚本。`browser.env` 使用 Compose 环境文件格式，包含 `EA_BROWSER_ALLOWED_ORIGIN`、`EA_BROWSER_RUNNER_TOKEN`、`EA_BROWSER_STATE_KEY`、`EA_BROWSER_SECCOMP_PROFILE` 与需要的目标站点登录配置。密钥在生产机生成和保存，镜像摘要由每次工作流下发。缺少升级或配置时，预检失败，现有服务继续运行。首次配置完成后，对 `main` 重跑对应工作流即可。
+首次启用联合发布时，在生产机解压 GitHub Actions 的 `production-release` 发布物。在管理员 CMD 中，从解包根目录运行 `deploy\production\setup-cloud-release.cmd`；早会日报可追加 `daily-report`。按提示填写站点来源，仅包含协议、主机和端口。脚本也可从同版本的项目检出目录运行，此时会下载并核对固定版本的 seccomp 文件。单独初始化时脚本不重启服务，看到 `OK: Production joint deployment receiver is ready.` 后，对 `main` 重跑对应工作流。
+
+初始化脚本核对生产 Compose 基线，安装浏览器覆盖，升级接收器及指纹脚本，并在受保护的接收器目录中保存 seccomp 配置和 `browser.env`。密钥由现有 API 容器生成，重复执行保留已有密钥。需要自定义登录页、账号标记或只读 POST 路径时，在部署机的 `browser.env` 中维护。镜像摘要由每次工作流下发。缺少升级或配置时，预检失败，现有服务继续运行。
 
 每次更新前，部署机核对 `main` 当前提交、包含浏览器覆盖的 Compose 基线、三个镜像摘要及构建提交。Compose 基线会统一换行和 SHA-256 输出格式，供 Linux Runner 与 Git for Windows 比对。公开 GHCR 镜像使用本次部署独立的 Docker 客户端配置匿名拉取，仍连接现有 Docker Desktop Linux 引擎。镜像下载、在线备份和空闲检查完成后暂停 Web 和 API，再确认维护窗口备份可读。先启动浏览器运行器并检查 Chromium 沙箱，再启动 API 并核对私网鉴权、数据和数据库迁移版本，最后启动 Web 验证入口。基础服务和数据卷沿用现有部署。一旦基础 Compose、浏览器 Compose 或 RAGFlow 配置发生变更，应先安排对应配置更新，再执行发布。仅文档提交不会触发应用发布。
 
