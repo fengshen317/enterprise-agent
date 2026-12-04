@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import time
+from base64 import b64decode
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from playwright.async_api import (
     Browser,
     BrowserContext,
     BrowserType,
+    CDPSession,
     Error,
     Frame,
     Page,
@@ -45,6 +47,8 @@ if TYPE_CHECKING:
 
 _VIEWPORT: ViewportSize = {"width": 1280, "height": 800}
 _ACTION_TIMEOUT = 7.5
+_FRAME_TIMEOUT = 0.85
+_FRAME_JPEG_QUALITY = 65
 _START_TIMEOUT = 8
 _CLOSE_TIMEOUT = 3
 _LOCK_TIMEOUT = 2
@@ -341,6 +345,7 @@ class Session:
     browser_use_environment: dict[str, str] | None = None
     attaching_browser_use: bool = False
     page: Page | None = None
+    frame_cdp: CDPSession | None = None
     target_url: str = ""
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_used: float = field(default_factory=time.monotonic)
@@ -514,9 +519,14 @@ class Session:
     async def frame(self) -> tuple[bytes, bool]:
         """从批准页面获取和输入坐标对应的 JPEG。"""
         page = self.active_page()
-        frame = await page.screenshot(type="jpeg", quality=65, timeout=_ACTION_TIMEOUT * 1000)
-        # 与画面一并报告登录页状态，避免用户输入时另起一次执行任务来探测。
-        return frame, self._is_login_page(urlsplit(self.active_page().url))
+        # 直接读取合成帧，网页字体或动画未就绪时也能回显，并限制截图占用输入锁的时间。
+        async with asyncio.timeout(_FRAME_TIMEOUT):
+            if self.frame_cdp is None:
+                self.frame_cdp = await page.context.new_cdp_session(page)
+            captured = await self.frame_cdp.send("Page.captureScreenshot", {
+                "format": "jpeg", "quality": _FRAME_JPEG_QUALITY, "optimizeForSpeed": True,
+            })
+        return b64decode(captured["data"]), self._is_login_page(urlsplit(self.active_page().url))
 
     async def input(self, payload: dict[str, Any]) -> dict[str, str]:
         """将人工指令转成固定的鼠标、键盘或纯文字输入。"""
@@ -848,6 +858,10 @@ class Session:
     async def close(self) -> None:
         """正常回收会话进程，并限制等待时间。"""
         self.closed = True
+        if self.frame_cdp is not None:
+            with suppress(Error, TimeoutError):
+                await asyncio.wait_for(self.frame_cdp.detach(), _FRAME_TIMEOUT)
+            self.frame_cdp = None
         if self.browser_use is not None:
             with suppress(Exception):
                 await asyncio.wait_for(self.browser_use.stop(), _CLOSE_TIMEOUT)

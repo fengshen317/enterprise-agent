@@ -405,9 +405,11 @@ def _open(
 
 
 def _manual_login(client: TestClient, session: str) -> None:
-    """通过真实的截图坐标、文字和 Enter 提交测试页面登录表单。"""
+    """通过画面坐标、全选替换和 Enter 提交测试页面登录表单。"""
     for payload in (
         {"kind": "click", "x": 0.08, "y": 0.07},
+        {"kind": "text", "text": "temporary-test-value"},
+        {"kind": "key", "key": "ControlOrMeta+A"},
         {"kind": "text", "text": "tester"},
         {"kind": "click", "x": 0.08, "y": 0.13},
         {"kind": "text", "text": "test-only-password"},

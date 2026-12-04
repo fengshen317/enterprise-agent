@@ -143,7 +143,10 @@ class BrowserKey(BaseModel):
     """接管期间只接受用于登录的常见导航按键。"""
 
     kind: Literal["key"]
-    key: Literal["Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]
+    key: Literal[
+        "Enter", "Tab", "Shift+Tab", "Backspace", "Delete", "Escape",
+        "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "ControlOrMeta+A",
+    ]
 
 
 class BrowserText(BaseModel):

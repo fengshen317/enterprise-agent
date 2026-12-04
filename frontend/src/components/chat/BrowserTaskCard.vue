@@ -71,7 +71,8 @@ const targetPage = computed(() => {
   return null
 })
 const externalTarget = computed(() => targetPage.value?.origin !== window.location.origin)
-const previewPaused = computed(() => !canOperate.value || !!busy.value || !current())
+const inputActive = ref(false)
+const previewPaused = computed(() => !canOperate.value || inputActive.value || !!busy.value || !current())
 const { frame, previewError, loginState } = useCloudBrowserPreview(session, previewPaused, endSession)
 
 function endSession(message: string): void {
@@ -142,8 +143,10 @@ watch(cloudLoginTaskId, (taskId, _, onCleanup) => {
   showManualLogin.value = false
   if (!taskId || !current()) return
   function checkLogin() {
-    if (!taskId || cloudLoginTaskId.value !== taskId || !current() || inputPending.value || busy.value
-      || loginState.value === 'waiting') return
+    if (!taskId || cloudLoginTaskId.value !== taskId || !current() || inputActive.value || inputPending.value
+      || busy.value || loginState.value === 'waiting') return
+    // 新会话先取第一帧，避免后台探测抢占会话锁并延迟登录画面。
+    if (session.value && !frame.value && !showManualLogin.value) return
     const check = update('poll', () => executeBrowserTask(taskId, true))
     activeLoginCheck = check
     void check.finally(() => { if (activeLoginCheck === check) activeLoginCheck = null })
@@ -470,7 +473,7 @@ onBeforeUnmount(() => { alive = false })
         </p>
         <template v-if="session?.status === 'active'">
           <p class="browser-task__hint">
-            {{ cloudLoginTaskId ? '点击画面里的登录字段后可直接打字或粘贴。登录后会继续原任务。'
+            {{ cloudLoginTaskId ? '在画面里直接填写、修改并提交。登录后会自动继续原任务。'
               : '点击画面可直接打字或粘贴。到达目标页面后，点击「继续任务」。' }}
           </p>
           <CloudBrowserControl
@@ -479,6 +482,7 @@ onBeforeUnmount(() => { alive = false })
             :preview-error="previewError"
             :disabled="disabled || (!!busy && busy !== 'poll' && busy !== 'input')"
             :send-input="sendInput"
+            @input-active="inputActive = $event"
           />
         </template>
         <div class="browser-task__actions">

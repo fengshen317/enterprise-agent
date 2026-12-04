@@ -41,7 +41,8 @@ const account = ref('')
 const reuse = ref(false)
 let alive = true
 
-const previewPaused = computed(() => mode.value !== 'cloud' || !!busy.value || dismissRequested.value)
+const inputActive = ref(false)
+const previewPaused = computed(() => mode.value !== 'cloud' || inputActive.value || !!busy.value || dismissRequested.value)
 const { frame, previewError } = useCloudBrowserPreview(session, previewPaused, endSession)
 
 function endSession(message: string): void {
@@ -480,6 +481,7 @@ onBeforeUnmount(() => {
               :preview-error="previewError"
               :disabled="(!!busy && busy !== 'input') || dismissRequested"
               :send-input="sendInput"
+              @input-active="inputActive = $event"
             />
           </template>
           <div class="browser-read__actions">

@@ -14,16 +14,25 @@ it('画面接管后按顺序发送坐标、直接输入、切换字段和粘贴�
   const image = wrapper.get('img')
   vi.spyOn(image.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 100, 80))
   const capture = wrapper.get('textarea')
+  expect(wrapper.findAll('button')).toHaveLength(1)
+  expect(wrapper.find('input').exists()).toBe(false)
 
   image.element.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1, clientX: 20, clientY: 40 }))
   expect(document.activeElement).toBe(capture.element)
   await capture.setValue('a')
   await capture.setValue('b')
   await capture.trigger('keydown', { key: 'Tab' })
+  await capture.trigger('keydown', { key: 'a', ctrlKey: true })
   capture.element.value = '测试粘贴'
   capture.element.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }))
   expect(capture.element.value).toBe('')
+  const mobileBackspace = new InputEvent('beforeinput', { inputType: 'deleteContentBackward', cancelable: true })
+  capture.element.dispatchEvent(mobileBackspace)
+  expect(mobileBackspace.defaultPrevented).toBe(true)
+  await capture.trigger('keydown', { key: 'Tab', shiftKey: true })
+  await capture.trigger('keydown', { key: 'Enter' })
   expect(sendInput).toHaveBeenCalledTimes(1)
+  expect(wrapper.emitted('inputActive')).toEqual([[true]])
 
   finishClick(true)
   await flushPromises()
@@ -31,8 +40,13 @@ it('画面接管后按顺序发送坐标、直接输入、切换字段和粘贴�
     [{ kind: 'click', x: 0.2, y: 0.5 }],
     [{ kind: 'text', text: 'ab' }],
     [{ kind: 'key', key: 'Tab' }],
+    [{ kind: 'key', key: 'ControlOrMeta+A' }],
     [{ kind: 'text', text: '测试粘贴' }],
+    [{ kind: 'key', key: 'Backspace' }],
+    [{ kind: 'key', key: 'Shift+Tab' }],
+    [{ kind: 'key', key: 'Enter' }],
   ])
+  expect(wrapper.emitted('inputActive')).toEqual([[true], [false]])
   await capture.trigger('keydown', { key: 'Escape' })
   expect(document.activeElement).toBe(wrapper.get('button[aria-label="云端浏览器的实时画面"]').element)
   wrapper.unmount()

@@ -41,6 +41,8 @@ def test_browser_snapshot_requires_exact_columns() -> None:
 def test_browser_remote_input_and_saved_account() -> None:
     """远程输入只允许定向动作，保留状态需要明确目标账号。"""
     adapter = TypeAdapter(BrowserInput)
+    for key in ("ControlOrMeta+A", "Shift+Tab", "Home", "End"):
+        assert adapter.validate_python({"kind": "key", "key": key}).model_dump() == {"kind": "key", "key": key}
     with pytest.raises(ValidationError):
         adapter.validate_python({"kind": "key", "key": "Control+KeyL"})
     with pytest.raises(ValidationError):
