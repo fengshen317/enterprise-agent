@@ -3,8 +3,12 @@ set -Eeuo pipefail
 export MSYS2_ARG_CONV_EXCL='*'
 export MSYS_NO_PATHCONV=1
 
-state="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+state="${EA_RELEASE_STATE_DIR:-$scripts}"
 cd -- "${EA_DEPLOY_ROOT:-/d/project/enterprise-agent}"
+project="$(pwd)"
+compose_profile="${EA_RELEASE_PROFILE:-$project}"
+previous_profile="${EA_PREVIOUS_PROFILE:-$project}"
 browser_mode=0
 native_mode=0
 rollback_native=0
@@ -13,11 +17,18 @@ docker_engine() {
   "${EA_DOCKER_BIN:-docker.exe}" --context desktop-linux "$@"
 }
 compose() {
-  docker_engine compose -p enterprise-agent -f compose.yaml -f compose.funnel.yaml "$@"
+  local -a arguments=(-p enterprise-agent)
+  local application_env_path="${EA_DEPLOY_ENV_FILE:-.env}"
+  if [[ "$compose_profile" != "$project" ]]; then
+    arguments+=(--env-file "$(native_path "$project/.env")")
+    application_env_path="$(native_path "$project/.env")"
+  fi
+  EA_DEPLOY_ENV_FILE="$application_env_path" docker_engine compose "${arguments[@]}" \
+    -f "$(profile_file compose.yaml)" -f "$(profile_file compose.funnel.yaml)" "$@"
 }
 browser_compose() {
   if (( browser_mode )); then
-    compose --env-file .env --env-file "$(native_path "$state/browser.env")" -f compose.browser.yaml "$@"
+    compose --env-file .env --env-file "$(native_path "$state/browser.env")" -f "$(profile_file compose.browser.yaml)" "$@"
   else
     compose "$@"
   fi
@@ -25,9 +36,10 @@ browser_compose() {
 native_compose() {
   EA_DEPLOY_RAGFLOW_COMPOSE=./deploy/knowledge/no-legacy.yaml compose \
     --env-file .env --env-file "$(native_path "$state/browser.env")" \
-    --env-file deploy/knowledge/embedding.env --env-file "$(native_path "$state/knowledge.env")" \
-    -f compose.knowledge.yaml -f compose.knowledge-only.yaml -f compose.knowledge-only-funnel.yaml \
-    -f compose.browser.yaml -f compose.knowledge-embedding.yaml "$@"
+    --env-file "$(profile_file deploy/knowledge/embedding.env)" --env-file "$(native_path "$state/knowledge.env")" \
+    -f "$(profile_file compose.knowledge.yaml)" -f "$(profile_file compose.knowledge-only.yaml)" \
+    -f "$(profile_file compose.knowledge-only-funnel.yaml)" -f "$(profile_file compose.browser.yaml)" \
+    -f "$(profile_file compose.knowledge-embedding.yaml)" "$@"
 }
 release_compose() {
   if (( native_mode )); then native_compose "$@"; else browser_compose "$@"; fi
@@ -41,6 +53,10 @@ native_path() {
   else
     printf '%s\n' "$1"
   fi
+}
+profile_file() {
+  if [[ "$compose_profile" == "$project" ]]; then printf '%s\n' "$1"
+  else native_path "$compose_profile/$1"; fi
 }
 current_main() {
   git ls-remote https://github.com/fengshen317/enterprise-agent.git refs/heads/main | cut -f1
@@ -79,6 +95,7 @@ knowledge_health() {
 }
 stop_legacy_knowledge() {
   local service id
+  local compose_profile="$previous_profile"
   local -a services=()
   while IFS= read -r service; do
     if [[ "$service" == ragflow || "$service" == ragflow-* ]]; then services+=("$service"); fi
@@ -153,7 +170,7 @@ IFS= read -r protocol
 case "$protocol" in
   EA-VERIFY-3|EA-DEPLOY-3|EA-VERIFY-2|EA-DEPLOY-2)
     browser_mode=1
-    if [[ ! -s "$state/browser.env" || ! -s compose.browser.yaml ]] \
+    if [[ ! -s "$state/browser.env" || ! -s "$(profile_file compose.browser.yaml)" ]] \
       || ! browser_compose config --quiet >/dev/null 2>&1; then
       printf 'STOP: install the browser Compose file and provision the protected browser.env on the deployment host.\n'
       exit 65
@@ -227,7 +244,7 @@ if [[ "$head" != "$commit" ]]; then
   printf 'SKIP: main has advanced, deploy its latest commit instead.\n'
   exit 0
 fi
-if [[ "$(bash "$state/base-fingerprint.sh" "${fingerprint_args[@]}")" != "$base" ]]; then
+if [[ "$(cd "$compose_profile" && bash "$scripts/base-fingerprint.sh" "${fingerprint_args[@]}")" != "$base" ]]; then
   printf 'STOP: installed Compose or infrastructure files differ from this release. Review the deployment configuration first.\n'
   exit 65
 fi
@@ -235,7 +252,7 @@ if [[ -e "$state/recovery-required" ]]; then
   printf 'STOP: the previous operation requires recovery on the deployment host.\n'
   exit 65
 fi
-if ! mkdir "$state/deploy.lock"; then
+if [[ "${EA_RELEASE_LOCK_HELD:-0}" != 1 ]] && ! mkdir "$state/deploy.lock"; then
   printf 'STOP: another update owns the host deployment lock.\n'
   exit 75
 fi
@@ -246,9 +263,11 @@ work=
 old_browser=
 old_worker=
 old_preview=
+native_dependencies_started=0
 rollback_services=(api web)
 exec 3>&1
 restore_release() {
+  local compose_profile="$previous_profile"
   if (( rollback_native )); then
     native_compose -f "$rollback_file" up -d --no-deps --no-build --pull never \
       --wait --wait-timeout 150 "${rollback_services[@]}" "${background[@]}" && browser_health && knowledge_health
@@ -262,6 +281,11 @@ restore_release() {
     compose -f "$rollback_file" up -d --no-deps --no-build --pull never --wait --wait-timeout 150 api web
   fi
 }
+restore_native_dependencies() {
+  local compose_profile="$previous_profile"
+  native_compose -f "$rollback_file" up -d --no-build --wait --wait-timeout 180 \
+    knowledge-objects-init knowledge-vectors knowledge-embedding knowledge-embedding-config-init
+}
 finish() {
   local result=$? revision
   trap - EXIT
@@ -269,11 +293,19 @@ finish() {
   if (( result != 0 )); then
     printf 'FAIL: %s. Evidence remains in the deployment host operations directory.\n' "$phase" >&3
   fi
+  local dependencies_restored=1
+  if (( result != 0 && native_dependencies_started && rollback_native )) && [[ "$previous_profile" != "$compose_profile" ]]; then
+    restore_native_dependencies || dependencies_restored=0
+  fi
+  if (( !dependencies_restored && !maintenance )); then
+    printf '%s\n' "$work" > "$state/recovery-required"
+    printf 'RECOVERY REQUIRED: the original knowledge dependencies could not be restored.\n' >&3
+  fi
   if (( result != 0 && maintenance )); then
     release_compose -f "$next_file" stop web api
     if (( native_mode )); then release_compose -f "$next_file" stop "${background[@]}"; fi
     revision="$(printf 'SELECT version_num FROM alembic_version;\n' | sql | tr -d '\r')"
-    if [[ "$revision" == "$old_revision" ]] \
+    if (( dependencies_restored )) && [[ "$revision" == "$old_revision" ]] \
       && restore_release && health; then
       printf '%s\n' "$rollback_file" > "$state/current-compose-override"
       printf 'ROLLBACK OK: previous services are serving on the original schema.\n' >&3
@@ -288,7 +320,7 @@ finish() {
   if [[ -n "$work" ]]; then
     printf '%s\n' "$result" > "$work/exit-status"
   fi
-  rmdir "$state/deploy.lock"
+  if [[ "${EA_RELEASE_LOCK_HELD:-0}" != 1 ]]; then rmdir "$state/deploy.lock"; fi
   exit "$result"
 }
 trap finish EXIT
@@ -328,7 +360,8 @@ if (( native_mode )); then
     matching_knowledge=0
   fi
 fi
-if (( matching_browser && matching_knowledge )) \
+if { [[ "$previous_profile" == "$compose_profile" ]] || [[ "${previous_profile##*/}" == "$commit."* ]]; } \
+  && (( matching_browser && matching_knowledge )) \
   && [[ "$(container_image api '{{.Config.Image}}')" == "$api" && "$(container_image web '{{.Config.Image}}')" == "$web" ]]; then
   if (( native_mode )); then stop_legacy_knowledge; fi
   printf 'PASS: the requested images are already running and healthy.\n' >&3
@@ -386,16 +419,20 @@ write_override "ea-prod-rollback-api:$suffix" "ea-prod-rollback-web:$suffix" "$r
 next_file="$(native_path "$work/compose.release-selected.yaml")"
 rollback_file="$(native_path "$work/compose.release-rollback.yaml")"
 release_compose -f "$next_file" config --quiet
-if (( rollback_native )); then
-  native_compose -f "$rollback_file" config --quiet
-elif [[ -n "$old_browser" ]]; then
-  browser_compose -f "$rollback_file" config --quiet
-else
-  compose -f "$rollback_file" config --quiet
-fi
+(
+  compose_profile="$previous_profile"
+  if (( rollback_native )); then
+    native_compose -f "$rollback_file" config --quiet
+  elif [[ -n "$old_browser" ]]; then
+    browser_compose -f "$rollback_file" config --quiet
+  else
+    compose -f "$rollback_file" config --quiet
+  fi
+)
 
 if (( native_mode )); then
   phase=prepare_native_dependencies
+  native_dependencies_started=1
   native_compose -f "$next_file" up -d --no-build --wait --wait-timeout 180 \
     knowledge-objects-init knowledge-vectors knowledge-embedding knowledge-embedding-config-init
   native_compose -f "$next_file" run --rm --no-deps -T --entrypoint python api - <<'PY'
@@ -484,6 +521,10 @@ health
 [[ "$(container_image api '{{.Config.Image}}')" == "$api" ]]
 [[ "$(container_image web '{{.Config.Image}}')" == "$web" ]]
 printf '%s\n' "$next_file" > "$state/current-compose-override"
+if [[ "$compose_profile" != "$project" ]]; then
+  printf '%s\n' "${compose_profile##*/}" > "$work/current-release-profile"
+  mv -f -- "$work/current-release-profile" "$state/current-release-profile"
+fi
 maintenance=0
 if (( native_mode )); then
   phase=stop_legacy_knowledge

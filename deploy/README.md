@@ -1,6 +1,6 @@
 # Docker Compose 服务器部署
 
-在 Linux 服务器上运行 Caddy、FastAPI 和 PostgreSQL 16。Caddy 对外提供 Vue 页面和同源 `/api`。仓库的基础编排保留 RAGFlow 兼容部署。现有生产实例按[首次切换纯原生知识库](#首次切换纯原生知识库)启用 MinIO 和 Qdrant，保存旧服务的持久化数据供恢复。
+在 Linux 服务器上运行 Caddy、FastAPI 和 PostgreSQL 16。Caddy 对外提供 Vue 页面和同源 `/api`。仓库的基础编排保留 RAGFlow 兼容部署。风生按[一次安装自动发布入口](#一次安装自动发布入口)启用后续发布，由流水线切换 MinIO 和 Qdrant，并保留旧服务的持久化数据供恢复。
 
 ## 首次部署
 
@@ -226,7 +226,15 @@ GitHub Actions 构建 API、Web、云端浏览器运行器、知识库 Worker �
 
 日报站点有不同的登录接口前缀。已核实目标站点使用 `/ahyh/login` 时，运行 `deploy\production\setup-cloud-release.cmd daily-report /ahyh/login`。对已启用的部署，显式路径只更新 `browser.env` 的登录接口；已有密钥、站点来源和登录页配置仍保留。发布包含此改动的新版本时，工作流重建运行器并加载新路径。运行器继续只放行所配置的同源登录提交。
 
-### 首次切换纯原生知识库
+### 一次安装自动发布入口
+
+风生已安装生产 OpenSSH 接收器和云浏览器配置时，从通过演练的发布包打开一次管理员 CMD，运行 `deploy\production\windows-enable-auto-release.cmd`。安装成功以 `OK: One-time automatic production release entry installed.` 为准。安装沿用既有的生产发布密钥和 Windows 受保护目录，备份旧入口。MinIO、Qdrant 凭据仅在缺失时在主机生成。应用切换由随后触发的流水线执行。
+
+生产工作流通过 `deploy-production` 环境及 Tailscale 连接，演练通过后用现有部署密钥签署发布请求。主机校验签名和固定操作类型，仅从指定仓库的最新 `main` 读取对应提交的固定配置文件和接收器，再比对发布请求中的基础配置指纹。仓库应继续限制可推送 `main` 或修改生产工作流的人员，因为这些改动决定生产运行的代码。
+
+接收器和 Compose 在受保护目录 `releases/` 下按版本保留，使用原有 Compose 项目、数据卷和项目 `.env`。新版本通过验收后更新 `current-release-profile` 与 `current-compose-override`。后续常规应用发布、接收器升级及受管 Compose 配置变更从 `main` 发起，无需手动执行 `windows-update.cmd`。首次发布后可以再次触发相同提交，核对幂等发布结果。Windows 主机本身的 Docker、SSH 安装与故障恢复仍由主机管理员维护。
+
+### 旧入口手动切换纯原生知识库
 
 在已经启用云浏览器联合发布的生产 Windows 主机解开已验收发布包，从发布包根目录以管理员 CMD 运行以下命令。它校验并安装 Compose 配置和接收器，在受保护目录生成 MinIO 与 Qdrant 的专用凭据，保留原配置备份。看到 `OK: Production native knowledge configuration is ready.` 后，触发 `main` 正式发布。脚本本身不重启应用或写入业务数据库。
 
@@ -240,11 +248,11 @@ deploy\production\setup-knowledge-release.cmd
 
 ### 发布、备份与回退
 
-文控的向量模型管理加入了专用密钥卷。已运行旧版 Compose 的生产节点，先从相同提交的已验收发布包运行 `deploy\production\setup-knowledge-release.cmd` 暂存新基础配置与接收器，随后重跑该提交的发布。接收器会在进入维护窗口前初始化专用卷。数据库与密钥卷需要配对备份。
+文控的向量模型管理加入了专用密钥卷。已启用自动发布入口的节点会加载同版本 Compose 配置，接收器在进入维护窗口前初始化专用卷。旧入口节点可按上文手动暂存。数据库与密钥卷需要配对备份。
 
 每次更新前，部署机核对 `main` 当前提交、基础 Compose 指纹、五个应用镜像摘要及构建标签。公开 GHCR 镜像使用独立的 Docker 客户端配置匿名拉取，仍连接现有 Docker Desktop Linux 引擎。仅文档提交不会触发应用发布。
 
-GitHub 串行运行发布，部署机另持有更新锁。新版失败时，数据库仍在旧迁移版本则恢复旧镜像和入口。数据库版本变化或回退失败时，入口保持维护状态，保留旧镜像、备份及本地日志，等待恢复检查。`current-compose-override` 记录当前应用镜像覆盖文件。手动重建时按接收器的 `native_compose` 顺序加载覆盖文件，并使用接收器保护目录的 `browser.env`、`knowledge.env` 和项目 `.env`。
+GitHub 串行运行发布，部署机另持有更新锁。新版失败时，数据库仍在旧迁移版本则使用上一个配置版本恢复旧镜像和入口。数据库版本变化或回退失败时，入口保持维护状态，保留旧镜像、备份及本地日志，等待恢复检查。手动重建时从 `current-release-profile` 查出当前基础配置目录，按接收器的 `native_compose` 顺序加载配置与 `current-compose-override`，并使用保护目录的 `browser.env`、`knowledge.env` 和项目 `.env`。
 
 ### 启动排障
 

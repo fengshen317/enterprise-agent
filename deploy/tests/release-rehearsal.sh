@@ -12,7 +12,8 @@ python3 - "$release_dir/deploy/production" <<'PY'
 from pathlib import Path
 from sys import argv
 
-for name in ("setup-cloud-release.cmd", "setup-knowledge-release.cmd", "windows-update.cmd"):
+for name in ("setup-cloud-release.cmd", "setup-knowledge-release.cmd", "windows-update.cmd",
+             "windows-enable-auto-release.cmd", "windows-entry.cmd"):
     script = (Path(argv[1]) / name).read_bytes()
     without_crlf = script.replace(b"\r\n", b"")
     if not script.endswith(b"\r\n") or b"\r" in without_crlf or b"\n" in without_crlf:
@@ -218,6 +219,8 @@ done
 native_started=1
 native_compose stop -t 30 web api
 native_compose up -d --no-build --wait --wait-timeout 180 web browser-runner knowledge-worker knowledge-preview knowledge-embedding
+web_id="$(native_compose ps -q web)"
+[[ "$(docker inspect --format '{{index .Config.Labels "io.enterprise-agent.release.profile"}}' "$web_id")" == managed ]]
 check_web
 check_message "$upgraded_db"
 sql "$upgraded_db" < "$retirement_fixture"
@@ -225,3 +228,74 @@ check_web
 [[ "$(sql "$upgraded_db" -c "SELECT backend FROM knowledge_bases WHERE id = '$retirement_kb_id'")" == ragflow ]]
 native_compose exec -T knowledge-worker python -c "$(cat "$knowledge_probe")" < "$knowledge_samples"
 echo "纯原生发布镜像已验收 PostgreSQL、MinIO、Qdrant、BGE 嵌入和隔离 Office 转换。"
+
+# 用同一隔离项目和真实容器演练固定发布入口，仅适配 GitHub Runner 的 Git 来源和 Docker 连接。
+automatic="$rehearsal_dir/automatic-release"
+mkdir -p "$automatic/state" "$automatic/project" "$automatic/bin"
+cp -R "$release_dir/." "$automatic/project/"
+cp "$release_dir/deploy/production/"{auto-release.sh,receiver.sh,base-fingerprint.sh} "$automatic/state/"
+cp "$EA_DEPLOY_ENV_FILE" "$automatic/project/.env"
+printf '# 连接设置由隔离 Runner 的环境提供\n' > "$automatic/state/browser.env"
+printf '# 存储设置由隔离 Runner 的环境提供\n' > "$automatic/state/knowledge.env"
+sed -i 's/io.enterprise-agent.release.profile: managed/io.enterprise-agent.release.profile: before-upgrade/' \
+  "$automatic/project/compose.funnel.yaml"
+cat > "$automatic/previous-web.yaml" <<'YAML'
+services:
+  web:
+    labels:
+      io.enterprise-agent.release.profile: before-upgrade
+YAML
+native_compose -f "$automatic/previous-web.yaml" up -d --no-deps --no-build --wait web
+[[ "$(docker inspect --format '{{index .Config.Labels "io.enterprise-agent.release.profile"}}' "$(native_compose ps -q web)")" == before-upgrade ]]
+
+export REHEARSAL_DOCKER="$(command -v docker)" REHEARSAL_GIT="$(command -v git)"
+export REHEARSAL_PROJECT="$project" REHEARSAL_REMOTE="$automatic/upstream.git"
+git init --bare --quiet "$REHEARSAL_REMOTE"
+git push --quiet "$REHEARSAL_REMOTE" "$GITHUB_SHA:refs/heads/main"
+cat > "$automatic/bin/git" <<'SH'
+#!/usr/bin/env bash
+args=("$@")
+for index in "${!args[@]}"; do
+  if [[ "${args[$index]}" == https://github.com/fengshen317/enterprise-agent.git ]]; then args[$index]="$REHEARSAL_REMOTE"; fi
+done
+exec "$REHEARSAL_GIT" "${args[@]}"
+SH
+cat > "$automatic/bin/docker-host" <<'SH'
+#!/usr/bin/env bash
+if [[ "$1" == --config ]]; then exec "$REHEARSAL_DOCKER" "${@:5}"; fi
+[[ "$1" == --context && "$2" == desktop-linux ]] || exit 64
+shift 2
+case "$1:$2" in
+  context:inspect) printf '%s\n' 'npipe:////./pipe/dockerDesktopLinuxEngine' ;;
+  compose:-p) exec "$REHEARSAL_DOCKER" compose -p "$REHEARSAL_PROJECT" "${@:4}" ;;
+  *) exec "$REHEARSAL_DOCKER" "$@" ;;
+esac
+SH
+chmod +x "$automatic/bin/"{git,docker-host}
+ssh-keygen -q -t ed25519 -N '' -f "$automatic/key"
+printf 'enterprise-agent-production %s\n' "$(cat "$automatic/key.pub")" > "$automatic/state/auto-release-signers"
+{
+  printf '%s\n' EA-DEPLOY-3 "$GITHUB_SHA" "$(cat "$release_dir/deployment-base-knowledge-only")"
+  for service in API WEB BROWSER_RUNNER KNOWLEDGE_WORKER KNOWLEDGE_PREVIEW; do
+    sed -n "s/^EA_RELEASE_${service}_IMAGE=//p" "$release_dir/release.env"
+  done
+} > "$automatic/request"
+ssh-keygen -q -Y sign -f "$automatic/key" -n enterprise-agent-production-v1 "$automatic/request"
+if ! {
+  printf '%s\n' EA-AUTO-DEPLOY-1
+  cat "$automatic/request"
+  base64 -w0 "$automatic/request.sig"
+  printf '\n'
+} | PATH="$automatic/bin:$PATH" EA_DEPLOY_ROOT="$automatic/project" EA_DOCKER_BIN="$automatic/bin/docker-host" \
+  bash "$automatic/state/auto-release.sh"; then
+  if [[ -s "$automatic/state/latest-operation" ]]; then
+    tail -n 100 "$(cat "$automatic/state/latest-operation")/operation.log"
+  fi
+  exit 1
+fi
+active_profile="$(cat "$automatic/state/current-release-profile")"
+cmp deploy/production/receiver.sh "$automatic/state/releases/$active_profile/deploy/production/receiver.sh"
+[[ "$(docker inspect --format '{{index .Config.Labels "io.enterprise-agent.release.profile"}}' "$(native_compose ps -q web)")" == managed ]]
+check_web
+check_message "$upgraded_db"
+echo "自动发布入口已用真实容器验收接收器和 Compose 联合变更，并保留原有数据。"

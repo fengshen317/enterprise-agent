@@ -53,6 +53,8 @@ jobs:
           cp deploy/production/{receiver.sh,base-fingerprint.sh,windows-update.cmd} "$release_dir/deploy/production/"
           cp deploy/production/{setup-cloud-release.cmd,stage-cloud-config.sh} "$release_dir/deploy/production/"
           cp deploy/production/{setup-knowledge-release.cmd,stage-knowledge-config.sh} "$release_dir/deploy/production/"
+          cp deploy/production/{windows-enable-auto-release.cmd,install-auto-release.sh,auto-release.sh,windows-entry.cmd} \
+            "$release_dir/deploy/production/"
           seccomp="$release_dir/deploy/production/seccomp-playwright-1.60.0.json"
           curl --fail --silent --show-error --retry 3 --max-time 30 \
             'https://raw.githubusercontent.com/microsoft/playwright/v1.60.0/utils/docker/seccomp_profile.json' -o "$seccomp"
@@ -200,9 +202,17 @@ jobs:
             echo "生产接收端已通过只读检查，等待启用自动部署。"
             exit 0
           fi
-          if ! printf '%s\n' EA-VERIFY-3 | ssh "${ssh_args[@]}" "$SSH_HOST" verify; then
-            echo '::error::生产部署需要纯原生知识库接收器及主机配置。请按发布文档在生产机完成一次初始化。'
+          if ! printf '%s\n' EA-AUTO-VERIFY-1 | ssh "${ssh_args[@]}" "$SSH_HOST" verify; then
+            echo '::error::请先在生产机运行一次 windows-enable-auto-release.cmd。'
             exit 1
           fi
+          request="$ssh_dir/request"
           printf '%s\n' EA-DEPLOY-3 "$GITHUB_SHA" "$base" "$api" "$web" "$browser" "$worker" "$preview" \
-            | ssh "${ssh_args[@]}" "$SSH_HOST" deploy
+            > "$request"
+          ssh-keygen -Y sign -f "$ssh_dir/key" -n enterprise-agent-production-v1 "$request"
+          {
+            printf '%s\n' EA-AUTO-DEPLOY-1
+            cat "$request"
+            base64 -w0 "$request.sig"
+            printf '\n'
+          } | ssh "${ssh_args[@]}" "$SSH_HOST" deploy

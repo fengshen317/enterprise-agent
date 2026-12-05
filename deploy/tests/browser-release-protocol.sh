@@ -2,6 +2,7 @@
 set -euo pipefail
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+export MOCK_GIT="$(command -v git)"
 temp_root="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
 work="$(mktemp -d "$temp_root/ea-production-protocol.XXXXXXXX")"
 [[ "$work" == "$temp_root"/ea-production-protocol.* && -d "$work" && ! -L "$work" ]]
@@ -134,8 +135,17 @@ esac
 SH
 cat > "$work/bin/git" <<'SH'
 #!/usr/bin/env bash
-[[ "$1" == ls-remote ]] || exit 70
-printf '%s\trefs/heads/main\n' "$MOCK_COMMIT"
+if [[ "$1" == ls-remote ]]; then
+  printf '%s\trefs/heads/main\n' "$MOCK_COMMIT"
+  exit 0
+fi
+args=("$@")
+for index in "${!args[@]}"; do
+  if [[ "${args[$index]}" == https://github.com/fengshen317/enterprise-agent.git ]]; then
+    args[$index]="${MOCK_GIT_SOURCE:?}"
+  fi
+done
+exec "$MOCK_GIT" "${args[@]}"
 SH
 chmod +x "$work/bin/"{docker,curl,git}
 export EA_DEPLOY_ROOT="$work/root" EA_DOCKER_BIN="$work/bin/docker" PATH="$work/bin:$PATH"
@@ -217,3 +227,50 @@ grep -Fq 'native knowledge services are running and legacy RAGFlow containers ar
 [[ "$(cat "$MOCK_STATE/knowledge-preview")" == "$MOCK_PREVIEW" ]]
 [[ ! -s "$MOCK_STATE/ragflow" && ! -s "$MOCK_STATE/ragflow-objects" ]]
 printf 'PASS: 初次启用纯原生服务成功且 RAGFlow 已停止，模型探针失败时保留旧入口。\n'
+
+# 用独立 Git 主分支和实签名覆盖取档、切换配置、故障回退与重试。
+cp "$repo/deploy/production/auto-release.sh" "$work/state/"
+printf 'EA_DEPLOY_DOMAIN=release-test.invalid\n' > "$work/root/.env"
+cp -R "$work/root" "$work/upstream"
+mkdir -p "$work/upstream/deploy/production"
+cp "$repo/deploy/production/"{receiver.sh,base-fingerprint.sh} "$work/upstream/deploy/production/"
+printf '\n# 本次演练使用的新接收器\n' >> "$work/upstream/deploy/production/receiver.sh"
+printf '\n# 本次演练使用的新 Compose\n' >> "$work/upstream/compose.funnel.yaml"
+"$MOCK_GIT" -C "$work/upstream" init -q -b main
+"$MOCK_GIT" -C "$work/upstream" config core.autocrlf false
+"$MOCK_GIT" -C "$work/upstream" add -- .
+"$MOCK_GIT" -C "$work/upstream" -c user.name=rehearsal -c user.email=rehearsal@example.invalid commit -qm rehearsal
+export MOCK_GIT_SOURCE="$work/upstream"
+export MOCK_COMMIT
+MOCK_COMMIT="$("$MOCK_GIT" -C "$work/upstream" rev-parse HEAD)"
+new_fingerprint="$(cd "$work/upstream" && bash deploy/production/base-fingerprint.sh --knowledge-only)"
+[[ "$new_fingerprint" != "$standalone" ]]
+ssh-keygen -q -t ed25519 -N '' -f "$work/key"
+printf 'enterprise-agent-production %s\n' "$(cat "$work/key.pub")" > "$work/state/auto-release-signers"
+printf '%s\n' EA-DEPLOY-3 "$MOCK_COMMIT" "$new_fingerprint" "$api" "$web" "$browser" "$MOCK_WORKER" "$MOCK_PREVIEW" > "$work/request"
+ssh-keygen -q -Y sign -f "$work/key" -n enterprise-agent-production-v1 "$work/request"
+receive_auto() {
+  { printf '%s\n' EA-AUTO-DEPLOY-1; cat "$1"; base64 < "$work/request.sig" | tr -d '\n\r'; printf '\n'; } \
+    | bash "$work/state/auto-release.sh"
+}
+printf '%s\n' EA-AUTO-VERIFY-1 | bash "$work/state/auto-release.sh" | grep -Fq 'automatic release protocol 1'
+sed "s/$new_fingerprint/$standalone/" "$work/request" > "$work/tampered"
+if receive_auto "$work/tampered" > "$work/result" 2>&1; then exit 1; fi
+grep -Fq 'signature could not be verified' "$work/result" || { cat "$work/result"; exit 1; }
+[[ ! -e "$work/state/releases" && ! -e "$work/state/deploy.lock" ]]
+
+if MOCK_SMOKE_FAIL=1 receive_auto "$work/request" > "$work/result" 2>&1; then exit 1; fi
+grep -Fq 'ROLLBACK OK' "$work/result" || { cat "$work/result"; exit 1; }
+[[ ! -e "$work/state/current-release-profile" && ! -e "$work/state/deploy.lock" ]]
+[[ "$(bash "$work/state/base-fingerprint.sh" --knowledge-only)" == "$standalone" ]]
+
+receive_auto "$work/request" > "$work/result" 2>&1 || { cat "$work/result"; exit 1; }
+grep -Fq "production API, Web and existing data verified at $MOCK_COMMIT" "$work/result"
+profile="$(cat "$work/state/current-release-profile")"
+cmp "$work/upstream/compose.funnel.yaml" "$work/state/releases/$profile/compose.funnel.yaml"
+cmp "$work/upstream/deploy/production/receiver.sh" "$work/state/releases/$profile/deploy/production/receiver.sh"
+[[ ! -e "$work/state/deploy.lock" && "$(bash "$work/state/base-fingerprint.sh" --knowledge-only)" == "$standalone" ]]
+receive_auto "$work/request" > "$work/result" 2>&1 || { cat "$work/result"; exit 1; }
+grep -Fq 'requested images are already running and healthy' "$work/result"
+[[ "$(cat "$work/state/current-release-profile")" == "$profile" ]]
+printf 'PASS: 已签名的新版接收器和 Compose 已自动切换，签名错误、回滚和重复发布已验收。\n'
