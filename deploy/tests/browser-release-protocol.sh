@@ -240,7 +240,9 @@ printf '\n# 本次演练使用的新 Compose\n' >> "$work/upstream/compose.funne
 "$MOCK_GIT" -C "$work/upstream" config core.autocrlf false
 "$MOCK_GIT" -C "$work/upstream" add -- .
 "$MOCK_GIT" -C "$work/upstream" -c user.name=rehearsal -c user.email=rehearsal@example.invalid commit -qm rehearsal
-export MOCK_GIT_SOURCE="$work/upstream"
+MOCK_GIT_SOURCE="$work/upstream"
+if command -v cygpath >/dev/null; then MOCK_GIT_SOURCE="$(cygpath -am "$MOCK_GIT_SOURCE")"; fi
+export MOCK_GIT_SOURCE
 export MOCK_COMMIT
 MOCK_COMMIT="$("$MOCK_GIT" -C "$work/upstream" rev-parse HEAD)"
 new_fingerprint="$(cd "$work/upstream" && bash deploy/production/base-fingerprint.sh --knowledge-only)"
