@@ -239,6 +239,8 @@ class KnowledgeBaseView(BaseModel):
 
     id: UUID
     name: str
+    engine: str = "ragflow"
+    migration_phase: str | None = None
     description: str
     visibility: str
     status: str
@@ -260,6 +262,14 @@ class KnowledgeDocumentView(BaseModel):
     kb_id: UUID
     restricted: bool = False
     name: str
+    version_number: int = 1
+    version_root_id: UUID | None = None
+    is_current: bool = True
+    published_at: datetime | None = None
+    change_summary: str = ""
+    original_available: bool = False
+    preview_status: str | None = None
+    searchable: bool = False
     mime: str
     size: int
     sha256: str
@@ -273,11 +283,40 @@ class KnowledgeDocumentView(BaseModel):
     updated_at: datetime
 
 
+class KnowledgeDocumentPage(BaseModel):
+    """当前筛选结果和基于可读文档生成的全库筛选项。"""
+
+    items: list[KnowledgeDocumentView]
+    total: int
+    file_types: list[str]
+    statuses: list[str]
+    has_pending: bool
+
+
+class KnowledgeDocumentVersionView(KnowledgeDocumentView):
+    """在通过版本读取鉴权后公开提交人的显示名称。"""
+
+    uploaded_by_name: str
+
+
 class DocumentReaders(BaseModel):
     """受限文档的完整读取名单；空名单关闭所有内容访问。"""
 
     model_config = ConfigDict(extra="forbid")
     user_ids: list[UUID] = Field(max_length=MAX_DOCUMENT_READERS)
+
+
+class KnowledgeVersionActivation(BaseModel):
+    """发布版本时核对用户审查过的生效版本。"""
+
+    expected_current_id: UUID
+
+
+class KnowledgeVersionDiff(BaseModel):
+    """按原文章节提取的版本正文差异。"""
+
+    lines: list[str]
+    truncated: bool
 
 
 class KnowledgeAccessMember(BaseModel):
@@ -319,6 +358,9 @@ class KnowledgeChunk(BaseModel):
     document_id: UUID
     document_name: str
     similarity: float | None = None
+    version_number: int | None = None
+    chunk_id: UUID | None = None
+    index_run_id: UUID | None = None
     positions: list[Any] = Field(default_factory=list)
 
 

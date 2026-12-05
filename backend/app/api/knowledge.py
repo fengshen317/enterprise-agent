@@ -1,13 +1,15 @@
 """知识库与文档管理接口，权限始终由服务端绑定。"""
 
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, Query, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
+from starlette.types import Receive, Scope, Send
 
 from app.api.auth import ScopeDependency
 from app.core.errors import ApplicationError
@@ -18,12 +20,30 @@ from app.schemas.knowledge import (
     KnowledgeBaseInput,
     KnowledgeBaseView,
     KnowledgeChunkPage,
+    KnowledgeDocumentPage,
+    KnowledgeDocumentVersionView,
     KnowledgeDocumentView,
+    KnowledgeVersionActivation,
+    KnowledgeVersionDiff,
     RetrievalTestInput,
     RetrievalTestResult,
 )
 from app.services.knowledge import KnowledgeService
+from app.services.knowledge_objects import KnowledgeObjectRangeError, KnowledgeObjectRead
 from app.services.ragflow_models import RagflowModelService
+
+
+class DocumentStreamResponse(StreamingResponse):
+    """在响应头发送或正文传输中断时释放已打开的对象流。"""
+
+    close_file: Callable[[], Awaitable[None]]
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """与 ASGI 文件响应共享一个确定的释放点。"""
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.close_file()
 
 router = APIRouter(prefix="/api", tags=["知识库"])
 INLINE_MIME = {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "text/plain"}
@@ -141,10 +161,10 @@ async def delete_knowledge_base(kb_id: UUID, request: Request, scope: ScopeDepen
 
 @router.post("/knowledge-bases/{kb_id}/retrieval-test", response_model=RetrievalTestResult)
 async def retrieval_test(
-    kb_id: UUID, body: RetrievalTestInput, request: Request, scope: ScopeDependency
+    kb_id: UUID, body: RetrievalTestInput, request: Request, scope: ScopeDependency, shadow: bool = False,
 ) -> RetrievalTestResult:
     """在详情页直接测试检索召回，不经过 Agent 工具。"""
-    return await service(request).search_test(scope, kb_id, body)
+    return await service(request).search_test(scope, kb_id, body, shadow=shadow)
 
 
 @router.post("/knowledge-bases/{kb_id}/reparse-documents", response_model=list[KnowledgeDocumentView])
@@ -160,6 +180,7 @@ async def upload_document(
     scope: ScopeDependency,
     file: Annotated[UploadFile, File(description="待上传文档")],
     readers: Annotated[str | None, Form(max_length=4000)] = None,
+    idempotency_key: Annotated[str | None, Header(max_length=100)] = None,
 ) -> KnowledgeDocumentView:
     """上传文件，随后写入解析配置并触发解析。
 
@@ -189,6 +210,7 @@ async def upload_document(
         content,
         file.content_type or "application/octet-stream",
         access,
+        idempotency_key=idempotency_key,
     )
 
 
@@ -205,6 +227,20 @@ async def list_documents(kb_id: UUID, request: Request, scope: ScopeDependency) 
         文档列表。
     """
     return await service(request).list_documents(scope, kb_id)
+
+
+@router.get("/knowledge-bases/{kb_id}/documents/page", response_model=KnowledgeDocumentPage)
+async def list_document_page(
+    kb_id: UUID, request: Request, scope: ScopeDependency,
+    q: Annotated[str, Query(max_length=255)] = "",
+    file_type: Annotated[str, Query(max_length=255)] = "",
+    status: Annotated[str, Query(max_length=20)] = "",
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    refresh: bool = False,
+) -> KnowledgeDocumentPage:
+    """分页列出有权读取的当前文档并返回筛选项。"""
+    return await service(request).list_document_page(scope, kb_id, q, file_type, status, offset, limit, refresh)
 
 
 @router.get("/knowledge-bases/{kb_id}/access-members", response_model=list[KnowledgeAccessMember])
@@ -247,28 +283,87 @@ async def get_document(document_id: UUID, request: Request, scope: ScopeDependen
     return await service(request).get_document(scope, document_id)
 
 
+@router.head("/knowledge-documents/{document_id}/file")
 @router.get("/knowledge-documents/{document_id}/file")
-async def download_document_file(document_id: UUID, request: Request, scope: ScopeDependency) -> StreamingResponse:
+async def download_document_file(
+    document_id: UUID, request: Request, scope: ScopeDependency, download: bool = False, preview: bool = False
+) -> Response:
     """鉴权后流式代理原文件，支持浏览器内联预览或下载。"""
-    download = await service(request).open_document_file(scope, document_id)
-    mime = download.view.mime.split(";")[0].strip().lower()
+    try:
+        byte_range = request.headers.get("range") if request.method == "GET" else None
+        original = await service(request).open_document_file(scope, document_id, byte_range, preview=preview)
+    except KnowledgeObjectRangeError as exc:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{exc.size}", "Cache-Control": "no-store"})
+    mime = original.view.mime.split(";")[0].strip().lower()
     inline = mime in INLINE_MIME or mime == "text/markdown"
     if mime == "text/markdown":
         mime = "text/plain"
     elif not inline:
         mime = "application/octet-stream"
-    disposition = "inline" if inline else "attachment"
+    disposition = "inline" if inline and not download else "attachment"
     headers = {
-        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(download.view.name)}",
+        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(original.view.name)}",
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store",
     }
     if mime == "text/plain":
         # 文本预览不需要脚本能力；HTML/SVG 已强制下载，这里只做最小加固。
         headers["Content-Security-Policy"] = "sandbox"
-    if download.file.content_length is not None:
-        headers["Content-Length"] = str(download.file.content_length)
-    return StreamingResponse(download.file.stream(), media_type=mime, headers=headers)
+    if original.file.content_length is not None:
+        headers["Content-Length"] = str(original.file.content_length)
+    if original.supports_ranges:
+        headers["Accept-Ranges"] = "bytes"
+    if original.content_range is not None:
+        headers["Content-Range"] = original.content_range
+    close_file = original.file.close if isinstance(original.file, KnowledgeObjectRead) else original.file.aclose
+    if request.method == "HEAD":
+        await close_file()
+        return Response(media_type=mime, headers=headers)
+    response = DocumentStreamResponse(
+        original.file.stream(), status_code=original.status_code, media_type=mime, headers=headers,
+    )
+    response.close_file = close_file
+    return response
+
+
+@router.get("/knowledge-documents/{document_id}/versions", response_model=list[KnowledgeDocumentVersionView])
+async def document_versions(
+    document_id: UUID, request: Request, scope: ScopeDependency,
+) -> list[KnowledgeDocumentVersionView]:
+    """使用当前权限列出同一逻辑文档的历史版本。"""
+    return await service(request).versions(scope, document_id)
+
+
+@router.post("/knowledge-documents/{document_id}/versions", response_model=KnowledgeDocumentView, status_code=201)
+async def upload_document_version(
+    document_id: UUID, request: Request, scope: ScopeDependency,
+    file: Annotated[UploadFile, File(description="新版本文件")],
+    change_summary: Annotated[str, Form(max_length=1000)] = "",
+    idempotency_key: Annotated[str | None, Header(max_length=100)] = None,
+) -> KnowledgeDocumentView:
+    """上传草稿版本，并继续使用原文档的读取范围。"""
+    executor = service(request)
+    content = await file.read(executor.settings.knowledge_max_file_bytes + 1)
+    return await executor.upload_version(
+        scope, document_id, Path(file.filename or "未命名文档").name, content,
+        file.content_type or "application/octet-stream", change_summary.strip(), idempotency_key,
+    )
+
+
+@router.get("/knowledge-documents/{document_id}/version-diff", response_model=KnowledgeVersionDiff)
+async def document_version_diff(
+    document_id: UUID, against: UUID, request: Request, scope: ScopeDependency,
+) -> KnowledgeVersionDiff:
+    """对比同一逻辑文档的两个获准版本。"""
+    return await service(request).version_diff(scope, document_id, against)
+
+
+@router.post("/knowledge-documents/{document_id}/activate-version", response_model=KnowledgeDocumentView)
+async def activate_document_version(
+    document_id: UUID, body: KnowledgeVersionActivation, request: Request, scope: ScopeDependency,
+) -> KnowledgeDocumentView:
+    """用用户审查时的当前版本作并发条件。"""
+    return await service(request).activate_version(scope, document_id, body.expected_current_id)
 
 
 @router.get("/knowledge-documents/{document_id}/chunks", response_model=KnowledgeChunkPage)

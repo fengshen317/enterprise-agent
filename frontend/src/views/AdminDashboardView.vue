@@ -52,7 +52,8 @@ watch([() => auth.selectedWorkspaceId, workspaceAdmin, systemAdmin, revision], (
     })
   }
   if (systemAdmin.value) void loadValue(getEmbeddingStatus().then(status =>
-    status.environment_override || status.model?.name || (status.state === 'not_connected' ? '待连接 RAGFlow' : '待配置')),
+    status.native_model?.name || status.environment_override || status.model?.name
+      || (status.state === 'not_connected' ? '待连接 RAGFlow' : '待配置')),
   value => { model.value = value })
 }, { immediate: true })
 </script>

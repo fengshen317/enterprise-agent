@@ -53,8 +53,9 @@ def ensure_password(directory: Path, variable: str, *, owner: int, data_markers:
 
 
 def main() -> int:
-    """在数据库启动前生成并交付两个独立的密码文件。"""
+    """在数据库启动前为当前启用的服务初始化独立密码文件。"""
     os.umask(0o077)
+    initialize_legacy = os.environ.get("EA_INIT_RAGFLOW_CREDENTIALS", "true") == "true"
     try:
         ensure_password(
             Path("/run/ea-postgres"),
@@ -62,25 +63,26 @@ def main() -> int:
             owner=API_UID,
             data_markers=(Path("/var/lib/ea-existing/postgres/PG_VERSION"),),
         )
-        search_data = Path("/var/lib/ea-existing/elasticsearch")
-        ensure_password(
-            Path("/run/ea-ragflow"),
-            "EA_RAGFLOW_SERVICE_PASSWORD",
-            owner=ELASTICSEARCH_UID,
-            data_markers=(
-                Path("/var/lib/ea-existing/mysql/mysql"),
-                search_data / "nodes",
-                search_data / "_state",
-                search_data / "indices",
-            ),
-        )
+        if initialize_legacy:
+            search_data = Path("/var/lib/ea-existing/elasticsearch")
+            ensure_password(
+                Path("/run/ea-ragflow"),
+                "EA_RAGFLOW_SERVICE_PASSWORD",
+                owner=ELASTICSEARCH_UID,
+                data_markers=(
+                    Path("/var/lib/ea-existing/mysql/mysql"),
+                    search_data / "nodes",
+                    search_data / "_state",
+                    search_data / "indices",
+                ),
+            )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except OSError:
         print("无法初始化服务密码，请检查 Compose 凭据卷和数据卷权限。", file=sys.stderr)
         return 1
-    print("PostgreSQL 和 RAGFlow 的服务密码已就绪。")
+    print("已启用服务的密码已就绪。")
     return 0
 
 

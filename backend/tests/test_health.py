@@ -6,6 +6,8 @@ from fastapi import FastAPI, Request
 from httpx import AsyncClient
 from sqlalchemy.exc import OperationalError
 
+from app.api.health import SCHEMA_VERSION
+
 
 async def test_liveness_does_not_query_database(client: AsyncClient, session: AsyncMock) -> None:
     """数据库异常不应影响进程存活判断。
@@ -48,6 +50,24 @@ async def test_readiness_requires_schema(client: AsyncClient, session: AsyncMock
     response = await client.get("/api/health/ready")
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "SCHEMA_NOT_READY"
+
+
+async def test_native_only_readiness_requires_retiring_every_legacy_library(
+    app: FastAPI, client: AsyncClient, session: AsyncMock,
+) -> None:
+    """旧库退出检查只在启用纯原生部署时影响就绪。"""
+    app.state.settings.knowledge_enabled = True
+    app.state.settings.knowledge_legacy_enabled = False
+    unavailable = await client.get("/api/health/ready")
+    assert unavailable.status_code == 503
+    assert unavailable.json()["error"]["code"] == "KNOWLEDGE_NATIVE_REQUIRED"
+
+    app.state.settings.knowledge_native_enabled = True
+    session.scalar.side_effect = [SCHEMA_VERSION, True, SCHEMA_VERSION, False]
+    blocked = await client.get("/api/health/ready")
+    assert blocked.status_code == 503
+    assert blocked.json()["error"]["code"] == "KNOWLEDGE_RETIREMENT_PENDING"
+    assert (await client.get("/api/health/ready")).json()["status"] == "ready"
 
 
 async def test_database_failure_is_sanitized(client: AsyncClient, session: AsyncMock) -> None:

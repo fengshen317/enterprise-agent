@@ -1,0 +1,602 @@
+"""由 PostgreSQL 驱动的原生知识库构建与召回。"""
+
+import asyncio
+import hashlib
+import logging
+import re
+import unicodedata
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4, uuid5
+
+from sqlalchemy import ColumnElement, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import Settings
+from app.core.errors import ApplicationError
+from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentGrant, KnowledgeIndexedChunk
+from app.schemas.auth import ResourceScope
+from app.schemas.knowledge import KnowledgeChunk
+from app.services.knowledge_migration import (
+    READ_ONLY_MIGRATION_PHASES,
+    REPLAY_LEGACY_PHASE,
+    complete_native_upload,
+    document_snapshot,
+    migration_changes,
+)
+from app.services.knowledge_objects import KnowledgeObjectError, KnowledgeObjectNotFound, S3KnowledgeObjectStore
+from app.services.knowledge_parsing import KnowledgeParsingError, parse_knowledge_document
+from app.services.knowledge_previews import KnowledgePreviews
+from app.services.knowledge_vectors import VECTOR_BATCH_SIZE, KnowledgeVectors
+
+logger = logging.getLogger(__name__)
+POLL_SECONDS = 2
+BUILD_TIMEOUT_SECONDS = 480
+LEASE_SECONDS = 600
+MAX_ATTEMPTS = 3
+RUN_QUERY_BATCH_SIZE = 500
+UPLOAD_RECONCILIATION_SECONDS = 120
+RRF_OFFSET = 60
+MIGRATION_CHECK_CONCURRENCY = 8
+IDENTIFIER_PATTERN = re.compile(r"[A-Z0-9]+(?:[-_./][A-Z0-9]+)*", re.ASCII)
+
+
+def identifier_terms(value: str) -> list[str]:
+    """统一全半角和大小写，保留带字母的编号或多段编号。"""
+    tokens = IDENTIFIER_PATTERN.findall(unicodedata.normalize("NFKC", value).upper())
+    return list(dict.fromkeys(
+        token for token in tokens
+        if len(token) >= 3 and any(c.isdigit() for c in token)
+        and (any(c.isalpha() for c in token) or any(c in "-_./" for c in token))
+    ))
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeBuild:
+    """独立运行的输入快照，旧进程迟到时只会写到旧运行。"""
+
+    id: UUID
+    document_id: UUID
+    kb_id: UUID
+    workspace_id: UUID
+    filename: str
+    object_key: str
+    digest: str
+    model: str
+    revision: str
+    attempt: int
+    shadow: bool = False
+
+
+async def has_retirement_blockers(session: AsyncSession) -> bool:
+    """旧引擎库、试切库及正在准备回放的库均阻止退役。"""
+    check = select(KnowledgeBase.id).where(or_(
+        KnowledgeBase.backend != "native",
+        KnowledgeBase.migration_phase.in_(READ_ONLY_MIGRATION_PHASES),
+    ))
+    return bool(await session.scalar(select(check.exists())))
+
+
+class NativeKnowledge:
+    """持久化处理原件并把检索权限留在 PostgreSQL。"""
+
+    def __init__(
+        self, factory: async_sessionmaker[AsyncSession], settings: Settings,
+        objects: S3KnowledgeObjectStore, vectors: KnowledgeVectors,
+    ) -> None:
+        """绑定独立 session 工厂与机房内服务。"""
+        self.factory = factory
+        self.settings = settings
+        self.objects = objects
+        self.vectors = vectors
+
+    @classmethod
+    def configured(cls, factory: async_sessionmaker[AsyncSession], settings: Settings) -> "NativeKnowledge":
+        """从同一配置构造 API 与后台进程使用的服务。"""
+        required = (
+            settings.knowledge_s3_url, settings.knowledge_qdrant_url, settings.knowledge_embedding_url,
+            settings.knowledge_embedding_model, settings.knowledge_s3_bucket,
+            settings.knowledge_s3_access_key.get_secret_value(), settings.knowledge_s3_secret_key.get_secret_value(),
+        )
+        if not all(value.strip() for value in required):
+            raise ValueError("原生知识库需要配置 MinIO、Qdrant 和嵌入模型")
+        return cls(
+            factory, settings,
+            S3KnowledgeObjectStore(
+                settings.knowledge_s3_url, settings.knowledge_s3_bucket,
+                settings.knowledge_s3_access_key.get_secret_value(),
+                settings.knowledge_s3_secret_key.get_secret_value(), settings.knowledge_s3_region,
+            ),
+            KnowledgeVectors(settings),
+        )
+
+    async def aclose(self) -> None:
+        """释放 MinIO、嵌入模型和 Qdrant 客户端。"""
+        try:
+            await self.vectors.aclose()
+        finally:
+            await asyncio.to_thread(self.objects.close)
+
+    async def set_migration_phase(self, kb_id: UUID, phase: str) -> int:
+        """原子切换单库试读、恢复旧路由或暂停回放目标库写入。"""
+        verified = await self._verify_staged(kb_id) if phase == "trial" else None
+        async with self.factory.begin() as session:
+            kb = await session.get(KnowledgeBase, kb_id, with_for_update=True)
+            if kb is None or kb.status != "ready":
+                raise ApplicationError("KNOWLEDGE_NOT_READY", "只能切换已就绪的知识库", 409)
+            docs = list(await session.scalars(select(KnowledgeDocument).where(
+                KnowledgeDocument.kb_id == kb_id, KnowledgeDocument.workspace_id == kb.workspace_id,
+            ).order_by(KnowledgeDocument.id).with_for_update()))
+            if phase in {"replay", "resume"}:
+                allowed = {"released", "replay"}
+                if phase == "resume":
+                    allowed.add(REPLAY_LEGACY_PHASE)
+                if kb.backend != "native" or kb.migration_phase not in allowed:
+                    raise ApplicationError("KNOWLEDGE_MIGRATION_STATE", "只有已放开写入的迁移库可准备回放", 409)
+                if phase == "replay" and any(
+                    doc.status in {"uploading", "uploaded", "parsing", "configuring"} for doc in docs
+                ):
+                    raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", "请等待进行中的上传和索引完成", 409)
+                kb.migration_phase = "replay" if phase == "replay" else "released"
+            elif phase == "trial":
+                if kb.backend != "ragflow" or kb.migration_phase != "staging":
+                    raise ApplicationError("KNOWLEDGE_MIGRATION_STATE", "此库尚未处于影子索引阶段", 409)
+                if (kb.staged_embedding_model, kb.staged_embedding_revision) != (
+                    self.settings.knowledge_embedding_model, self.settings.knowledge_embedding_revision,
+                ):
+                    raise ApplicationError("KNOWLEDGE_MIGRATION_MODEL_CHANGED", "嵌入配置与暂存索引不符", 409)
+                if not docs or any(
+                    doc.status not in {"ready", "failed"} or doc.staged_run_id is None
+                    or doc.staged_sha256 != doc.sha256 or not doc.staged_chunk_count
+                    for doc in docs
+                ):
+                    raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", "仍有未对账或处理中原件", 409)
+                current = {(doc.id, doc.staged_run_id, doc.sha256, doc.size, doc.staged_chunk_count) for doc in docs}
+                if (kb.migration_sequence, current) != verified:
+                    raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", "核验期间文档清单已变化，请重新核验", 409)
+                for doc in docs:
+                    doc.legacy_index_state = {
+                        "status": doc.status, "progress": doc.progress,
+                        "chunk_count": doc.chunk_count, "token_count": doc.token_count,
+                        "error_code": doc.error_code, "error_message": doc.error_message,
+                    }
+                    doc.object_key = f"ws/{kb.workspace_id}/kb/{kb.id}/doc/{doc.id}/original"
+                    doc.active_run_id = doc.staged_run_id
+                    doc.status = "ready"
+                    doc.progress, doc.chunk_count, doc.token_count = 1, doc.staged_chunk_count or 0, 0
+                    doc.error_code, doc.error_message = None, None
+                kb.legacy_embedding_model, kb.legacy_embedding_revision = kb.embedding_model, kb.embedding_revision
+                kb.embedding_model = self.settings.knowledge_embedding_model
+                kb.embedding_revision = self.settings.knowledge_embedding_revision
+                kb.backend, kb.migration_phase = "native", "trial"
+                kb.migration_verified_sequence = kb.migration_sequence
+            elif kb.backend != "native" or kb.migration_phase != "trial":
+                raise ApplicationError("KNOWLEDGE_MIGRATION_STATE", "只允许处理处于只读试切的知识库", 409)
+            elif phase == "rollback":
+                if any(doc.legacy_index_state is None for doc in docs):
+                    raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", "旧索引快照不完整", 409)
+                for doc in docs:
+                    for name, value in (doc.legacy_index_state or {}).items():
+                        setattr(doc, name, value)
+                    doc.legacy_index_state = None
+                    doc.object_key, doc.active_run_id = None, None
+                kb.embedding_model = kb.legacy_embedding_model or ""
+                kb.embedding_revision = kb.legacy_embedding_revision or ""
+                kb.backend, kb.migration_phase = "ragflow", "staging"
+                kb.migration_verified_sequence = None
+            elif phase == "release":
+                kb.migration_phase = "released"
+                kb.migration_release_sequence = kb.migration_sequence
+            else:
+                raise ValueError("未知迁移状态")
+            kb.updated_at = datetime.now(UTC)
+            return len(docs)
+
+    async def _verify_staged(self, kb_id: UUID) -> tuple[int, set[tuple[UUID, UUID | None, str, int, int | None]]]:
+        """在加写锁前逐份核验真实原件与索引点数。"""
+        async with self.factory() as session:
+            kb = await session.get(KnowledgeBase, kb_id)
+            if kb is None or kb.backend != "ragflow" or kb.migration_phase != "staging":
+                raise ApplicationError("KNOWLEDGE_MIGRATION_STATE", "此库尚未处于影子索引阶段", 409)
+            if (kb.staged_embedding_model, kb.staged_embedding_revision) != (
+                self.settings.knowledge_embedding_model, self.settings.knowledge_embedding_revision,
+            ):
+                raise ApplicationError("KNOWLEDGE_MIGRATION_MODEL_CHANGED", "嵌入配置与暂存索引不符", 409)
+            docs = list(await session.scalars(select(KnowledgeDocument).where(KnowledgeDocument.kb_id == kb.id)))
+        collection = self.vectors.collection(
+            self.settings.knowledge_embedding_model, self.settings.knowledge_embedding_revision,
+        )
+
+        async def check(doc: KnowledgeDocument) -> None:
+            """核验已登记的对象和确定性运行 ID。"""
+            if doc.staged_run_id is None or doc.staged_sha256 != doc.sha256 or not doc.staged_chunk_count:
+                raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", "尚有未完成原生索引的文档", 409)
+            key = f"ws/{kb.workspace_id}/kb/{kb.id}/doc/{doc.id}/original"
+            try:
+                head = await self.objects.head(key)
+            except KnowledgeObjectError as exc:
+                raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", f"无法核验原件 {doc.id}", 409) from exc
+            if (
+                head.content_length != doc.size or head.sha256 != doc.sha256
+                or await self.vectors.count_run(collection, doc.staged_run_id) != doc.staged_chunk_count
+            ):
+                raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", f"原件或向量点未对账 {doc.id}", 409)
+
+        for offset in range(0, len(docs), MIGRATION_CHECK_CONCURRENCY):
+            await asyncio.gather(*(check(doc) for doc in docs[offset : offset + MIGRATION_CHECK_CONCURRENCY]))
+        return kb.migration_sequence, {
+            (doc.id, doc.staged_run_id, doc.sha256, doc.size, doc.staged_chunk_count) for doc in docs
+        }
+
+    async def prepare_replay(self, kb_id: UUID, *, freeze: bool = True) -> dict[str, object]:
+        """冻结内容写入，核验并导出同一库水位的原件、版本、授权与变更。"""
+        if freeze:
+            await self.set_migration_phase(kb_id, "replay")
+        async with self.factory.begin() as session:
+            kb = await session.get(KnowledgeBase, kb_id, with_for_update=True)
+            if kb is None or kb.migration_phase != "replay":
+                raise ApplicationError("KNOWLEDGE_MIGRATION_STATE", "此库已退出回放准备", 409)
+            sequence = kb.migration_sequence
+            docs = list(await session.scalars(select(KnowledgeDocument).where(
+                KnowledgeDocument.kb_id == kb_id, KnowledgeDocument.workspace_id == kb.workspace_id,
+            ).order_by(KnowledgeDocument.version_number, KnowledgeDocument.id)))
+            grants = (await session.execute(select(
+                KnowledgeDocumentGrant.document_id, KnowledgeDocumentGrant.user_id,
+            ).join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeDocumentGrant.document_id).where(
+                KnowledgeDocument.kb_id == kb_id, KnowledgeDocumentGrant.workspace_id == kb.workspace_id,
+            ).order_by(KnowledgeDocumentGrant.document_id, KnowledgeDocumentGrant.user_id))).all()
+            readers: dict[UUID, list[str]] = {}
+            for doc_id, user_id in grants:
+                readers.setdefault(doc_id, []).append(str(user_id))
+            report: dict[str, object] = {
+                "library_id": str(kb_id),
+                "workspace_id": str(kb.workspace_id),
+                "sequence": sequence,
+                "release_sequence": kb.migration_release_sequence,
+                "verified_sequence": kb.migration_verified_sequence,
+                "legacy": {
+                    "shared_dataset_id": kb.ragflow_dataset_id, "restricted_dataset_id": kb.restricted_dataset_id,
+                    "embedding_model": kb.legacy_embedding_model, "embedding_revision": kb.legacy_embedding_revision,
+                },
+                "parser": {"id": kb.parser_id, "type": kb.parse_type, "config": kb.parser_config},
+                "documents": [
+                    {**document_snapshot(doc), "readers": readers.get(doc.version_root_id or doc.id, [])}
+                    for doc in docs
+                ],
+                "changes": await migration_changes(session, kb_id, kb.migration_release_sequence or 0),
+            }
+
+        async def check(doc: KnowledgeDocument) -> None:
+            """只核对本轮必须回放的原件，删除项保留逻辑墓碑。"""
+            if not doc.object_key:
+                raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", f"缺少版本原件 {doc.id}", 409)
+            try:
+                head = await self.objects.head(doc.object_key)
+            except KnowledgeObjectError as exc:
+                raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", f"无法读取版本原件 {doc.id}", 409) from exc
+            if head.content_length != doc.size or head.sha256 != doc.sha256:
+                raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", f"版本原件校验不匹配 {doc.id}", 409)
+
+        active_docs = [doc for doc in docs if doc.status not in {"deleting", "delete_failed"}]
+        for offset in range(0, len(active_docs), MIGRATION_CHECK_CONCURRENCY):
+            await asyncio.gather(*(check(doc) for doc in active_docs[offset : offset + MIGRATION_CHECK_CONCURRENCY]))
+        async with self.factory() as session:
+            current = await session.get(KnowledgeBase, kb_id)
+            if current is None or (current.migration_phase, current.migration_sequence) != ("replay", sequence):
+                raise ApplicationError("KNOWLEDGE_MIGRATION_INCOMPLETE", "核验期间授权或库状态已变化，请重新核验", 409)
+        return report
+
+    async def begin_staging(self, kb_id: UUID) -> None:
+        """先启动业务变更捕获，再读取旧库清单。"""
+        async with self.factory.begin() as session:
+            kb = await session.get(KnowledgeBase, kb_id, with_for_update=True)
+            if kb is None or kb.backend != "ragflow" or kb.status != "ready":
+                raise ApplicationError("KNOWLEDGE_MIGRATION_STATE", "只允许暂存已就绪的旧引擎库", 409)
+            kb.migration_phase = "staging"
+
+    async def _claim(self) -> KnowledgeBuild | None:
+        """领取待处理文档，接管超时任务时分配新的运行 ID。"""
+        now = datetime.now(UTC)
+        async with self.factory.begin() as session:
+            row = (await session.execute(
+                select(KnowledgeDocument, KnowledgeBase)
+                .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.kb_id)
+                .where(
+                    KnowledgeBase.backend == "native", KnowledgeBase.status == "ready",
+                    KnowledgeDocument.object_key.is_not(None),
+                    or_(
+                        KnowledgeDocument.status == "uploaded",
+                        (KnowledgeDocument.status == "parsing") & (KnowledgeDocument.index_lease_until <= now),
+                    ),
+                )
+                .order_by(KnowledgeDocument.updated_at, KnowledgeDocument.id)
+                .limit(1)
+                .with_for_update(of=KnowledgeDocument, skip_locked=True)
+            )).first()
+            if row is None:
+                return None
+            doc, kb = row
+            if doc.index_attempt >= MAX_ATTEMPTS:
+                doc.status = "failed"
+                doc.error_code = "KNOWLEDGE_INDEX_TIMEOUT"
+                doc.error_message = "多次处理未在期限内完成，可手动重试"
+                doc.pending_run_id = None
+                doc.index_lease_until = None
+                return None
+            if doc.object_key is None:
+                return None
+            run_id = uuid4()
+            doc.pending_run_id = run_id
+            doc.index_lease_until = now + timedelta(seconds=LEASE_SECONDS)
+            doc.index_attempt += 1
+            doc.status = "parsing"
+            doc.updated_at = now
+            return KnowledgeBuild(
+                run_id, doc.id, kb.id, kb.workspace_id, doc.name, doc.object_key, doc.sha256,
+                kb.embedding_model, kb.embedding_revision, doc.index_attempt,
+            )
+
+    async def stage(self, document_id: UUID, object_key: str, digest: str) -> str:
+        """索引已校验的旧原件，不修改旧库文档的当前状态。"""
+        async with self.factory.begin() as session:
+            doc = await session.get(KnowledgeDocument, document_id)
+            if doc is None or doc.sha256 != digest:
+                return "source_changed"
+            kb = await session.get(KnowledgeBase, doc.kb_id, with_for_update=True)
+            if kb is None or kb.backend != "ragflow" or kb.status != "ready":
+                return "source_changed"
+            model, revision = self.settings.knowledge_embedding_model, self.settings.knowledge_embedding_revision
+            if kb.staged_embedding_model is None:
+                kb.staged_embedding_model, kb.staged_embedding_revision = model, revision
+                kb.migration_phase = "staging"
+            elif (kb.staged_embedding_model, kb.staged_embedding_revision) != (model, revision):
+                raise ApplicationError("KNOWLEDGE_MIGRATION_MODEL_CHANGED", "暂存库的嵌入模型配置已改变", 409)
+            if doc.staged_run_id is not None and doc.staged_sha256 == digest:
+                return "indexed"
+            work = KnowledgeBuild(
+                uuid4(), doc.id, kb.id, kb.workspace_id, doc.name, object_key, digest, model, revision, 1, shadow=True,
+            )
+        async with asyncio.timeout(BUILD_TIMEOUT_SECONDS):
+            return "indexed" if await self._build(work) else "source_changed"
+
+    async def _build(self, work: KnowledgeBuild) -> bool:
+        """预备本次片段和向量，通过条件更新激活完整运行。"""
+        data = await self.objects.read(work.object_key, max_bytes=self.settings.knowledge_max_file_bytes)
+        if hashlib.sha256(data).hexdigest() != work.digest:
+            raise ApplicationError("KNOWLEDGE_FILE_CORRUPT", "文件校验失败", 502)
+        chunks = await asyncio.to_thread(
+            parse_knowledge_document, work.filename, data,
+            tesseract_command=self.settings.knowledge_tesseract_command or None,
+            pdftoppm_command=self.settings.knowledge_pdftoppm_command or None,
+            ocr_language=self.settings.knowledge_ocr_language,
+        )
+        if not chunks:
+            raise ApplicationError("KNOWLEDGE_NO_TEXT", "文件中没有可检索正文", 422)
+        collection = self.vectors.collection(work.model, work.revision)
+        await self.vectors.ensure_collection(collection)
+        for start in range(0, len(chunks), VECTOR_BATCH_SIZE):
+            batch = chunks[start : start + VECTOR_BATCH_SIZE]
+            vectors = await self.vectors.embed(work.model, [chunk.text for chunk in batch])
+            ids = [uuid5(work.id, str(i)) for i in range(start, start + len(batch))]
+            async with self.factory.begin() as session:
+                doc = await session.get(KnowledgeDocument, work.document_id, with_for_update=True)
+                if doc is None or doc.sha256 != work.digest or doc.status in {"deleting", "delete_failed"}:
+                    return False
+                if not work.shadow and (doc.pending_run_id != work.id or doc.status != "parsing"):
+                    return False
+                session.add_all([
+                    KnowledgeIndexedChunk(
+                        id=chunk_id, document_id=work.document_id, workspace_id=work.workspace_id,
+                        run_id=work.id, ordinal=ordinal, content=chunk.text, positions=chunk.positions,
+                        identifier_terms=identifier_terms(chunk.text),
+                    )
+                    for ordinal, (chunk_id, chunk) in enumerate(zip(ids, batch, strict=True), start=start)
+                ])
+            await self.vectors.upsert(collection, [
+                {
+                    "id": str(chunk_id), "vector": vector,
+                    "payload": {
+                        "workspace_id": str(work.workspace_id), "kb_id": str(work.kb_id),
+                        "document_id": str(work.document_id), "run_id": str(work.id),
+                    },
+                }
+                for chunk_id, vector in zip(ids, vectors, strict=True)
+            ])
+        async with self.factory.begin() as session:
+            if work.shadow:
+                kb = await session.get(KnowledgeBase, work.kb_id, with_for_update=True)
+                if kb is None or kb.backend != "ragflow" or kb.migration_phase != "staging":
+                    return False
+            doc = await session.get(KnowledgeDocument, work.document_id, with_for_update=True)
+            now = datetime.now(UTC)
+            if work.shadow:
+                if doc is None or doc.sha256 != work.digest or doc.status in {"deleting", "delete_failed"}:
+                    return False
+                doc.staged_run_id = work.id
+                doc.staged_sha256 = work.digest
+                doc.staged_chunk_count = len(chunks)
+                return True
+            if (
+                doc is None or doc.pending_run_id != work.id or doc.status != "parsing"
+                or doc.index_lease_until is None or doc.index_lease_until <= now
+            ):
+                return False
+            doc.active_run_id = work.id
+            doc.pending_run_id = None
+            doc.index_lease_until = None
+            doc.status = "ready"
+            if doc.version_root_id is None and doc.published_at is None:
+                doc.published_at = now
+            doc.progress = 1
+            doc.chunk_count = len(chunks)
+            doc.error_code = None
+            doc.error_message = None
+            doc.updated_at = now
+            return True
+
+    async def _mark_failure(self, work: KnowledgeBuild, code: str, message: str, retry: bool) -> None:
+        """把失败反馈写入当前文档，避免过期运行覆盖接管者。"""
+        async with self.factory.begin() as session:
+            doc = await session.get(KnowledgeDocument, work.document_id, with_for_update=True)
+            if doc is None or doc.pending_run_id != work.id or doc.status != "parsing":
+                return
+            now = datetime.now(UTC)
+            doc.updated_at = now
+            doc.error_code = code
+            doc.error_message = message
+            if retry and work.attempt < MAX_ATTEMPTS:
+                doc.index_lease_until = now + timedelta(seconds=10 * work.attempt)
+            else:
+                doc.status = "failed"
+                doc.index_lease_until = None
+                doc.pending_run_id = None
+
+    async def process_next(self) -> bool:
+        """处理一份文档，供独立处理进程和验收脚本调用。"""
+        work = await self._claim()
+        if work is None:
+            return await self._reconcile_upload()
+        try:
+            async with asyncio.timeout(BUILD_TIMEOUT_SECONDS):
+                await self._build(work)
+        except KnowledgeParsingError as exc:
+            await self._mark_failure(work, "KNOWLEDGE_PARSE_FAILED", str(exc)[:500], False)
+        except ApplicationError as exc:
+            await self._mark_failure(work, exc.code, str(exc)[:500], exc.status_code >= 500)
+        except (KnowledgeObjectError, TimeoutError):
+            await self._mark_failure(work, "KNOWLEDGE_INDEX_RETRY", "读取原件或建立索引失败", True)
+        except Exception:
+            logger.exception("knowledge_build_failed", extra={"document_id": str(work.document_id)})
+            await self._mark_failure(work, "KNOWLEDGE_INDEX_FAILED", "建立索引失败", True)
+        return True
+
+    async def _reconcile_upload(self) -> bool:
+        """恢复原件已写入、入队事务未完成的上传。"""
+        cutoff = datetime.now(UTC) - timedelta(seconds=UPLOAD_RECONCILIATION_SECONDS)
+        async with self.factory() as session:
+            row = (await session.execute(select(
+                KnowledgeDocument.id, KnowledgeDocument.object_key, KnowledgeDocument.sha256, KnowledgeDocument.size,
+            ).join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.kb_id).where(
+                KnowledgeBase.backend == "native", KnowledgeBase.status == "ready",
+                KnowledgeDocument.status == "uploading", KnowledgeDocument.object_key.is_not(None),
+                KnowledgeDocument.updated_at <= cutoff,
+            ).order_by(KnowledgeDocument.updated_at).limit(1))).first()
+        if row is None or row.object_key is None:
+            return False
+        matches = False
+        try:
+            head = await self.objects.head(row.object_key)
+            matches = head.content_length == row.size and head.sha256 == row.sha256
+        except KnowledgeObjectNotFound:
+            pass
+        async with self.factory.begin() as session:
+            await complete_native_upload(session, row.id, matches, cutoff=cutoff)
+        return True
+
+    async def work_forever(self) -> None:
+        """轮询 PostgreSQL 任务，数据库重启后自动继续。"""
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._index_forever())
+            if self.settings.knowledge_preview_spool is not None:
+                previews = KnowledgePreviews(
+                    self.factory, self.objects, self.settings.knowledge_preview_spool,
+                    self.settings.knowledge_max_file_bytes,
+                )
+                group.create_task(previews.work_forever())
+
+    async def _index_forever(self) -> None:
+        """索引队列与预览队列独立推进。"""
+        while True:
+            try:
+                if await self.process_next():
+                    continue
+            except Exception:
+                logger.exception("knowledge_worker_poll_failed")
+            await asyncio.sleep(POLL_SECONDS)
+
+    async def search(
+        self, scope: ResourceScope, bases: list[KnowledgeBase], query: str, top_k: int, threshold: float,
+        readable: ColumnElement[bool], check_member: Callable[[AsyncSession, ResourceScope], Awaitable[str]],
+        *, shadow: bool = False,
+    ) -> list[KnowledgeChunk]:
+        """Qdrant 只查询当前有权的运行，读取正文时再查数据库。"""
+        base_ids = [kb.id for kb in bases]
+        if not base_ids:
+            return []
+        run_column = KnowledgeDocument.staged_run_id if shadow else KnowledgeDocument.active_run_id
+        model_column = KnowledgeBase.staged_embedding_model if shadow else KnowledgeBase.embedding_model
+        revision_column = KnowledgeBase.staged_embedding_revision if shadow else KnowledgeBase.embedding_revision
+        scope_filters: tuple[ColumnElement[bool], ...] = (
+            KnowledgeBase.id.in_(base_ids), KnowledgeBase.workspace_id == scope.workspace_id,
+            KnowledgeBase.status == "ready", KnowledgeDocument.workspace_id == scope.workspace_id,
+            or_(KnowledgeBase.visibility == "workspace", KnowledgeBase.owner_user_id == scope.user_id),
+            KnowledgeDocument.status.not_in(("deleting", "delete_failed")), readable,
+            KnowledgeDocument.is_current.is_(True),
+            KnowledgeBase.backend == ("ragflow" if shadow else "native"),
+        )
+        if shadow:
+            scope_filters += (KnowledgeDocument.staged_sha256 == KnowledgeDocument.sha256,)
+        else:
+            scope_filters += (
+                or_(KnowledgeBase.migration_phase.is_(None), KnowledgeBase.migration_phase != REPLAY_LEGACY_PHASE),
+            )
+        async with self.factory() as session:
+            await check_member(session, scope)
+            rows = (await session.execute(
+                select(run_column, model_column, revision_column)
+                .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.kb_id)
+                .where(*scope_filters, run_column.is_not(None))
+            )).all()
+        groups: dict[tuple[str, str], list[UUID]] = {}
+        for run, model, revision in rows:
+            if run is not None and model and revision is not None:
+                groups.setdefault((model, revision), []).append(run)
+        candidates: dict[UUID, tuple[float, float | None]] = {}
+        for (model, revision), runs in groups.items():
+            vector = (await self.vectors.embed(model, [query]))[0]
+            collection = self.vectors.collection(model, revision)
+            hits = []
+            for offset in range(0, len(runs), RUN_QUERY_BATCH_SIZE):
+                hits.extend(await self.vectors.query(
+                    collection, vector, scope.workspace_id, runs[offset : offset + RUN_QUERY_BATCH_SIZE], top_k * 4,
+                ))
+            for rank, hit in enumerate(sorted(hits, key=lambda item: item.score, reverse=True)):
+                if hit.score >= threshold:
+                    candidates[hit.chunk_id] = (1 / (RRF_OFFSET + rank + 1), hit.score)
+        async with self.factory() as session:
+            await check_member(session, scope)
+            scoped_chunks = (
+                select(KnowledgeIndexedChunk, KnowledgeDocument)
+                .join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeIndexedChunk.document_id)
+                .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.kb_id)
+                .where(
+                    *scope_filters,
+                    KnowledgeIndexedChunk.workspace_id == scope.workspace_id,
+                    KnowledgeIndexedChunk.run_id == run_column,
+                )
+            )
+            terms = identifier_terms(query)[:8]
+            if terms:
+                exact_ids = await session.scalars(
+                    scoped_chunks.with_only_columns(KnowledgeIndexedChunk.id)
+                    .where(or_(*(KnowledgeIndexedChunk.identifier_terms.contains([term]) for term in terms)))
+                    .order_by(KnowledgeIndexedChunk.id)
+                    .limit(top_k * 4)
+                )
+                for rank, exact_id in enumerate(exact_ids):
+                    weight, similarity = candidates.get(exact_id, (0.0, None))
+                    candidates[exact_id] = (weight + 1 / (RRF_OFFSET + rank + 1), similarity)
+            if not candidates:
+                return []
+            sources = (await session.execute(
+                scoped_chunks.where(KnowledgeIndexedChunk.id.in_(candidates))
+            )).all()
+        return [
+            KnowledgeChunk(
+                content=chunk.content, kb_id=doc.kb_id, document_id=doc.id, document_name=doc.name,
+                similarity=candidates[chunk.id][1], positions=chunk.positions, version_number=doc.version_number,
+                chunk_id=chunk.id, index_run_id=chunk.run_id,
+            )
+            for chunk, doc in sorted(sources, key=lambda row: (-candidates[row[0].id][0], row[0].id))[:top_k]
+        ]

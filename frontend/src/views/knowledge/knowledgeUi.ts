@@ -1,4 +1,8 @@
-import type { ParserSettings } from '../../api/knowledge'
+import type { KnowledgeBase, ParserSettings } from '../../api/knowledge'
+
+export function contentReadOnly(phase: KnowledgeBase['migration_phase']): boolean {
+  return phase === 'trial' || phase === 'replay' || phase === 'replay_legacy'
+}
 
 export type PdfParseMethod = '' | 'deepdoc' | 'mineru'
 

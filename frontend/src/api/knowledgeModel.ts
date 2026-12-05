@@ -15,6 +15,8 @@ export interface EmbeddingStatus {
   state: 'not_connected' | 'needs_model' | 'ready'
   model: ActiveEmbedding | null
   environment_override: string
+  legacy_enabled?: boolean
+  native_model?: { name: string; revision: string; dimensions: number } | null
 }
 
 export type TextModelStatus = Pick<EmbeddingStatus, 'state' | 'model'>
@@ -37,6 +39,11 @@ function parseStatus(value: unknown): EmbeddingStatus {
     throw new ApiError('知识库模型状态不正确', 502)
   }
   if (typeof status.environment_override !== 'string'
+    || (status.legacy_enabled !== undefined && typeof status.legacy_enabled !== 'boolean')
+    || (status.native_model != null && (
+      typeof status.native_model.name !== 'string' || typeof status.native_model.revision !== 'string'
+      || !Number.isInteger(status.native_model.dimensions) || status.native_model.dimensions < 1
+    ))
     || (status.model !== null && (
       !status.model || typeof status.model.provider !== 'string'
       || typeof status.model.name !== 'string' || typeof status.model.instance !== 'string'

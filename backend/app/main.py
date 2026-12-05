@@ -57,6 +57,7 @@ from app.services.chat_runtime import ChatRuntime
 from app.services.config_service import ConfigService
 from app.services.initial_setup import InitialSetupService
 from app.services.knowledge import KnowledgeService
+from app.services.knowledge_native import NativeKnowledge
 from app.services.ragflow import RagflowClient, RagflowClientProtocol
 from app.services.ragflow_models import RagflowModelService
 from app.services.schedule_runtime import ScheduleRuntime
@@ -122,6 +123,7 @@ def create_app(
         use_generated_key = (
             ragflow_client is None
             and config.knowledge_enabled
+            and config.knowledge_legacy_enabled
             and not config.ragflow_api_key.get_secret_value().strip()
             and config.ragflow_base_url.rstrip("/") == MANAGED_RAGFLOW_URL
             and config.ragflow_api_key_file is not None
@@ -132,16 +134,23 @@ def create_app(
                 ragflow_settings = config.model_copy(update={"ragflow_api_key": SecretStr(key)})
             except OSError:
                 logger.warning("ragflow_generated_key_unavailable")
-        ragflow = ragflow_client
-        if ragflow is None and config.knowledge_enabled and ragflow_settings.ragflow_api_key.get_secret_value().strip():
+        ragflow = ragflow_client if config.knowledge_legacy_enabled else None
+        if (
+            ragflow is None and config.knowledge_enabled and config.knowledge_legacy_enabled
+            and ragflow_settings.ragflow_api_key.get_secret_value().strip()
+        ):
             ragflow = RagflowClient(ragflow_settings)
         app.state.ragflow_model_service = (
             RagflowModelService(ragflow, config.ragflow_embedding_model) if isinstance(ragflow, RagflowClient) else None
         )
         app.state.ragflow_managed = use_generated_key
+        native = (
+            NativeKnowledge.configured(database.session_factory, config)
+            if config.knowledge_enabled and config.knowledge_native_enabled else None
+        )
         knowledge_service = (
-            KnowledgeService(database.session_factory, config, ragflow)
-            if config.knowledge_enabled and ragflow is not None
+            KnowledgeService(database.session_factory, config, ragflow, native)
+            if config.knowledge_enabled and (ragflow is not None or native is not None)
             else None
         )
         app.state.knowledge_service = knowledge_service
@@ -206,6 +215,9 @@ def create_app(
         approval_service.on_requested.append(channel_runtime.on_approval)
         await channel_runtime.start()
         await log_recorder.start()
+        knowledge_worker = (
+            asyncio.create_task(native.work_forever()) if native and config.knowledge_worker_enabled else None
+        )
         try:
             yield
         finally:
@@ -219,6 +231,13 @@ def create_app(
                 await ilink.aclose()
                 if ragflow is not None:
                     await ragflow.aclose()
+                elif knowledge_service is not None:
+                    await knowledge_service.client.aclose()
+                if knowledge_worker is not None:
+                    knowledge_worker.cancel()
+                    await asyncio.gather(knowledge_worker, return_exceptions=True)
+                if native is not None:
+                    await native.aclose()
             finally:
                 try:
                     await log_recorder.close()
@@ -231,7 +250,9 @@ def create_app(
         CORSMiddleware,
         allow_origins=config.cors_origins,
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type", "X-Request-ID", "X-CSRF-Token", "X-Workspace-ID", SESSION_SLOT_HEADER],
+        allow_headers=[
+            "Content-Type", "X-Request-ID", "X-CSRF-Token", "X-Workspace-ID", "Idempotency-Key", SESSION_SLOT_HEADER,
+        ],
         allow_credentials=True,
         expose_headers=["X-Request-ID"],
     )
@@ -301,7 +322,8 @@ def create_app(
     app.include_router(enterprise_channel_router)
     app.include_router(knowledge_router)
     app.include_router(ragflow_models_router)
-    app.include_router(ragflow_admin_router)
+    if config.knowledge_legacy_enabled:
+        app.include_router(ragflow_admin_router)
     app.include_router(personal_models_router)
     app.include_router(material_router)
     app.include_router(agent_router)

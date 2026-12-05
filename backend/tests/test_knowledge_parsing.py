@@ -1,0 +1,260 @@
+"""以实际文件字节验证原生解析、引用位置及覆盖缺口。"""
+
+import subprocess
+from io import BytesIO
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+from openpyxl import Workbook  # type: ignore[import-untyped]
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+from app.services import knowledge_parsing
+from app.services.knowledge_parsing import KnowledgeParsingError, parse_knowledge_document
+
+
+def _package(parts: dict[str, str]) -> bytes:
+    """构造 XML 格式的 Office 原件容器。"""
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        for path, xml in parts.items():
+            archive.writestr(path, xml.encode())
+    return buffer.getvalue()
+
+
+def _pdf(*streams: bytes) -> bytes:
+    """制作可提取文字、纯图形和空白页的真实 PDF。"""
+    writer = PdfWriter()
+    for data in streams:
+        page = writer.add_blank_page(width=300, height=300)
+        if not data:
+            continue
+        font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                                 NameObject("/Subtype"): NameObject("/Type1"),
+                                 NameObject("/BaseFont"): NameObject("/Helvetica")})
+        page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({
+            NameObject("/F1"): font,
+        })})
+        stream = DecodedStreamObject()
+        stream.set_data(data)
+        page[NameObject("/Contents")] = stream
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def test_markdown_keeps_hierarchy_line_locations_and_code() -> None:
+    """使用 Markdown 章节、原始行号和代码围栏分组。"""
+    source = "安全规程\n====\n\n第一条。\n\n## 点检事项\n```\n# 这是代码\n```\n\n点检标准。"
+    chunks = parse_knowledge_document("规程.MD", source.encode())
+    assert len(chunks) == 2
+    assert chunks[0].positions == [{"kind": "text", "section": "安全规程", "line_start": 1, "line_end": 4}]
+    assert chunks[1].positions == [{"kind": "text", "section": "安全规程 / 点检事项", "line_start": 6, "line_end": 11}]
+    assert "# 这是代码" in chunks[1].text
+    assert parse_knowledge_document("代码.md", b"## C# ##\nExample")[0].positions == [
+        {"kind": "text", "section": "C#", "line_start": 1, "line_end": 2},
+    ]
+
+
+def test_plain_text_uses_bom_fallback_and_overlapping_limits() -> None:
+    """解码中文本地文件并在超长行切分后保留文本和同一原行位置。"""
+    source = "甲" * 505 + "交界文本" + "乙" * 700 + "尾部"
+    chunks = parse_knowledge_document("规程.txt", source.encode("gb18030"))
+    assert len(chunks) == 3
+    assert all(len(chunk.text) <= 512 for chunk in chunks)
+    assert chunks[0].text[-64:] == chunks[1].text[:64]
+    assert chunks[-1].text.endswith("尾部")
+    assert all(chunk.positions == [{"kind": "text", "line_start": 1, "line_end": 1}] for chunk in chunks)
+    assert parse_knowledge_document("说明.txt", "确认编码".encode("utf-16"))[0].text == "确认编码"
+
+
+def test_pdf_keeps_page_numbers_and_allows_blank_pages() -> None:
+    """跨页文本按照实际页码定位，空白页不进入索引。"""
+    content = _pdf(b"BT /F1 12 Tf 50 250 Td (Page one) Tj ET", b"", b"BT /F1 12 Tf 50 250 Td (Page three) Tj ET")
+    chunks = parse_knowledge_document("设备.pdf", content)
+    assert [(chunk.text, chunk.positions) for chunk in chunks] == [
+        ("Page one", [{"kind": "pdf", "page": 1}]),
+        ("Page three", [{"kind": "pdf", "page": 3}]),
+    ]
+
+
+def test_pdf_rejects_partial_coverage_when_painted_page_lacks_text() -> None:
+    """指定需要 OCR 的页，混合 PDF 不会只索引可以提取的部分。"""
+    content = _pdf(b"BT /F1 12 Tf 50 250 Td (Page one) Tj ET", b"0 0 50 50 re f")
+    with pytest.raises(KnowledgeParsingError, match=r"第 2 页.*OCR"):
+        parse_knowledge_document("扫描.pdf", content)
+
+
+def test_pdf_footer_alone_does_not_hide_missing_scan_text() -> None:
+    """扫描正文加数字页脚仍须 OCR，文本层页脚不计作扫描覆盖。"""
+    content = _pdf(b"BT /F1 12 Tf 50 250 Td (Page 1) Tj ET BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00\nEI\n")
+    with pytest.raises(KnowledgeParsingError, match=r"第 1 页.*OCR"):
+        parse_knowledge_document("扫描.pdf", content)
+
+
+def test_ocr_calls_bounded_programs_only_for_uncovered_pdf_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """原生页不启动 OCR，扫描页附带来源和正常 PDF 页号。"""
+    content = _pdf(b"BT /F1 12 Tf 50 250 Td (First page) Tj ET", b"0 0 50 50 re f", b"")
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **options: object) -> subprocess.CompletedProcess[bytes]:
+        """替代本机命令，只验证识别参数、输出取回及临时目录清理。"""
+        calls.append(argv)
+        assert options.get("check") is True
+        assert 0 < float(str(options["timeout"])) <= 25
+        if argv[0] == "pdftoppm":
+            assert argv[1:7] == ["-f", "2", "-l", "2", "-scale-to", "2400"]
+            assert Path(argv[-2]).read_bytes() == content
+            Path(argv[-1]).with_suffix(".png").write_bytes(b"rendered")
+        else:
+            assert argv[0] == "tesseract"
+            assert argv[-2:] == ["-l", "chi_sim+eng"]
+            assert Path(argv[1]).read_bytes() == b"rendered"
+            Path(argv[2]).with_suffix(".txt").write_text("第 2 页 扫 描 文 字", encoding="utf-8")
+        return subprocess.CompletedProcess(argv, returncode=0)
+
+    monkeypatch.setattr(knowledge_parsing.subprocess, "run", run)
+    chunks = parse_knowledge_document("扫描.pdf", content, tesseract_command="tesseract", pdftoppm_command="pdftoppm")
+    assert len(calls) == 2
+    assert chunks[0].positions == [{"kind": "pdf", "page": 1}]
+    assert chunks[1].positions == [{"kind": "pdf", "page": 2, "ocr": True}]
+    assert chunks[1].text == "第 2 页扫描文字"
+    assert not Path(calls[0][-1]).parent.exists()
+
+
+def test_ocr_timeout_reports_exact_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """识别超时时不返回已提取的片段，并清除临时原件。"""
+    temp_dirs: list[Path] = []
+
+    def run(argv: list[str], **options: object) -> subprocess.CompletedProcess[bytes]:
+        """模拟受控命令超时。"""
+        temp_dirs.append(Path(argv[-1]).parent)
+        raise subprocess.TimeoutExpired(argv, float(str(options["timeout"])))
+
+    monkeypatch.setattr(knowledge_parsing.subprocess, "run", run)
+    with pytest.raises(KnowledgeParsingError, match="第 1 页 OCR 超时"):
+        parse_knowledge_document("扫描.pdf", _pdf(b"0 0 50 50 re f"),
+                                 tesseract_command="tesseract", pdftoppm_command="pdftoppm")
+    assert temp_dirs and not temp_dirs[0].exists()
+
+
+def test_docx_preserves_body_order_styles_and_table_rows() -> None:
+    """验证 Word 正文和表格顺序、通过样式继承识别的标题。"""
+    ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    content = _package({
+        "word/document.xml": f'<w:document xmlns:w="{ns}"><w:body>'
+        '<w:p><w:pPr><w:pStyle w:val="Custom"/></w:pPr><w:r><w:t>巡检规定</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>设备停机</w:t><w:br/><w:t>确认安全</w:t></w:r></w:p>'
+        '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>检查项</w:t></w:r></w:p></w:tc>'
+        '<w:tc><w:p><w:r><w:t>阈值</w:t></w:r></w:p></w:tc></w:tr>'
+        '<w:tr><w:tc><w:p><w:r><w:t>温度</w:t></w:r></w:p></w:tc>'
+        '<w:tc><w:p><w:r><w:t>40 °C</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        '<w:p><w:r><w:t>签字确认</w:t></w:r></w:p></w:body></w:document>',
+        "word/styles.xml": f'<w:styles xmlns:w="{ns}">'
+        '<w:style w:styleId="Base"><w:name w:val="标题 1"/></w:style>'
+        '<w:style w:styleId="Custom"><w:basedOn w:val="Base"/></w:style></w:styles>',
+    })
+    first, table, last = parse_knowledge_document("巡检.docx", content)
+    assert "设备停机\n确认安全" in first.text
+    assert first.positions == [{"kind": "docx", "section": "巡检规定", "paragraph_start": 1, "paragraph_end": 2}]
+    assert "温度 | 40 °C" in table.text
+    assert table.positions == [{"kind": "docx", "section": "巡检规定", "table": 1, "row_start": 1, "row_end": 2}]
+    assert last.positions == [{"kind": "docx", "section": "巡检规定", "paragraph_start": 3, "paragraph_end": 3}]
+
+
+def test_csv_keeps_physical_rows_columns_and_repeated_labels() -> None:
+    """跨物理行的 CSV 单元格不丢内容，重复表头不作为一条数据。"""
+    data = '编号;说明\r\n001;"温度高;\r\n停机"\r\n\r\n编号;说明\r\n007;检查\r\n'
+    first, last = parse_knowledge_document("记录.csv", data.encode("utf-8-sig"))
+    assert "A列 编号：001" in first.text
+    assert "温度高;\r\n停机" in first.text
+    assert first.positions == [{"kind": "csv", "row_start": 1, "row_end": 3, "column_start": 1, "column_end": 2}]
+    assert "A列 编号：007" in last.text
+    assert last.positions == [{"kind": "csv", "row_start": 6, "row_end": 6, "column_start": 1, "column_end": 2}]
+
+
+def test_xlsx_uses_display_cache_merges_and_corrects_wrong_dimensions() -> None:
+    """缓存值、未计算公式、合并表头及工作表原始行号可分别验证。"""
+    workbook = Workbook()
+    first_sheet = workbook.active
+    first_sheet.title = "甲表"
+    first_sheet.append(["设备", "检测项", None, "无缓存", "有缓存"])
+    first_sheet.merge_cells("B1:C1")
+    first_sheet.append(["001", "温度", "压力", "=1+1", "=3+4"])
+    second_sheet = workbook.create_sheet("乙表")
+    second_sheet.append(["编号", "阈值"])
+    second_sheet.append(["01A", 60])
+    buffer = BytesIO()
+    workbook.save(buffer)
+    modified = BytesIO()
+    with ZipFile(buffer) as original, ZipFile(modified, "w") as target:
+        for path in original.namelist():
+            entry = original.read(path)
+            if path == "xl/worksheets/sheet1.xml":
+                entry = entry.replace(b'<dimension ref="A1:E2"', b'<dimension ref="A1"')
+                entry = entry.replace(b"<f>3+4</f><v></v>", b"<f>3+4</f><v>7</v>")
+            target.writestr(path, entry)
+    first, second = parse_knowledge_document("盘点.xlsx", modified.getvalue())
+    assert all(phrase in first.text for phrase in (
+        "A列 设备：001", "B列 检测项：温度", "C列 检测项：压力", "D列 无缓存：[公式缺少缓存值]", "E列 有缓存：7",
+    ))
+    assert "=1+1" not in first.text
+    assert first.positions == [{"kind": "xlsx", "sheet": "甲表", "row_start": 1, "row_end": 2,
+                                "column_start": 1, "column_end": 5}]
+    assert second.positions == [{"kind": "xlsx", "sheet": "乙表", "row_start": 1, "row_end": 2,
+                                 "column_start": 1, "column_end": 2}]
+
+
+def test_pptx_uses_presentation_order() -> None:
+    """按演示文稿定义的顺序定位幻灯片，文件名排序不影响页码。"""
+    p = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    a = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    content = _package({
+        "ppt/presentation.xml": f'<p:presentation xmlns:p="{p}" xmlns:r="{r}"><p:sldIdLst>'
+        '<p:sldId r:id="second"/><p:sldId r:id="first"/></p:sldIdLst></p:presentation>',
+        "ppt/_rels/presentation.xml.rels": '<Relationships><Relationship Id="first" Target="slides/slide1.xml"/>'
+        '<Relationship Id="second" Target="slides/slide2.xml"/></Relationships>',
+        "ppt/slides/slide1.xml": f'<p:sld xmlns:p="{p}" xmlns:a="{a}"><a:p><a:t>第二页</a:t></a:p></p:sld>',
+        "ppt/slides/slide2.xml": f'<p:sld xmlns:p="{p}" xmlns:a="{a}"><a:p><a:t>第一页</a:t></a:p></p:sld>',
+    })
+    chunks = parse_knowledge_document("介绍.pptx", content)
+    assert [chunk.text for chunk in chunks] == ["第一页", "第二页"]
+    assert [chunk.positions for chunk in chunks] == [[{"kind": "pptx", "slide": 1}], [{"kind": "pptx", "slide": 2}]]
+
+
+def test_html_and_email_extract_only_body_text() -> None:
+    """HTML 保留可读正文，邮件优先采用纯文本版本并跳过附件。"""
+    html = b"<html><head><title>hidden</title></head><body><script>alert(1)</script><p>Safe text</p></body></html>"
+    assert parse_knowledge_document("网页.html", html)[0].text == "Safe text"
+    message = (b"From: user@example.net\r\nSubject: Work order\r\nMIME-Version: 1.0\r\n"
+               b'Content-Type: multipart/alternative; boundary="parts"\r\n\r\n'
+               b"--parts\r\nContent-Type: text/html\r\n\r\n<p>HTML variant</p>\r\n"
+               b"--parts\r\nContent-Type: text/plain\r\n\r\nOriginal body\r\n--parts--\r\n")
+    chunk = parse_knowledge_document("工单.eml", message)[0]
+    assert "Subject：Work order" in chunk.text
+    assert "Original body" in chunk.text
+    assert "HTML variant" not in chunk.text
+    assert chunk.positions == [{"kind": "eml", "part": "body"}]
+
+
+@pytest.mark.parametrize(("filename", "content", "message"), [
+    ("旧表.xls", b"binary", "暂不支持"),
+    ("坏件.docx", b"invalid zip", "内容无法读取"),
+    ("伪件.pdf", b"invalid pdf", "与 PDF 格式不符"),
+    ("空白.txt", b" \n ", "没有可用于建立索引"),
+    ("二进制.txt", b"detected\x00binary", "控制字符"),
+])
+def test_reports_unsupported_corrupt_or_empty_documents(filename: str, content: bytes, message: str) -> None:
+    """输入错误能够从后台任务上读取可诊断的失败说明。"""
+    with pytest.raises(KnowledgeParsingError, match=message):
+        parse_knowledge_document(filename, content)
+
+
+def test_exceeding_chunk_limit_cannot_publish_partial_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """片段预算用尽时中止构建，不返回可被误发布的前缀。"""
+    monkeypatch.setattr(knowledge_parsing, "_MAX_CHUNKS", 1)
+    with pytest.raises(KnowledgeParsingError, match="超过 1 个片段"):
+        parse_knowledge_document("过长.txt", ("长" * 2000).encode())

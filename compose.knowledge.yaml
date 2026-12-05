@@ -1,0 +1,180 @@
+# 配合 compose.yaml 启用隔离的原生知识库试点。
+x-knowledge-client: &knowledge-client
+  EA_KNOWLEDGE_ENABLED: "true"
+  EA_KNOWLEDGE_NATIVE_ENABLED: "true"
+  EA_KNOWLEDGE_S3_URL: http://knowledge-objects:9000
+  EA_KNOWLEDGE_S3_BUCKET: ${EA_KNOWLEDGE_S3_BUCKET:-sequence-documents}
+  EA_KNOWLEDGE_S3_ACCESS_KEY: ${EA_KNOWLEDGE_S3_ACCESS_KEY:?请设置知识库应用访问键}
+  EA_KNOWLEDGE_S3_SECRET_KEY: ${EA_KNOWLEDGE_S3_SECRET_KEY:?请设置知识库应用密钥}
+  EA_KNOWLEDGE_S3_REGION: us-east-1
+  EA_KNOWLEDGE_QDRANT_URL: http://knowledge-vectors:6333
+  EA_KNOWLEDGE_QDRANT_KEY: ${EA_KNOWLEDGE_QDRANT_KEY:?请设置 Qdrant API Key}
+  EA_KNOWLEDGE_EMBEDDING_URL: ${EA_KNOWLEDGE_EMBEDDING_URL:?请设置内网嵌入模型接口}
+  EA_KNOWLEDGE_EMBEDDING_KEY: ${EA_KNOWLEDGE_EMBEDDING_KEY:-}
+  EA_KNOWLEDGE_EMBEDDING_MODEL: ${EA_KNOWLEDGE_EMBEDDING_MODEL:?请设置嵌入模型名称}
+  EA_KNOWLEDGE_EMBEDDING_REVISION: ${EA_KNOWLEDGE_EMBEDDING_REVISION:-1}
+  EA_KNOWLEDGE_EMBEDDING_DIMENSIONS: ${EA_KNOWLEDGE_EMBEDDING_DIMENSIONS:-1024}
+  EA_KNOWLEDGE_NATIVE_SIMILARITY_THRESHOLD: ${EA_KNOWLEDGE_NATIVE_SIMILARITY_THRESHOLD:-0.35}
+
+x-knowledge-logging: &knowledge-logging
+  driver: local
+
+services:
+  api:
+    environment:
+      <<: *knowledge-client
+      # 解析进程单独部署，以免 API 重启中断正在运行的任务。
+      EA_KNOWLEDGE_WORKER_ENABLED: "false"
+    networks:
+      - knowledge_storage
+    depends_on:
+      knowledge-objects-init:
+        condition: service_completed_successfully
+      knowledge-vectors:
+        condition: service_healthy
+
+  knowledge-objects:
+    image: ${EA_KNOWLEDGE_MINIO_IMAGE:-pgsty/minio:RELEASE.2026-03-25T00-00-00Z}
+    restart: unless-stopped
+    command: ["server", "/data"]
+    environment:
+      MINIO_BROWSER: "off"
+      MINIO_ROOT_USER: ${EA_KNOWLEDGE_MINIO_ROOT_USER:?请设置 MinIO 初始化管理员账号}
+      MINIO_ROOT_PASSWORD: ${EA_KNOWLEDGE_MINIO_ROOT_PASSWORD:?请设置 MinIO 初始化管理员密码}
+    volumes:
+      - knowledge_objects:/data
+    networks:
+      - knowledge_storage
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: *knowledge-logging
+
+  knowledge-objects-init:
+    # 已固定的出厂镜像自带 mc，可与对象服务使用同一发行版。
+    image: ${EA_KNOWLEDGE_MINIO_CLIENT_IMAGE:-${EA_KNOWLEDGE_MINIO_IMAGE:-pgsty/minio:RELEASE.2026-03-25T00-00-00Z}}
+    environment:
+      MINIO_ROOT_USER: ${EA_KNOWLEDGE_MINIO_ROOT_USER:?请设置 MinIO 初始化管理员账号}
+      MINIO_ROOT_PASSWORD: ${EA_KNOWLEDGE_MINIO_ROOT_PASSWORD:?请设置 MinIO 初始化管理员密码}
+      KNOWLEDGE_BUCKET: ${EA_KNOWLEDGE_S3_BUCKET:-sequence-documents}
+      S3_ACCESS_KEY: ${EA_KNOWLEDGE_S3_ACCESS_KEY:?请设置知识库应用访问键}
+      S3_SECRET_KEY: ${EA_KNOWLEDGE_S3_SECRET_KEY:?请设置知识库应用密钥}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        if [ "$$MINIO_ROOT_USER" = "$$S3_ACCESS_KEY" ]; then
+          echo '知识库应用访问键必须与 MinIO 管理账号不同' >&2
+          exit 1
+        fi
+        case "$$KNOWLEDGE_BUCKET" in
+          ''|*[!a-z0-9.-]*) echo '知识库桶名只能包含小写字母、数字、句点和连字符' >&2; exit 1 ;;
+        esac
+        mc --config-dir /tmp/mc alias set local http://knowledge-objects:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc --config-dir /tmp/mc mb --ignore-existing "local/$$KNOWLEDGE_BUCKET"
+        # HEAD 缺失对象需要 ListBucket 权限，文件操作限制在本桶的 ws/ 前缀。
+        cat > /tmp/knowledge-policy.json <<EOF
+        {"Version":"2012-10-17","Statement":[
+          {"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation"],"Resource":["arn:aws:s3:::$$KNOWLEDGE_BUCKET"]},
+          {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":["arn:aws:s3:::$$KNOWLEDGE_BUCKET/ws/*"]}
+        ]}
+        EOF
+        mc --config-dir /tmp/mc admin policy create local sequence-knowledge /tmp/knowledge-policy.json
+        mc --config-dir /tmp/mc admin user add local "$$S3_ACCESS_KEY" "$$S3_SECRET_KEY"
+        mc --config-dir /tmp/mc admin policy attach local sequence-knowledge --user "$$S3_ACCESS_KEY"
+    networks:
+      - knowledge_storage
+    depends_on:
+      knowledge-objects:
+        condition: service_healthy
+    logging: *knowledge-logging
+
+  knowledge-vectors:
+    image: ${EA_KNOWLEDGE_QDRANT_IMAGE:-qdrant/qdrant:v1.20.3}
+    restart: unless-stopped
+    environment:
+      QDRANT__SERVICE__API_KEY: ${EA_KNOWLEDGE_QDRANT_KEY:?请设置 Qdrant API Key}
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - knowledge_vectors:/qdrant/storage
+    networks:
+      - knowledge_storage
+    healthcheck:
+      test:
+        - CMD
+        - /bin/bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/6333
+          printf 'GET /readyz HTTP/1.1\r\nHost: localhost\r\napi-key: %s\r\nConnection: close\r\n\r\n' "$$QDRANT__SERVICE__API_KEY" >&3
+          read -r protocol status _ <&3
+          test "$$status" = 200
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: *knowledge-logging
+
+  knowledge-worker:
+    build:
+      context: ./backend
+      target: knowledge-worker
+      args:
+        EA_PYPI_INDEX_URL: ${EA_PYPI_INDEX_URL:-https://pypi.org/simple}
+    restart: unless-stopped
+    init: true
+    # asyncio.run 在 SIGINT 下取消主任务，可执行数据库和外部客户端清理。
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    command: ["python", "-m", "app.cli.knowledge_worker"]
+    environment:
+      <<: *knowledge-client
+      EA_ENVIRONMENT: production
+      EA_DATABASE_HOST: db
+      EA_DATABASE_PORT: "5432"
+      EA_DATABASE_NAME: ${EA_DATABASE_NAME:-enterprise_agent}
+      EA_DATABASE_USER: ${EA_DATABASE_USER:-enterprise_agent}
+      EA_DATABASE_PASSWORD_FILE: /run/ea-postgres/password
+      EA_KNOWLEDGE_PREVIEW_SPOOL: /run/knowledge-preview
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - postgres_credentials:/run/ea-postgres:ro
+      - knowledge_preview_spool:/run/knowledge-preview
+    networks:
+      - default
+      - knowledge_storage
+    depends_on:
+      api:
+        # API 镜像的启动命令负责完成数据库迁移。
+        condition: service_healthy
+    logging: *knowledge-logging
+
+  knowledge-preview:
+    build:
+      context: ./backend
+      target: knowledge-preview
+    restart: unless-stopped
+    init: true
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 768m
+    cpus: 1.5
+    tmpfs:
+      - /tmp:size=256m
+    volumes:
+      - knowledge_preview_spool:/run/knowledge-preview
+    logging: *knowledge-logging
+
+networks:
+  knowledge_storage:
+    internal: true
+
+volumes:
+  knowledge_objects:
+  knowledge_vectors:
+  knowledge_preview_spool:

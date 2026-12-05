@@ -1,5 +1,5 @@
 include:
-  - ./deploy/ragflow/compose.yaml
+  - ${EA_DEPLOY_RAGFLOW_COMPOSE:-./deploy/ragflow/compose.yaml}
 
 x-logging: &logging
   driver: local

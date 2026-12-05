@@ -3,15 +3,17 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { retrievalTest, type KnowledgeBase } from '../../api/knowledge'
 import { maxSuiteBytes, metrics, parseSuite, scoreCase, type CaseResult, type EvaluationSuite } from './retrievalEvaluation'
 
-const props = defineProps<{ kb: KnowledgeBase }>()
+const props = defineProps<{ kb: KnowledgeBase; shadowThreshold?: number }>()
 const suite = ref<EvaluationSuite>()
 const results = ref<CaseResult[]>([])
+const shadowResults = ref<CaseResult[]>([])
 const busy = ref(false)
 const reading = ref(false)
 const error = ref('')
 const startedAt = ref('')
 const reportUrl = ref('')
 const summary = computed(() => metrics(results.value))
+const shadowSummary = computed(() => metrics(shadowResults.value))
 const complete = computed(() => Boolean(suite.value && results.value.length === suite.value.cases.length))
 let generation = 0
 
@@ -28,6 +30,7 @@ async function importSuite(event: Event): Promise<void> {
   const token = ++generation
   suite.value = undefined
   results.value = []
+  shadowResults.value = []
   reading.value = true
   error.value = ''
   releaseReport()
@@ -49,6 +52,7 @@ async function run(): Promise<void> {
   const kb = props.kb
   busy.value = true
   results.value = []
+  shadowResults.value = []
   error.value = ''
   releaseReport()
   startedAt.value = new Date().toISOString()
@@ -57,16 +61,28 @@ async function run(): Promise<void> {
       const result = await retrievalTest(kb.id, { query: item.query, top_k: manifest.top_k, threshold: manifest.threshold })
       if (generation !== token) return
       results.value.push(scoreCase(item, result.chunks, result.effective_top_k))
+      if (kb.migration_phase === 'staging') {
+        const shadow = await retrievalTest(kb.id, {
+          query: item.query, top_k: manifest.top_k, threshold: props.shadowThreshold ?? 0.35,
+        }, true)
+        if (generation !== token) return
+        shadowResults.value.push(scoreCase(item, shadow.chunks, shadow.effective_top_k))
+      }
     }
     const report = {
       started_at: startedAt.value, finished_at: new Date().toISOString(),
       knowledge_base: { id: kb.id, name: kb.name, updated_at: kb.updated_at, embedding_model: kb.embedding_model,
         parser_id: kb.parser_id, parser_settings: kb.parser_settings, document_count: kb.document_count, chunk_count: kb.chunk_count },
       suite: manifest, metrics: summary.value, results: results.value,
+      ...(kb.migration_phase === 'staging' ? { shadow: {
+        engine: 'qdrant', threshold: props.shadowThreshold ?? 0.35,
+        metrics: shadowSummary.value, results: shadowResults.value,
+      } } : {}),
     }
     reportUrl.value = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }))
   } catch (value) {
-    if (token === generation) error.value = '第 ' + (results.value.length + 1) + ' 题未完成：' + (value instanceof Error ? value.message : '检索失败')
+    const finished = kb.migration_phase === 'staging' ? shadowResults.value.length : results.value.length
+    if (token === generation) error.value = '第 ' + (finished + 1) + ' 题未完成：' + (value instanceof Error ? value.message : '检索失败')
   } finally { if (token === generation) busy.value = false }
 }
 
@@ -116,6 +132,9 @@ onBeforeUnmount(() => { generation++; releaseReport() })
       role="status"
     >
       命中率 {{ (summary.hitRate * 100).toFixed(1) }}% · 平均倒数排名（MRR）{{ summary.mrr.toFixed(3) }} ·
+      <span v-if="kb.migration_phase === 'staging'">
+        Qdrant 命中率 {{ (shadowSummary.hitRate * 100).toFixed(1) }}% · MRR {{ shadowSummary.mrr.toFixed(3) }} ·
+      </span>
       <a
         :href="reportUrl"
         download="knowledge-evaluation.json"
@@ -131,6 +150,9 @@ onBeforeUnmount(() => { generation++; releaseReport() })
       >
         {{ item.query }} <strong>{{ item.rank === null ? '未命中' : '第 ' + item.rank + ' 位' }}</strong>
         <small>{{ item.document }} · 预期原文「{{ item.evidence }}」 · 返回 {{ item.returned }} 条，上限 {{ item.effective_top_k }} 条</small>
+        <small v-if="kb.migration_phase === 'staging'">
+          Qdrant {{ shadowResults.find(row => row.query === item.query)?.rank || '未命中' }}
+        </small>
       </li>
     </ol>
   </section>

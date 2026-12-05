@@ -21,6 +21,7 @@ import { buildReplyEntries } from '../utils/replyThreads'
 import { bindConversationAgent, cancelRun, clarificationTextLimit, createConversation, createRun, createRunWithFiles, getMessages, getRun, isActive, listConversations, watchRun, type ClarificationAnswer, type Conversation, type Message, type Run, type Snapshot } from '../api/chat'
 import { attachmentAccept, attachmentOnlyQuestion, chatAttachmentUrl, isAttachmentImage, maxAttachmentBytes, maxAttachmentCount, maxTotalAttachmentBytes, type ChatAttachment } from '../api/chatAttachments'
 import { getMaterial, materialFileUrl } from '../api/materials'
+import { getKnowledgeBase, type KnowledgeBase } from '../api/knowledge'
 import { useAuthStore } from '../stores/auth'
 
 const route = useRoute()
@@ -48,6 +49,9 @@ const stopping = ref(false)
 const switchingAgent = ref(false)
 const error = ref('')
 const connection = ref('')
+const knowledgeId = computed(() => typeof route.query.knowledge_base_id === 'string' ? route.query.knowledge_base_id : '')
+const knowledge = ref<KnowledgeBase>()
+const knowledgeError = ref('')
 const more = ref(false)
 const transcript = ref<HTMLElement | null>(null)
 const progressTarget = ref<HTMLElement | null>(null)
@@ -377,6 +381,7 @@ async function loadConversation(): Promise<void> {
 }
 async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
   if (cardAnswer && cardAnswer.question_id !== pendingQuestion.value?.id) return
+  if (knowledgeId.value && (knowledge.value?.id !== knowledgeId.value || knowledge.value.status !== 'ready')) return
   if (submitting.value || loading.value || stopping.value || switchingAgent.value || active.value
     || (!cardAnswer && ((!input.value.trim() && !fileDraft.value.length) || input.value === '/'))) return
   const original = input.value
@@ -393,7 +398,10 @@ async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
   const attachments = cardAnswer ? [] : fileDraft.value
   const answerKey = JSON.stringify(answer ?? null)
   const selection = controls.payload()
-  const choices = cardAnswer ? (selection.model ? { model: selection.model } : {}) : selection
+  const choices = {
+    ...(cardAnswer ? (selection.model ? { model: selection.model } : {}) : selection),
+    ...(knowledgeId.value ? { knowledge_base_id: knowledgeId.value } : {}),
+  }
   const hasChoices = Object.keys(choices).length > 0
   const fileKeys = JSON.stringify([attachments.map(item => item.key), choices])
   let submissionKey = draftKey.value
@@ -405,8 +413,9 @@ async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
       if (!alive || id !== currentId.value || submissionKey !== draftKey.value) return
       conversations.value.unshift(conversation)
       const nextKey = getDraftKey(conversation.id)
-      if (await router.replace('/chat/' + conversation.id) || !alive || currentId.value !== conversation.id || draftKey.value !== nextKey) return
-      controls.save(choices)
+      if (await router.replace({ path: '/chat/' + conversation.id, query: { knowledge_base_id: choices.knowledge_base_id } })
+        || !alive || currentId.value !== conversation.id || draftKey.value !== nextKey) return
+      controls.save(selection)
       controls.save({}, 'ea-chat-selection:' + uploadKey)
       writeDraft(original, nextKey)
       if (submissionKey && submissionKey !== nextKey) writeDraft('', submissionKey)
@@ -489,6 +498,26 @@ function retry(): void {
 async function supplement(): Promise<void> {
   if (await stop()) await send()
 }
+async function clearKnowledge(): Promise<void> {
+  await router.replace({ query: { ...route.query, knowledge_base_id: undefined } })
+  void composer.value?.focus()
+}
+
+watch(knowledgeId, async (id, _previous, onCleanup) => {
+  knowledge.value = undefined
+  knowledgeError.value = ''
+  if (!id) return
+  let current = true
+  onCleanup(() => { current = false })
+  try {
+    const base = await getKnowledgeBase(id)
+    if (!current) return
+    knowledge.value = base
+    if (base.status !== 'ready') knowledgeError.value = '这个知识库暂不可用，移除后可以继续提问。'
+  } catch {
+    if (current) knowledgeError.value = '无法读取所选知识库。请确认访问权限，或移除后继续提问。'
+  }
+}, { immediate: true })
 watch(draftKey, key => { input.value = getDraft(key) }, { immediate: true, flush: 'sync' })
 watch(fileDraftKey, key => { fileDraft.value = fileDrafts.get(key) ?? [] }, { immediate: true, flush: 'sync' })
 watch(sendModeKey, key => {
@@ -751,7 +780,7 @@ onBeforeUnmount(() => {
           :model-value="input"
           :context-key="draftKey || currentId"
           :active="active"
-          :loading="loading || switchingAgent || controls.compressing"
+          :loading="loading || switchingAgent || controls.compressing || !!(knowledgeId && (!knowledge || knowledgeError))"
           :placeholder="home ? undefined : '继续追问…'"
           :submitting="submitting"
           :stopping="stopping"
@@ -765,6 +794,27 @@ onBeforeUnmount(() => {
           @attach="addFiles"
         >
           <template #attachments>
+            <div
+              v-if="knowledgeId"
+              class="chat__chips"
+              aria-label="问答知识库"
+            >
+              <button
+                type="button"
+                :disabled="submitting"
+                :aria-label="'移除知识库' + (knowledge ? ' ' + knowledge.name : '')"
+                @click="clearKnowledge"
+              >
+                {{ knowledge ? '知识库 · ' + knowledge.name : knowledgeError ? '移除所选知识库' : '正在读取知识库…' }} ×
+              </button>
+              <p
+                v-if="knowledgeError"
+                class="chat__error"
+                role="alert"
+              >
+                {{ knowledgeError }}
+              </p>
+            </div>
             <div
               v-if="controls.chosen.length"
               class="chat__chips"

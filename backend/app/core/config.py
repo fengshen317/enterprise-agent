@@ -86,6 +86,7 @@ class Settings(BaseSettings):
     schedule_timezone: str = Field(default="Asia/Shanghai", min_length=1, max_length=64)
     # 知识库：RAGFlow 只作为解析与检索底座，访问凭证只在后端。
     knowledge_enabled: bool = True
+    knowledge_legacy_enabled: bool = True
     ragflow_base_url: str = Field(default="http://localhost", min_length=1, max_length=300)
     ragflow_api_key: SecretStr = SecretStr("")
     ragflow_api_key_file: Path | None = None
@@ -103,6 +104,25 @@ class Settings(BaseSettings):
     knowledge_max_context_characters: int = Field(default=8000, ge=1000, le=50000)
     knowledge_max_calls_per_run: int = Field(default=8, ge=1, le=100)
     knowledge_max_file_bytes: int = Field(default=20_000_000, ge=1_000_000, le=100_000_000)
+    knowledge_native_enabled: bool = False
+    knowledge_worker_enabled: bool = False
+    knowledge_preview_spool: Path | None = None
+    knowledge_s3_url: str = ""
+    knowledge_s3_bucket: str = "sequence-documents"
+    knowledge_s3_access_key: SecretStr = SecretStr("")
+    knowledge_s3_secret_key: SecretStr = SecretStr("")
+    knowledge_s3_region: str = "us-east-1"
+    knowledge_qdrant_url: str = ""
+    knowledge_qdrant_key: SecretStr = SecretStr("")
+    knowledge_embedding_url: str = ""
+    knowledge_embedding_key: SecretStr = SecretStr("")
+    knowledge_embedding_model: str = ""
+    knowledge_embedding_revision: str = "1"
+    knowledge_embedding_dimensions: int = Field(default=1024, ge=1, le=65536)
+    knowledge_native_similarity_threshold: float = Field(default=0.35, ge=0, le=1)
+    knowledge_tesseract_command: str = ""
+    knowledge_pdftoppm_command: str = ""
+    knowledge_ocr_language: str = "chi_sim+eng"
     # 联网搜索：Tavily API，密钥只在后端。
     tavily_api_key: SecretStr = SecretStr("")
     web_search_timeout_seconds: float = Field(default=10, gt=0, le=60)

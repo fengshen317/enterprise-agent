@@ -19,6 +19,7 @@ import AgentEditorView from './views/agents/AgentEditorView.vue'
 import CapabilityCenterView from './views/capabilities/CapabilityCenterView.vue'
 import SkillEditorView from './views/capabilities/SkillEditorView.vue'
 import KnowledgeDetailView from './views/knowledge/KnowledgeDetailView.vue'
+import KnowledgeDocumentView from './views/knowledge/KnowledgeDocumentView.vue'
 import KnowledgeListView from './views/knowledge/KnowledgeListView.vue'
 import MaterialsView from './views/MaterialsView.vue'
 import SchedulesView from './views/SchedulesView.vue'
@@ -47,6 +48,7 @@ const router = createRouter({
     legacyConnectorsRoute,
     { path: '/system', component: SystemStatusView, meta: { title: '系统概览' } },
     { path: '/knowledge', component: KnowledgeListView, meta: { title: '知识库' } },
+    { path: '/knowledge/documents/:documentId', name: 'knowledge-document', component: KnowledgeDocumentView, meta: { title: '文档原文' } },
     { path: '/knowledge/:kbId', component: KnowledgeDetailView, meta: { title: '知识库' } },
     { path: '/materials/:materialId?', component: MaterialsView, meta: { title: '我的材料' } },
     { path: '/schedules', component: SchedulesView, meta: { title: '定时任务' } },

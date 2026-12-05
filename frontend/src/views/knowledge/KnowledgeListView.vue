@@ -4,7 +4,7 @@ import { RouterLink, useRouter } from 'vue-router'
 import {
   createKnowledgeBase,
   deleteKnowledgeBase,
-  listKnowledgeBases,
+  listAllKnowledgeBases,
   type KnowledgeBase,
   type KnowledgeBaseInput,
   type KnowledgeVisibility,
@@ -24,6 +24,10 @@ const auth = useAuthStore()
 const router = useRouter()
 const canManageWorkspace = computed(() => auth.activeWorkspace?.role === 'admin')
 const bases = ref<KnowledgeBase[]>([])
+const sections = computed(() => [
+  { name: '空间共享', rows: bases.value.filter(item => item.visibility === 'workspace') },
+  { name: '我的私有', rows: bases.value.filter(item => item.visibility === 'private') },
+])
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
@@ -58,7 +62,7 @@ async function load(): Promise<void> {
   const token = ++revision
   loading.value = true; error.value = ''
   try {
-    const rows = await listKnowledgeBases()
+    const rows = await listAllKnowledgeBases()
     if (alive && token === revision) bases.value = rows
   } catch (value) { if (alive && token === revision) handleError(value) }
   finally { if (alive && token === revision) loading.value = false }
@@ -114,9 +118,6 @@ onBeforeUnmount(() => { alive = false; revision++ })
     <header class="knowledge-list__heading">
       <div>
         <h1>知识库</h1>
-        <p class="knowledge-list__description">
-          管理供问答检索的空间资料和个人文档。
-        </p>
       </div><button
         class="knowledge-list__primary"
         type="button"
@@ -222,56 +223,72 @@ onBeforeUnmount(() => { alive = false; revision++ })
         </button>
       </div>
       <div :aria-busy="loading">
-        <ul class="knowledge-list__rows">
-          <li
-            v-for="item in bases"
-            :key="item.id"
-            class="knowledge-list__row"
+        <section
+          v-for="section in sections"
+          :key="section.name"
+          class="knowledge-list__group"
+        >
+          <h3>{{ section.name }}</h3>
+          <p
+            v-if="!section.rows.length && !loading && !error"
+            class="knowledge-list__empty"
           >
-            <div class="knowledge-list__identity">
-              <RouterLink
-                class="knowledge-list__name"
-                :to="'/knowledge/' + item.id"
-              >{{ item.name }}</RouterLink>
-              <p>{{ item.visibility === 'workspace' ? '空间知识库' : '私有知识库' }} · {{ item.document_count }} 份文档 · {{ item.chunk_count }} 个分块</p>
-              <p v-if="item.description">
-                {{ item.description }}
-              </p>
-              <p
-                v-if="item.error_code"
-                role="alert"
-              >
-                {{ errorLabel(item.error_code) }}
-              </p>
-            </div>
-            <span
-              class="knowledge-list__state"
-              :data-status="item.status"
-              :title="'更新于 ' + timeLabel(item.updated_at)"
-            >{{ statusLabel(item.status) }}</span>
-            <details
-              v-if="item.can_manage"
-              class="knowledge-list__more"
-              @toggle="resetDeleteConfirmation($event, item.id)"
+            暂无知识库
+          </p>
+          <ul
+            v-else
+            class="knowledge-list__rows"
+          >
+            <li
+              v-for="item in section.rows"
+              :key="item.id"
+              class="knowledge-list__row"
             >
-              <summary :aria-label="'更多操作：' + item.name">
-                更多
-              </summary>
-              <button
-                type="button"
-                :disabled="!!rowBusy"
-                @click="remove(item)"
+              <div class="knowledge-list__identity">
+                <RouterLink
+                  class="knowledge-list__name"
+                  :to="'/knowledge/' + item.id"
+                >{{ item.name }}</RouterLink>
+                <p>{{ item.document_count }} 份文档</p>
+                <p v-if="item.description">
+                  {{ item.description }}
+                </p>
+                <p
+                  v-if="item.error_code"
+                  role="alert"
+                >
+                  {{ errorLabel(item.error_code) }}
+                </p>
+              </div>
+              <span
+                class="knowledge-list__state"
+                :data-status="item.status"
+                :title="'更新于 ' + timeLabel(item.updated_at)"
+              >{{ statusLabel(item.status) }}</span>
+              <details
+                v-if="item.can_manage"
+                class="knowledge-list__more"
+                @toggle="resetDeleteConfirmation($event, item.id)"
               >
-                {{ confirmDelete === item.id ? '确认删除' : '删除' }}
-              </button>
-            </details>
-          </li>
-        </ul>
+                <summary :aria-label="'更多操作：' + item.name">
+                  更多
+                </summary>
+                <button
+                  type="button"
+                  :disabled="!!rowBusy"
+                  @click="remove(item)"
+                >
+                  {{ confirmDelete === item.id ? '确认删除' : '删除' }}
+                </button>
+              </details>
+            </li>
+          </ul>
+        </section>
         <p
-          v-if="!bases.length"
+          v-if="loading && !bases.length"
           class="knowledge-list__empty"
         >
-          {{ loading ? '正在读取知识库…' : '还没有知识库。' }}
+          正在读取知识库…
         </p>
       </div>
     </section>
@@ -284,8 +301,6 @@ onBeforeUnmount(() => { alive = false; revision++ })
 .knowledge-list {
   @include page-frame;
   &__heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; h1 { @include page-title; margin-bottom: 6px; } }
-  &__description, &__boundary { color: $log-muted; font-size: 13px; line-height: 1.65; }
-  &__boundary { flex-basis: 100%; border-left: 2px solid $line; padding-left: 14px; }
   &__primary {
     display: inline-flex; align-items: center; gap: 6px;
     background: $green; color: $on-green; border: 0; border-radius: 7px; padding: 11px 17px;
@@ -304,8 +319,10 @@ onBeforeUnmount(() => { alive = false; revision++ })
     h2 { font-size: 16px; font-weight: 600; }
     span { border-radius: 5px; background: $knowledge-tint; color: $log-success; padding: 3px 7px; font-size: 12px; }
   }
-  &__rows { list-style: none; margin: 0; padding: 0 20px; }
+  &__group { padding: 0 20px 16px; h3 { color: $green; font-size: 13px; font-weight: 650; padding: 9px 12px; background: $sidebar; border-radius: $control-radius; } }
+  &__rows { list-style: none; margin: 0; padding: 0 12px; }
   &__row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; border-top: 1px solid $line; padding: 16px 0; }
+  &__row:first-child { border-top: 0; }
   &__identity { flex: 1 1 180px; overflow-wrap: anywhere; }
   &__identity p { font-size: 13px; margin: 4px 0 0; color: $muted; }
   &__name { color: $ink; text-decoration: none; font-weight: 650; &:hover { text-decoration: underline; } }
@@ -318,7 +335,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
   &__error, &__notice { padding: 12px 16px; border-radius: 5px; font-size: 12px; line-height: 1.8; margin-bottom: 18px; }
   &__error { background: $log-error-bg; color: $log-error; }
   &__notice { background: $selection; color: $green; }
-  &__empty { padding: 24px; color: $muted; font-size: 12px; }
+  &__empty { padding: 14px 12px; color: $muted; font-size: 12px; }
 }
 @media (max-width: 600px) { .knowledge-list__fields { grid-template-columns: 1fr; } }
 </style>

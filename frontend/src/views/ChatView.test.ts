@@ -14,6 +14,7 @@ import type { Message, Snapshot } from '../api/chat'
 import type { Approval } from '../api/approvals'
 import { getChatReport, type ChatReport } from '../api/chatReports'
 import { getMaterial } from '../api/materials'
+import { getKnowledgeBase } from '../api/knowledge'
 import { getToolCalls, type ToolCall } from '../api/tools'
 import { useAuthStore } from '../stores/auth'
 
@@ -24,6 +25,7 @@ vi.mock('../api/connectors', async original => ({
 vi.mock('../api/personalModels', () => ({ listPersonalModels: vi.fn() }))
 vi.mock('../api/chatComposer', () => ({ getComposerOptions: vi.fn(), getContextUsage: vi.fn(), compressContext: vi.fn() }))
 vi.mock('../api/tools', () => ({ getToolCalls: vi.fn() }))
+vi.mock('../api/knowledge', () => ({ getKnowledgeBase: vi.fn() }))
 vi.mock('../api/chatReports', async (getActual) => ({ ...await getActual<typeof import('../api/chatReports')>(), getChatReport: vi.fn() }))
 vi.mock('../api/materials', async (importOriginal) => {
   const original = await importOriginal<typeof import('../api/materials')>()
@@ -727,6 +729,36 @@ it('新对话在首次发送时创建，并导航到可刷新的地址', async (
   expect(router.currentRoute.value.path).toBe('/chat/c1')
   expect(api.createConversation).toHaveBeenCalledTimes(1)
   expect(wrapper.text()).toContain('新问题')
+  wrapper.unmount()
+})
+
+it('从知识库进入时将可撤销的范围随问答提交', async () => {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat?knowledge_base_id=kb-1')
+  vi.mocked(getKnowledgeBase).mockResolvedValue({
+    id: 'kb-1', name: '质量规程', status: 'ready', description: '', visibility: 'workspace',
+    error_code: null, parser_id: 'general', parser_settings: {
+      chunk_token_size: 512, delimiters: ['\n'], overlapped_percent: 0.1, use_parent_child: false,
+      parent_child_delimiter: '\n', pdf_parse_method: null, auto_keywords_top_n: null, auto_questions_top_n: null,
+    },
+    created_at: '', updated_at: '', embedding_model: '', document_count: 0, chunk_count: 0,
+  })
+  vi.mocked(api.createConversation).mockResolvedValue({ id: 'c1', title: '新对话', status: 'active', updated_at: '' })
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [], has_more: false, active_run_id: null })
+  vi.mocked(api.createRun).mockResolvedValue(old)
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  expect(wrapper.get('[aria-label="问答知识库"]').text()).toContain('质量规程')
+  await wrapper.get('textarea').setValue('如何检验？')
+  await wrapper.get('form').trigger('submit')
+  await vi.waitFor(() => expect(api.createRun).toHaveBeenCalled())
+  await flushPromises()
+  expect(api.createRun).toHaveBeenCalledWith('c1', '如何检验？', expect.any(String), [], { knowledge_base_id: 'kb-1' })
+  expect(router.currentRoute.value.fullPath).toBe('/chat/c1?knowledge_base_id=kb-1')
+  await wrapper.get('[aria-label="移除知识库 质量规程"]').trigger('click')
+  await flushPromises()
+  expect(router.currentRoute.value.fullPath).toBe('/chat/c1')
+  expect(wrapper.find('[aria-label="问答知识库"]').exists()).toBe(false)
   wrapper.unmount()
 })
 

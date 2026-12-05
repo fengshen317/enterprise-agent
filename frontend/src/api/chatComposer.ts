@@ -2,7 +2,7 @@ import { ApiError, requestJson } from './client'
 
 export interface ComposerOption { key: string; name: string }
 export interface ComposerOptions { skills: ComposerOption[]; connectors: ComposerOption[]; capacity: number }
-export interface ComposerSelection { model?: string; skills?: string[]; connectors?: string[] }
+export interface ComposerSelection { model?: string; skills?: string[]; connectors?: string[]; knowledge_base_id?: string }
 export interface ContextUsage {
   characters: number
   capacity: number

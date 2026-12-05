@@ -15,6 +15,7 @@ const props = defineProps<{ kb: KnowledgeBase }>()
 const emit = defineEmits<{ updated: [] }>()
 const auth = useAuthStore()
 const canManageWorkspace = computed(() => auth.activeWorkspace?.role === 'admin')
+const native = computed(() => props.kb.engine === 'native')
 const name = ref('')
 const description = ref('')
 const visibility = ref<KnowledgeVisibility>('workspace')
@@ -37,8 +38,8 @@ function input(): KnowledgeBaseInput {
     name: name.value.trim(),
     description: description.value.trim(),
     visibility: visibility.value,
-    parser_settings: settingsFromForm(parserFormValue.value),
-    parser_id: parserFormValue.value.parserId,
+    parser_settings: native.value ? props.kb.parser_settings : settingsFromForm(parserFormValue.value),
+    parser_id: native.value ? props.kb.parser_id : parserFormValue.value.parserId,
     embedding_model: props.kb.embedding_model,
     language: '',
   }
@@ -52,7 +53,7 @@ async function save(): Promise<void> {
   saving.value = true; error.value = ''; notice.value = ''
   try {
     await updateKnowledgeBase(props.kb.id, input())
-    notice.value = '解析配置已保存。新配置对之后上传的文档生效；已有文档请使用下方“应用到已有文档”。'
+    notice.value = native.value ? '知识库信息已保存。' : '解析配置已保存。新配置对之后上传的文档生效；已有文档请使用下方“应用到已有文档”。'
     emit('updated')
   } catch (value) { error.value = value instanceof Error ? value.message : '保存失败' }
   finally { saving.value = false }
@@ -108,11 +109,21 @@ watch(() => props.kb.id, initialize, { immediate: true })
       /></label>
     </div>
     <div class="parser-config-tab__card">
-      <h2>解析配置</h2>
-      <p class="parser-config-tab__hint">
+      <h2>{{ native ? '解析与索引' : '解析配置' }}</h2>
+      <p
+        v-if="native"
+        class="parser-config-tab__hint"
+      >
+        按文件格式提取正文，通过 {{ kb.embedding_model || '部署配置中的嵌入模型' }} 在 Qdrant 建立索引。
+      </p>
+      <p
+        v-else
+        class="parser-config-tab__hint"
+      >
         解析器与分块参数会影响召回效果。保存后建议在“检索测试”里验证，再应用到已有文档。
       </p>
       <ParserFields
+        v-if="!native"
         v-model="parserFormValue"
         :show-template="true"
       />
@@ -123,13 +134,22 @@ watch(() => props.kb.id, initialize, { immediate: true })
           :disabled="saving || !name.trim()"
           @click="save"
         >
-          {{ saving ? '保存中…' : '保存配置' }}
+          {{ saving ? '保存中…' : native ? '保存知识库信息' : '保存配置' }}
         </button>
       </div>
     </div>
     <div class="parser-config-tab__card">
-      <h2>应用到已有文档</h2>
-      <p class="parser-config-tab__hint">
+      <h2>{{ native ? '重建文档索引' : '应用到已有文档' }}</h2>
+      <p
+        v-if="native"
+        class="parser-config-tab__hint"
+      >
+        为可管理的当前版文档重新排队。可在文档列表查看进度。
+      </p>
+      <p
+        v-else
+        class="parser-config-tab__hint"
+      >
         当前知识库有 {{ kb.document_count }} 个文档。此操作会先同步知识库默认配置，再批量重新解析已有文档；正在解析的文档也会被重新排队。
       </p>
       <div class="parser-config-tab__actions">
@@ -139,7 +159,7 @@ watch(() => props.kb.id, initialize, { immediate: true })
           :disabled="applying || kb.document_count === 0"
           @click="applyToExisting"
         >
-          {{ applying ? '提交中…' : confirmApply ? '确认应用并重新解析' : '应用到已有文档并重新解析' }}
+          {{ applying ? '提交中…' : native ? (confirmApply ? '确认重建索引' : '重新建立索引') : (confirmApply ? '确认应用并重新解析' : '应用到已有文档并重新解析') }}
         </button><button
           v-if="confirmApply"
           type="button"

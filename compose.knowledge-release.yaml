@@ -1,0 +1,8 @@
+# 搭配原生知识库覆盖文件使用同一发布包的后台镜像。
+services:
+  knowledge-worker:
+    build: !reset null
+    image: ${EA_RELEASE_KNOWLEDGE_WORKER_IMAGE:?请提供知识库处理镜像}
+  knowledge-preview:
+    build: !reset null
+    image: ${EA_RELEASE_KNOWLEDGE_PREVIEW_IMAGE:?请提供知识库预览镜像}

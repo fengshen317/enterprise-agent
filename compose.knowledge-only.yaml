@@ -1,0 +1,33 @@
+# 在原生知识库和应用镜像覆盖文件之后加载。
+services:
+  service-credentials-init:
+    environment:
+      EA_INIT_RAGFLOW_CREDENTIALS: "false"
+      EA_RAGFLOW_SERVICE_PASSWORD: !reset null
+    volumes: !override
+      - ./deploy/init-service-passwords.py:/opt/enterprise-agent/init-service-passwords.py:ro
+      - postgres_credentials:/run/ea-postgres
+      - postgres_data:/var/lib/ea-existing/postgres:ro
+  ragflow-init: !reset null
+  api:
+    environment:
+      EA_KNOWLEDGE_LEGACY_ENABLED: "false"
+      EA_RAGFLOW_API_KEY: ""
+      EA_RAGFLOW_API_KEY_FILE: !reset null
+    networks: !override [default, knowledge_storage]
+    volumes: !override
+      - api_home:/home/enterprise-agent
+      - postgres_credentials:/run/ea-postgres:ro
+    depends_on: !override
+      service-credentials-init:
+        condition: service_completed_successfully
+        restart: true
+      db:
+        condition: service_healthy
+      knowledge-objects-init:
+        condition: service_completed_successfully
+      knowledge-vectors:
+        condition: service_healthy
+
+volumes:
+  ragflow_api_credentials: !reset null

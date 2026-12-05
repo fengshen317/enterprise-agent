@@ -44,6 +44,37 @@ def build(handler: httpx.MockTransport) -> tuple[RagflowClient, httpx.AsyncClien
     return RagflowClient(settings, http), http
 
 
+async def test_private_replay_dataset_lookup_requires_exact_private_match() -> None:
+    """允许重试精确名称的私有回放数据集，拒绝共享数据集。"""
+    permission = "me"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/datasets"
+        if request.method == "POST":
+            assert json.loads(request.content)["permission"] == "me"
+            return httpx.Response(200, json={"code": 0, "data": {"id": "ds-private"}})
+        values = [{
+            "id": "ds-private", "name": "ea-replay-exact", "permission": permission,
+            "embedding_model": "original-model",
+        }]
+        return httpx.Response(200, json={"code": 0, "data": values})
+
+    client, http = build(httpx.MockTransport(handler))
+    try:
+        assert await client.private_dataset_by_name("ea-replay-other") is None
+        await client.create_dataset("ea-replay-exact", "general", 1, permission="me")
+        dataset = await client.private_dataset_by_name("ea-replay-exact")
+        assert dataset is not None and dataset.dataset_id == "ds-private"
+        assert dataset.embedding_model == "original-model"
+        permission = "team"
+        with pytest.raises(ApplicationError) as caught:
+            await client.private_dataset_by_name("ea-replay-exact")
+        assert caught.value.code == "KNOWLEDGE_REPLAY_TARGET_CONFLICT"
+    finally:
+        await client.aclose()
+        await http.aclose()
+
+
 async def test_create_dataset_sends_parse_type_and_parser_id() -> None:
     """创建 dataset 必须使用 1.0 的 parse_type/parser_id 字段。"""
     seen: dict[str, object] = {}

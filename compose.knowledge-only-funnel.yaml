@@ -1,0 +1,5 @@
+# Funnel 部署只发布序列的入口，保留根 Compose 的直连 HTTPS 方式。
+services:
+  web:
+    ports: !override
+      - "127.0.0.1:${EA_FUNNEL_ORIGIN_PORT:-18080}:8080"

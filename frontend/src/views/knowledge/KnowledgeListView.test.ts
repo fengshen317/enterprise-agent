@@ -7,7 +7,7 @@ import * as api from '../../api/knowledge'
 import { useAuthStore } from '../../stores/auth'
 
 vi.mock('../../api/knowledge', () => ({
-  listKnowledgeBases: vi.fn(),
+  listAllKnowledgeBases: vi.fn(),
   createKnowledgeBase: vi.fn(),
   deleteKnowledgeBase: vi.fn(),
 }))
@@ -24,7 +24,7 @@ const base: api.KnowledgeBase = {
 
 beforeEach(() => {
   vi.resetAllMocks()
-  vi.mocked(api.listKnowledgeBases).mockResolvedValue([base])
+  vi.mocked(api.listAllKnowledgeBases).mockResolvedValue([base])
   vi.mocked(api.createKnowledgeBase).mockResolvedValue(base)
   vi.mocked(api.deleteKnowledgeBase).mockResolvedValue()
 })
@@ -44,14 +44,18 @@ function setup() {
   return { pinia, router }
 }
 
-it('展示知识库统计并进入详情', async () => {
+it('按共享范围分组并保留详情链接', async () => {
+  vi.mocked(api.listAllKnowledgeBases).mockResolvedValue([base, { ...base, id: 'kb-2', name: '个人库', visibility: 'private' }])
   const { pinia, router } = setup()
   await router.push('/knowledge')
   const wrapper = mount(KnowledgeListView, { global: { plugins: [pinia, router] } })
   await flushPromises()
   expect(wrapper.text()).toContain('制度库')
-  expect(wrapper.text()).toContain('分块')
-  expect(wrapper.text()).toContain('8')
+  const groups = wrapper.findAll('.knowledge-list__group')
+  expect(groups[0]!.text()).toContain('空间共享')
+  expect(groups[0]!.text()).toContain('2 份文档')
+  expect(groups[1]!.text()).toContain('我的私有')
+  expect(groups[1]!.text()).toContain('个人库')
   expect(wrapper.get('a.knowledge-list__name').attributes('href')).toBe('/knowledge/kb-1')
   wrapper.unmount()
 })
@@ -90,7 +94,7 @@ it('删除需要二次确认', async () => {
 })
 
 it('可读但不可管理的知识库只显示查看入口', async () => {
-  vi.mocked(api.listKnowledgeBases).mockResolvedValue([{ ...base, can_manage: false }])
+  vi.mocked(api.listAllKnowledgeBases).mockResolvedValue([{ ...base, can_manage: false }])
   const { pinia, router } = setup()
   await router.push('/knowledge')
   const wrapper = mount(KnowledgeListView, { global: { plugins: [pinia, router] } })

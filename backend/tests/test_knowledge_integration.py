@@ -3,15 +3,19 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID, uuid4
+from zipfile import ZipFile
 
 import httpx
 import pytest
+from boto3.session import Session
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
@@ -19,6 +23,7 @@ from sqlalchemy import select
 
 from app.agents.provider import ChatHistory, DeepSeekProvider
 from app.channels.runtime import ChatGateway
+from app.cli.knowledge_migrate import copy_one, inventory
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.main import create_app
@@ -27,6 +32,13 @@ from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.schemas.chat import RunCreate
 from app.schemas.knowledge import CHUNKER_COMPONENT, KNOWLEDGE_TOOL, KnowledgeSearchArgs
 from app.services.chat_agent import ChatAgentExecutor
+from app.services.knowledge import KnowledgeService
+from app.services.knowledge_migration import migration_changes
+from app.services.knowledge_native import NativeKnowledge
+from app.services.knowledge_objects import KnowledgeObjectInfo, S3KnowledgeObjectStore
+from app.services.knowledge_previews import KnowledgePreviews
+from app.services.knowledge_replay import KnowledgeReplay
+from app.services.knowledge_vectors import KnowledgeVectors
 from app.services.ragflow import ChunkInfo, ChunkPage, DatasetInfo, DocumentFile, DocumentInfo, RetrievedChunk
 from app.services.tools import ToolExecutor
 from tests.auth_helpers import add_identity, cleanup_identities
@@ -101,7 +113,8 @@ class FakeRagflow:
         }
 
     async def create_dataset(
-        self, name: str, parser_id: str, parse_type: int, embedding_model: str = "", language: str = ""
+        self, name: str, parser_id: str, parse_type: int, embedding_model: str = "", language: str = "",
+        *, permission: str | None = None,
     ) -> DatasetInfo:
         """创建内存 dataset。
 
@@ -111,6 +124,7 @@ class FakeRagflow:
             parse_type: 解析类型。
             embedding_model: embedding 模型。
             language: 语言。
+            permission: 模拟数据集权限。
 
         Returns:
             dataset 信息。
@@ -118,9 +132,18 @@ class FakeRagflow:
         dataset_id = "ds-" + uuid4().hex
         config = self.default_config()
         self.datasets[dataset_id] = {
-            "name": name, "parser_config": config, "docs": {}, "embedding_model": embedding_model or "original-model"
+            "name": name, "parser_config": config, "docs": {}, "embedding_model": embedding_model or "original-model",
+            "permission": permission or "me",
         }
         return DatasetInfo(dataset_id=dataset_id, parser_config=config)
+
+    async def private_dataset_by_name(self, name: str) -> DatasetInfo | None:
+        """按名称恢复待验收的数据集。"""
+        for dataset_id, dataset in self.datasets.items():
+            if dataset["name"] == name:
+                assert dataset["permission"] == "me"
+                return DatasetInfo(dataset_id=dataset_id, embedding_model=str(dataset["embedding_model"]))
+        return None
 
     async def dataset_embedding_model(self, dataset_id: str) -> str:
         """模拟从已有数据集读取模型。"""
@@ -224,12 +247,14 @@ class FakeRagflow:
         """
         docs = self.datasets[dataset_id]["docs"]
         assert isinstance(docs, dict)
+        replay = str(self.datasets[dataset_id]["name"]).startswith("ea-replay-")
+        submitted = {item for key, ids in self.parse_calls if key == dataset_id for item in ids}
         return [
             DocumentInfo(
                 document_id=document_id,
                 name=str(item["name"]),
-                status="COMPLETED",
-                chunk_count=3,
+                status="COMPLETED" if not replay or document_id in submitted else "UNSTART",
+                chunk_count=3 if not replay or document_id in submitted else 0,
                 token_count=100,
                 parser_config=item["parser_config"] if isinstance(item["parser_config"], dict) else {},
                 progress=1.0,
@@ -394,6 +419,360 @@ async def knowledge_app() -> AsyncIterator[tuple[FastAPI, AsyncClient, FakeRagfl
             app.state.test_scope = scope
             yield app, client, fake
     await cleanup_identities(app)
+
+
+async def test_native_document_lifecycle(knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow]) -> None:
+    """验证 PostgreSQL、MinIO、Qdrant 和正常 HTTP 入口的版本切换。"""
+    s3_url = os.getenv("KNOWLEDGE_TEST_S3_URL")
+    qdrant_url = os.getenv("KNOWLEDGE_TEST_QDRANT_URL")
+    if not s3_url or not qdrant_url:
+        pytest.skip("需要独立的 MinIO 和 Qdrant")
+    app, client, legacy = knowledge_app
+    service: KnowledgeService = app.state.knowledge_service
+    bucket = f"sequence-kb-test-{uuid4().hex}"
+    access_key = os.environ["KNOWLEDGE_TEST_S3_ACCESS_KEY"]
+    secret_key = os.environ["KNOWLEDGE_TEST_S3_SECRET_KEY"]
+    admin = Session(aws_access_key_id=access_key, aws_secret_access_key=secret_key).client(
+        "s3", endpoint_url=s3_url, region_name="us-east-1",
+    )
+    await asyncio.to_thread(admin.create_bucket, Bucket=bucket)
+    objects = S3KnowledgeObjectStore(s3_url, bucket, access_key, secret_key)
+    real_embedding = os.getenv("KNOWLEDGE_TEST_EMBEDDING_URL")
+    settings = service.settings.model_copy(update={
+        "knowledge_native_enabled": True, "knowledge_qdrant_url": qdrant_url,
+        "knowledge_embedding_url": real_embedding or "http://embedding.test/v1",
+        "knowledge_embedding_model": os.getenv("KNOWLEDGE_TEST_EMBEDDING_MODEL", "fixture"),
+        "knowledge_embedding_revision": uuid4().hex,
+        "knowledge_embedding_dimensions": int(os.getenv("KNOWLEDGE_TEST_EMBEDDING_DIMENSIONS", "4")),
+        "knowledge_tesseract_command": os.getenv("KNOWLEDGE_TEST_TESSERACT", ""),
+        "knowledge_pdftoppm_command": os.getenv("KNOWLEDGE_TEST_PDFTOPPM", ""),
+    })
+    qdrant = httpx.AsyncHTTPTransport()
+
+    async def send(request: httpx.Request) -> httpx.Response:
+        """验证真实 Qdrant 协议，固定嵌入向量以使生命周期断言确定。"""
+        if request.url.host == "embedding.test":
+            payload = json.loads(request.content)
+            return httpx.Response(200, json={"data": [
+                {"index": i, "embedding": [1, 0, 0, 0]} for i, _ in enumerate(payload["input"])
+            ]})
+        return await qdrant.handle_async_request(request)
+
+    vectors = KnowledgeVectors(settings, httpx.MockTransport(send))
+    native = NativeKnowledge(service.factory, settings, objects, vectors)
+    old_kb = await create_kb(client, "待迁移制度库")
+    old_kb_id = UUID(str(old_kb["id"]))
+    await upload_document(client, str(old_kb_id), "待迁移.txt")
+    source = (await inventory(app.state.database, old_kb_id))[0]
+    service.native, service.settings = native, settings
+    try:
+        assert await copy_one(source, legacy, objects, settings.knowledge_max_file_bytes) == "verified"
+        assert await copy_one(source, legacy, objects, settings.knowledge_max_file_bytes) == "verified"
+        await verify_library_migration(client, native, source.document_id, old_kb_id, source.object_key, source.sha256)
+        await verify_replay_preparation(
+            client, native, legacy, old_kb_id, source.document_id, app.state.test_scope.user_id,
+        )
+        kb = await create_kb(client)
+        assert kb["engine"] == "native"
+        docs_url = f"/api/knowledge-bases/{kb['id']}/documents"
+        created = await client.post(
+            docs_url, files={"file": ("guide.txt", b"LOT-7316 first version", "text/plain")},
+            headers={"Idempotency-Key": "fixture-upload-1"},
+        )
+        assert created.status_code == 201, created.text
+        first = created.json()
+        assert first["original_available"] and not first["searchable"]
+        first_url = f"/api/knowledge-documents/{first['id']}"
+        duplicate = await client.post(
+            docs_url, files={"file": ("guide.txt", b"LOT-7316 first version", "text/plain")},
+            headers={"Idempotency-Key": "fixture-upload-1"},
+        )
+        assert duplicate.json()["id"] == first["id"]
+        ranged = await client.get(f"{first_url}/file", headers={"Range": "bytes=0-7"})
+        assert ranged.status_code == 206 and ranged.content == b"LOT-7316"
+        assert (await client.get(f"{first_url}/file", headers={"Range": "bytes=999-"})).status_code == 416
+        assert await native.process_next()
+        draft = await client.post(
+            f"{first_url}/versions", data={"change_summary": "更换说明"},
+            files={"file": ("guide.txt", b"LOT-7316 second version", "text/plain")},
+        )
+        assert draft.status_code == 201, draft.text
+        second = draft.json()
+        assert second["version_number"] == 2 and second["is_current"] is False
+        history = await client.get(f"{first_url}/versions")
+        assert history.status_code == 200, history.text
+        author = (await client.get("/api/auth/me")).json()["user"]["display_name"]
+        assert [(row["id"], row["uploaded_by_name"]) for row in history.json()] == [
+            (second["id"], author), (first["id"], author),
+        ]
+        assert await native.process_next()
+        query_url = f"/api/knowledge-bases/{kb['id']}/retrieval-test"
+        before = await client.post(query_url, json={"query": "LOT-7316"})
+        assert before.json()["chunks"][0]["document_id"] == first["id"], before.text
+        second_url = f"/api/knowledge-documents/{second['id']}"
+        diff = await client.get(f"{second_url}/version-diff", params={"against": first["id"]})
+        assert "+LOT-7316 second version" in diff.json()["lines"], diff.text
+        published = await client.post(f"{second_url}/activate-version", json={"expected_current_id": first["id"]})
+        assert published.status_code == 200, published.text
+        after = await client.post(query_url, json={"query": "LOT-7316"})
+        assert after.json()["chunks"][0]["document_id"] == second["id"], after.text
+        old = await client.get(f"{first_url}/file")
+        assert old.content == b"LOT-7316 first version"
+        listed = await client.get(docs_url)
+        assert [doc["id"] for doc in listed.json()] == [second["id"]]
+        owner = app.state.test_scope
+        slug = await workspace_slug(app, owner.user_id)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as reader:
+            viewer = await add_identity(app, reader, workspace=slug)
+            restricted = await client.post(
+                docs_url, files={"file": ("restricted.txt", b"SECRET-09172 restricted evidence", "text/plain")},
+                data={"readers": json.dumps({"user_ids": [str(owner.user_id), str(viewer.user_id)]})},
+            )
+            assert restricted.status_code == 201, restricted.text
+            restricted_id = restricted.json()["id"]
+            restricted_url = f"/api/knowledge-documents/{restricted_id}"
+            assert await native.process_next()
+            visible = await reader.post(query_url, json={"query": "SECRET-09172"})
+            assert visible.json()["chunks"][0]["document_id"] == restricted_id
+            revoke = await client.post(f"{restricted_url}/readers", json={"user_ids": [str(owner.user_id)]})
+            assert revoke.status_code == 200, revoke.text
+            denied = await reader.get(f"{restricted_url}/file", headers={"Range": "bytes=0-8"})
+            assert denied.status_code == 404
+            assert (await reader.get(f"{restricted_url}/versions")).status_code == 404
+            hidden = await reader.post(query_url, json={"query": "SECRET-09172"})
+            assert restricted_id not in {chunk["document_id"] for chunk in hidden.json()["chunks"]}
+            if spool := os.getenv("KNOWLEDGE_TEST_PREVIEW_SPOOL"):
+                await verify_office_preview(client, reader, native, str(kb["id"]), owner.user_id, Path(spool))
+        if real_embedding:
+            await evaluate_native_baseline(client, native)
+    finally:
+        await qdrant.aclose()
+        await native.aclose()
+        admin.close()
+
+
+async def verify_office_preview(
+    client: AsyncClient, reader: AsyncClient, native: NativeKnowledge, kb_id: str, owner_id: UUID, spool: Path,
+) -> None:
+    """使用实际隔离转换任务验证 PDF、原件及预览授权。"""
+    sample = BACKEND_DIR.parent / "frontend/public/knowledge-evaluation-sample.zip"
+    with ZipFile(sample, metadata_encoding="gbk") as archive:
+        source = archive.read("工单分流.docx")
+    response = await client.post(
+        f"/api/knowledge-bases/{kb_id}/documents",
+        files={
+            "file": (
+                "工单分流.docx",
+                source,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+        },
+        data={"readers": json.dumps({"user_ids": [str(owner_id)]})},
+    )
+    assert response.status_code == 201, response.text
+    doc_url = f"/api/knowledge-documents/{response.json()['id']}"
+    previews = KnowledgePreviews(native.factory, native.objects, spool, native.settings.knowledge_max_file_bytes)
+    assert await previews.process_next()
+    meta = await client.get(doc_url)
+    assert meta.json()["preview_status"] == "ready", meta.text
+    assert not meta.json()["searchable"]
+    file = await client.get(f"{doc_url}/file?preview=1", headers={"Range": "bytes=0-4"})
+    assert file.status_code == 206 and file.content == b"%PDF-", file.text
+    assert file.headers["content-type"] == "application/pdf"
+    assert (await reader.get(f"{doc_url}/file?preview=1")).status_code == 404
+    assert (await client.get(f"{doc_url}/file?download=1")).content == source
+    assert await native.process_next()
+
+
+async def verify_library_migration(
+    client: AsyncClient, native: NativeKnowledge, doc_id: str, kb_id: UUID, key: str, digest: str,
+) -> None:
+    """旧映射与稳定引用跨过影子、只读试切、回滚和放开写入。"""
+    base = f"/api/knowledge-bases/{kb_id}"
+    file = f"/api/knowledge-documents/{doc_id}/file"
+    test_url = f"{base}/retrieval-test"
+    input_data = {"query": "EA-KB-TOKEN"}
+    await native.begin_staging(kb_id)
+    transient = await upload_document(client, str(kb_id), "暂存期间删除.txt")
+    deleted = await client.post(f"/api/knowledge-documents/{transient['id']}/delete")
+    assert deleted.status_code == 204, deleted.text
+    async with native.factory() as session:
+        changes = await migration_changes(session, kb_id, 0)
+    assert [item["sequence"] for item in changes] == [1, 2, 3]
+    assert [item["kind"] for item in changes] == ["document_registered", "document_saved", "document_deleted"]
+    await client.get(f"{base}/documents")
+    assert await native.stage(UUID(doc_id), key, digest) == "indexed"
+    assert await native.stage(UUID(doc_id), key, digest) == "indexed"
+    assert (await client.get(base)).json()["engine"] == "ragflow"
+    legacy_result = await client.post(test_url, json=input_data)
+    shadow = await client.post(f"{test_url}?shadow=true", json=input_data)
+    assert shadow.status_code == 200, shadow.text
+    assert shadow.json()["chunks"][0]["content"] == "EA-KB-TOKEN"
+    assert legacy_result.json()["chunks"][0]["content"] != shadow.json()["chunks"][0]["content"]
+
+    original_head = native.objects.head
+
+    async def change_during_check(object_key: str) -> KnowledgeObjectInfo:
+        """原件和片段均相同，管理员写入仍应令切换验收过期。"""
+        info = await original_head(object_key)
+        changed = await client.post(base, json={
+            "name": "核验期间更新名称", "visibility": "workspace", "parser_settings": {"chunk_token_size": 128},
+        })
+        assert changed.status_code == 200, changed.text
+        return info
+
+    with (
+        patch.object(native.objects, "head", side_effect=change_during_check),
+        pytest.raises(ApplicationError) as error,
+    ):
+        await native.set_migration_phase(kb_id, "trial")
+    assert error.value.code == "KNOWLEDGE_MIGRATION_INCOMPLETE"
+    assert (await client.get(base)).json()["engine"] == "ragflow"
+    assert await native.set_migration_phase(kb_id, "trial") == 1
+    assert (await client.get(base)).json()["migration_phase"] == "trial"
+    assert (await client.get(file, headers={"Range": "bytes=0-1"})).content == b"EA"
+    assert (await client.get(f"/api/knowledge-documents/{doc_id}")).json()["chunk_count"] == 1
+    blocked = await client.post(f"{base}/documents", files={"file": ("new.txt", b"new", "text/plain")})
+    assert blocked.status_code == 409, blocked.text
+    assert (await client.post(test_url, json=input_data)).json()["chunks"][0]["document_id"] == doc_id
+    assert await native.set_migration_phase(kb_id, "rollback") == 1
+    assert (await client.get(base)).json()["engine"] == "ragflow"
+    assert (await client.get(f"/api/knowledge-documents/{doc_id}")).json()["chunk_count"] == 3
+    assert (await client.get(file)).content == b"EA-KB-TOKEN"
+    assert await native.set_migration_phase(kb_id, "trial") == 1
+    assert await native.set_migration_phase(kb_id, "release") == 1
+    assert (await client.get(base)).json()["migration_phase"] == "released"
+    with pytest.raises(ApplicationError):
+        await native.set_migration_phase(kb_id, "rollback")
+
+
+async def verify_replay_preparation(
+    client: AsyncClient, native: NativeKnowledge, legacy: FakeRagflow, kb_id: UUID, first_id: str, owner_id: UUID,
+) -> None:
+    """已放开写入的旧库可冻结并对账，撤权会推进新的核验水位。"""
+    base = f"/api/knowledge-bases/{kb_id}"
+    upload = await client.post(
+        f"{base}/documents",
+        files={"file": ("受限增量.txt", b"CHANGE-RESTRICTED", "text/plain")},
+        data={"readers": json.dumps({"user_ids": [str(owner_id)]})},
+        headers={"Idempotency-Key": "migration-replay-upload"},
+    )
+    assert upload.status_code == 201, upload.text
+    restricted_id = upload.json()["id"]
+    assert await native.process_next()
+    draft = await client.post(
+        f"/api/knowledge-documents/{first_id}/versions",
+        files={"file": ("替换后.txt", b"CHANGE-VERSION", "text/plain")},
+    )
+    assert draft.status_code == 201, draft.text
+    new_id = draft.json()["id"]
+    assert await native.process_next()
+    publish = await client.post(f"/api/knowledge-documents/{new_id}/activate-version", json={
+        "expected_current_id": first_id,
+    })
+    assert publish.status_code == 200, publish.text
+    manifest = await native.prepare_replay(kb_id)
+    assert manifest["release_sequence"] == 4
+    assert manifest["verified_sequence"] == 4
+    docs = manifest["documents"]
+    assert isinstance(docs, list)
+    assert {row["id"] for row in docs if row["is_current"]} == {new_id, restricted_id}
+    assert next(row for row in docs if row["id"] == restricted_id)["readers"] == [str(owner_id)]
+    events = manifest["changes"]
+    assert isinstance(events, list)
+    assert [event["kind"] for event in events] == [
+        "document_registered", "document_saved", "document_registered", "document_saved", "version_activated",
+    ]
+    blocked = await client.post(f"/api/knowledge-documents/{restricted_id}/delete")
+    assert blocked.status_code == 409, blocked.text
+    replay = KnowledgeReplay(native, legacy)
+    original_upload = legacy.upload_document
+
+    async def lose_receipt(dataset_id: str, filename: str, content: bytes, content_type: str) -> DocumentInfo:
+        """模拟目标已保存原件，但进程没有收到上传回执。"""
+        await original_upload(dataset_id, filename, content, content_type)
+        raise ApplicationError("RAGFLOW_TIMEOUT", "隔离测试：上传回执超时", 504)
+
+    with (
+        patch.object(legacy, "upload_document", side_effect=lose_receipt),
+        pytest.raises(ApplicationError, match="上传回执超时"),
+    ):
+        await replay.run(kb_id)
+    pending = await replay.run(kb_id)
+    assert not pending["ready"] and set(pending["pending_documents"]) == {new_id, restricted_id}
+    target = await replay.run(kb_id)
+    assert target["ready"] and not target["active"]
+    assert await replay.run(kb_id) == target
+    assert set(target["documents"]) == {new_id, restricted_id}
+    change_readers = await client.post(f"/api/knowledge-documents/{restricted_id}/readers", json={"user_ids": []})
+    assert change_readers.status_code == 200, change_readers.text
+    updated = await native.prepare_replay(kb_id)
+    assert updated["sequence"] == len(events) + 5
+    with pytest.raises(ApplicationError) as stale:
+        await replay.run(kb_id, expected_sequence=int(target["sequence"]))
+    assert stale.value.code == "KNOWLEDGE_REPLAY_STALE"
+
+    assert (await replay.run(kb_id))["ready"] is False
+    ready = await replay.run(kb_id)
+    sequence = int(ready["sequence"])
+    shared = legacy.datasets[str(ready["shared_dataset_id"])]["docs"]
+    assert isinstance(shared, dict) and len(shared) == 1
+    record = next(iter(shared.values()))
+    original = record["content"]
+    record["content"] = b"corrupted"
+    with pytest.raises(ApplicationError) as corrupted:
+        await replay.run(kb_id, expected_sequence=sequence)
+    assert corrupted.value.code == "KNOWLEDGE_REPLAY_TARGET_CONFLICT"
+    assert (await client.get(base)).json()["migration_phase"] == "replay"
+    record["content"] = original
+    assert (await replay.run(kb_id, expected_sequence=sequence))["active"] is True
+    assert (await replay.run(kb_id, expected_sequence=sequence))["active"] is True
+    assert (await client.get(base)).json()["migration_phase"] == "replay_legacy"
+    result = await client.post(f"{base}/retrieval-test", json={"query": "CHANGE-VERSION"})
+    assert result.status_code == 200, result.text
+    assert [chunk["document_id"] for chunk in result.json()["chunks"]] == [new_id]
+    assert result.json()["chunks"][0]["document_name"] == "替换后.txt"
+    assert (await client.get(f"/api/knowledge-documents/{first_id}/file")).content == b"EA-KB-TOKEN"
+    assert (await client.post(f"/api/knowledge-documents/{new_id}/delete")).status_code == 409
+    await native.set_migration_phase(kb_id, "resume")
+    deleted = await client.post(f"/api/knowledge-documents/{restricted_id}/delete")
+    assert deleted.status_code == 204, deleted.text
+    final = await native.prepare_replay(kb_id)
+    final_docs = final["documents"]
+    assert isinstance(final_docs, list)
+    deleted_row = next(row for row in final_docs if row["id"] == restricted_id)
+    assert deleted_row["status"] == "deleting" and deleted_row["readers"] == []
+    await native.set_migration_phase(kb_id, "resume")
+
+
+async def evaluate_native_baseline(client: AsyncClient, native: NativeKnowledge) -> None:
+    """比较真实嵌入检索的来源及原文，基线旧参数不用于新引擎。"""
+    kb = await create_kb(client, "原生检索基线")
+    url = f"/api/knowledge-bases/{kb['id']}"
+    sample = BACKEND_DIR.parent / "frontend/public/knowledge-evaluation-sample.zip"
+    with ZipFile(sample, metadata_encoding="gbk") as archive:
+        suite = json.loads(archive.read("suite.json"))
+        for name in sorted({case["document"] for case in suite["cases"]}):
+            uploaded = await client.post(f"{url}/documents", files={"file": (name, archive.read(name))})
+            assert uploaded.status_code == 201, uploaded.text
+            assert await native.process_next()
+            doc = await client.get(f"/api/knowledge-documents/{uploaded.json()['id']}")
+            assert doc.json()["searchable"], doc.text
+    ranks: list[int] = []
+    for case in suite["cases"]:
+        result = await client.post(f"{url}/retrieval-test", json={
+            "query": case["query"], "top_k": 5, "threshold": native.settings.knowledge_native_similarity_threshold,
+        })
+        assert result.status_code == 200, result.text
+        evidence = re.sub(r"\s+", "", case["evidence"]).casefold()
+        rank = next((
+            i for i, chunk in enumerate(result.json()["chunks"], start=1)
+            if chunk["document_name"] == case["document"]
+            and evidence in re.sub(r"\s+", "", chunk["content"]).casefold()
+        ), 0)
+        ranks.append(rank)
+    print("知识库真实模型基线", ranks, "MRR", sum(1 / rank for rank in ranks if rank) / len(ranks))
+    assert all(ranks), ranks
 
 
 async def workspace_slug(app: FastAPI, user_id: UUID) -> str:
@@ -874,6 +1253,49 @@ async def test_upload_validation_delete_and_dataset_cleanup(
     assert fake.datasets == {}
     assert (await client.get("/api/knowledge-bases")).json() == []
 
+
+
+async def test_document_page_search_filters_and_permissions(
+    knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow],
+) -> None:
+    """在真实数据库校验分页稳定性和可见范围，隐去受限文件的筛选项。"""
+    app, admin, _ = knowledge_app
+    owner_id = app.state.test_scope.user_id
+    slug = await workspace_slug(app, owner_id)
+    kb_id = str((await create_kb(admin))["id"])
+    url = f"/api/knowledge-bases/{kb_id}/documents"
+    for filename in ("制度_ABC.tXt", "制度甲abc.docx", "内部数据.csv"):
+        await upload_document(admin, kb_id, filename)
+    private = await admin.post(url, files={"file": ("制度底价.xlsx", b"private", "text/plain")}, data={
+        "readers": json.dumps({"user_ids": [str(owner_id)]}),
+    })
+    assert private.status_code == 201, private.text
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as reader:
+        await add_identity(app, reader, workspace=slug)
+        first = await reader.get(url + "/page", params={"limit": 2})
+        second = await reader.get(url + "/page", params={"limit": 2, "offset": 2})
+        assert first.status_code == second.status_code == 200, first.text
+        assert first.json()["total"] == second.json()["total"] == 3
+        assert first.json()["file_types"] == ["CSV", "DOCX", "TXT"]
+        assert first.json()["statuses"] == ["parsing"] and first.json()["has_pending"] is True
+        all_visible = first.json()["items"] + second.json()["items"]
+        assert len(all_visible) == 3 == len({item["id"] for item in all_visible})
+        assert {item["name"] for item in all_visible} == {"制度_ABC.tXt", "制度甲abc.docx", "内部数据.csv"}
+        search = await reader.get(url + "/page", params={"q": " _abc ", "status": "parsing"})
+        assert search.json()["total"] == 1
+        assert [item["name"] for item in search.json()["items"]] == ["制度_ABC.tXt"]
+        file_type = await reader.get(url + "/page", params={"file_type": "txt"})
+        assert file_type.json()["total"] == 1 and file_type.json()["items"][0]["name"] == "制度_ABC.tXt"
+        literal = await reader.get(url + "/page", params={"q": "%"})
+        assert literal.json()["total"] == 0 and literal.json()["items"] == []
+        filtered = await reader.get(url + "/page", params={"file_type": "XLSX"})
+        assert filtered.json()["total"] == 0 and "XLSX" not in filtered.json()["file_types"]
+        ready = await reader.get(url + "/page", params={"status": "ready"})
+        assert ready.json()["total"] == 0 and ready.json()["statuses"] == ["parsing"]
+        admin_page = await admin.get(url + "/page", params={"q": "底价"})
+        assert admin_page.json()["total"] == 1 and "XLSX" in admin_page.json()["file_types"]
+        assert (await reader.get(url + "/page", params={"limit": 101})).status_code == 422
+        assert len((await reader.get(url)).json()) == 3
 
 
 async def test_restricted_documents_in_shared_library(

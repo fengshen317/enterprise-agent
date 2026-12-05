@@ -95,6 +95,7 @@ class ComposerSelection(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     model: ModelSelection | None = None
+    knowledge_base_id: UUID | None = None
     skills: list[UUID] = Field(default_factory=list, max_length=20)
     connectors: list[str] = Field(default_factory=list, max_length=20)
 
@@ -130,6 +131,7 @@ class RunCreate(BaseModel):
 
     content: str = Field(min_length=1, max_length=20000)
     idempotency_key: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    knowledge_base_id: UUID | None = None
     selection: ComposerSelection = Field(default_factory=ComposerSelection)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=MAX_CHAT_ATTACHMENTS)
     clarification_answer: ClarificationAnswer | None = None

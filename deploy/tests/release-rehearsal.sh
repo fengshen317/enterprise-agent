@@ -13,11 +13,16 @@ baseline_image=enterprise-agent-release-test-api:baseline
 project="ea-release-test-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 rehearsal_dir="$(mktemp -d "$RUNNER_TEMP/release-rehearsal.XXXXXX")"
 test_override="$(dirname -- "$0")/compose.release-test.yaml"
+knowledge_probe="$(dirname -- "$0")/knowledge-release-probe.py"
+knowledge_samples="$(dirname -- "$0")/../../frontend/public/knowledge-evaluation-sample.zip"
+retirement_fixture="$(dirname -- "$0")/knowledge-retirement-fixture.sql"
+retirement_kb_id=40000000-0000-0000-0000-000000000003
 backup_file="$rehearsal_dir/pre-upgrade.dump"
 upgraded_db=enterprise_agent_rehearsal
 restored_db=enterprise_agent_restored
 fixture_message=release-rehearsal-preserve-this-message
 fixture_message_id=20000000-0000-0000-0000-000000000002
+native_started=0
 
 export EA_DEPLOY_DOMAIN=release-test.invalid
 export EA_DEPLOY_ENV_FILE="$rehearsal_dir/application.env"
@@ -30,6 +35,12 @@ compose() {
   docker compose --project-name "$project" --env-file "$release_dir/release.env" \
     -f "$release_dir/compose.yaml" -f "$release_dir/compose.funnel.yaml" \
     -f "$release_dir/compose.release.yaml" -f "$test_override" "$@"
+}
+
+native_compose() {
+  compose --env-file "$release_dir/deploy/knowledge/native-only.env" \
+    -f "$release_dir/compose.knowledge.yaml" -f "$release_dir/compose.knowledge-release.yaml" \
+    -f "$release_dir/compose.knowledge-only.yaml" -f "$release_dir/compose.knowledge-only-funnel.yaml" "$@"
 }
 
 sql() {
@@ -56,6 +67,10 @@ report_failure() {
   if (( status != 0 )); then
     compose ps || true
     compose logs --tail=80 api web db || true
+    if (( native_started )); then
+      native_compose ps || true
+      native_compose logs --tail=80 knowledge-objects-init knowledge-worker knowledge-preview || true
+    fi
   fi
   exit "$status"
 }
@@ -113,3 +128,49 @@ EA_DATABASE_NAME="$restored_db" EA_RELEASE_API_IMAGE="$baseline_image" \
 check_web
 [[ "$(sql "$upgraded_db" -c 'SELECT version_num FROM alembic_version')" == "$candidate_revision" ]]
 echo "备份恢复到独立数据库通过，旧 API 就绪，升级数据库仍保留。"
+
+# 凭据仅用于隔离 CI 栈。此探针用固定向量检查 Qdrant 传输，不依赖企业模型。
+export EA_KNOWLEDGE_MINIO_ROOT_USER=release-rehearsal-admin
+export EA_KNOWLEDGE_MINIO_ROOT_PASSWORD=release-rehearsal-admin-password
+export EA_KNOWLEDGE_S3_ACCESS_KEY=release-rehearsal-worker
+export EA_KNOWLEDGE_S3_SECRET_KEY=release-rehearsal-worker-password
+export EA_KNOWLEDGE_QDRANT_KEY=release-rehearsal-vectors
+export EA_KNOWLEDGE_EMBEDDING_URL=http://api:8000/v1
+export EA_KNOWLEDGE_EMBEDDING_MODEL=release-rehearsal
+export EA_KNOWLEDGE_EMBEDDING_DIMENSIONS=4
+config="$(native_compose config --format json)"
+jq -e 'all((.services["knowledge-worker"], .services["knowledge-preview"]);
+  .build == null and (.image | test("@sha256:[0-9a-f]{64}$"))) and
+  all((.services | keys[]); startswith("ragflow") | not) and
+  all((.volumes | keys[]); startswith("ragflow") | not) and
+  (.services.api.environment.EA_KNOWLEDGE_LEGACY_ENABLED == "false") and
+  all(.services.web.ports[]; .target != 8081) and
+  .services["knowledge-preview"].network_mode == "none" and
+  .services["knowledge-preview"].read_only == true and
+  (.services["knowledge-preview"].environment == null)' <<< "$config" >/dev/null
+native_compose pull knowledge-worker knowledge-preview
+for service in knowledge-worker knowledge-preview; do
+  image="$(jq -er --arg service "$service" '.services[$service].image' <<< "$config")"
+  [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" == "$GITHUB_SHA" ]]
+done
+native_started=1
+native_compose stop -t 30 web api
+native_compose up -d --no-build --wait --wait-timeout 180 web knowledge-worker knowledge-preview
+check_web
+check_message "$upgraded_db"
+check_retirement_blocked() {
+  curl --silent --show-error --max-time 5 "http://127.0.0.1:$EA_FUNNEL_ORIGIN_PORT/api/health/ready" \
+    | jq -e '.error.code == "KNOWLEDGE_RETIREMENT_PENDING"' >/dev/null
+}
+sql "$upgraded_db" < "$retirement_fixture"
+check_retirement_blocked
+sql "$upgraded_db" -c "UPDATE knowledge_bases SET backend = 'native', migration_phase = 'trial'
+  WHERE id = '$retirement_kb_id';"
+check_retirement_blocked
+sql "$upgraded_db" -c "UPDATE knowledge_bases SET migration_phase = 'replay' WHERE id = '$retirement_kb_id';"
+check_retirement_blocked
+sql "$upgraded_db" -c "UPDATE knowledge_bases SET migration_phase = 'released' WHERE id = '$retirement_kb_id';"
+check_web
+native_compose exec -T api python -m app.cli.knowledge_migrate --check-retirement
+native_compose exec -T knowledge-worker python -c "$(cat "$knowledge_probe")" < "$knowledge_samples"
+echo "无 RAGFlow 的发布镜像已验证 PostgreSQL、MinIO、Qdrant 和隔离 Office 转换。"

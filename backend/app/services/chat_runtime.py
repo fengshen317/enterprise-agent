@@ -172,6 +172,9 @@ class ChatRuntime:
         Returns:
             新运行快照。
         """
+        if "knowledge_base_id" in body.model_fields_set:
+            selection = body.selection.model_copy(update={"knowledge_base_id": body.knowledge_base_id})
+            body = body.model_copy(update={"selection": selection})
         agent_snapshot, agent_profile_id = await self.assembler.snapshot_for_conversation(
             scope, conversation_id, body.selection,
             question_id=body.clarification_answer.question_id if body.clarification_answer else None,

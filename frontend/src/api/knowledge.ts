@@ -1,6 +1,7 @@
 import { ApiError, requestForm, requestJson, scopedApiUrl } from './client'
 
 export type KnowledgeVisibility = 'workspace' | 'private'
+export const knowledgeBasePageSize = 50
 export interface KnowledgeAccessMember {
   id: string
   username: string
@@ -24,6 +25,8 @@ export interface KnowledgeBase {
   description: string
   visibility: KnowledgeVisibility
   can_manage?: boolean
+  engine?: 'native' | 'ragflow'
+  migration_phase?: 'staging' | 'trial' | 'released' | 'replay' | 'replay_legacy' | null
   status: string
   error_code: string | null
   parser_settings: ParserSettings
@@ -47,6 +50,15 @@ export interface KnowledgeDocument {
   id: string
   kb_id: string
   restricted?: boolean
+  version_number?: number | null
+  version_root_id?: string | null
+  original_available?: boolean
+  preview_status?: 'pending' | 'ready' | 'failed' | null
+  searchable?: boolean
+  is_current?: boolean
+  published_at?: string | null
+  change_summary?: string | null
+  uploaded_by_name?: string | null
   name: string
   mime: string
   size: number
@@ -69,6 +81,11 @@ export interface KnowledgeChunkPage {
   offset: number
   limit: number
   chunks: KnowledgeChunkItem[]
+}
+
+export interface DocumentVersionDiff {
+  lines: string[]
+  truncated: boolean
 }
 export interface RetrievalTestInput {
   query: string
@@ -120,9 +137,18 @@ function parseRetrieval(value: unknown): RetrievalTestResult {
 }
 
 export async function listKnowledgeBases(offset = 0): Promise<KnowledgeBase[]> {
-  const body = await requestJson('/api/knowledge-bases?offset=' + offset + '&limit=50')
+  const body = await requestJson('/api/knowledge-bases?offset=' + offset + '&limit=' + knowledgeBasePageSize)
   if (!Array.isArray(body)) return invalid()
   return body.map(parseBase)
+}
+
+export async function listAllKnowledgeBases(): Promise<KnowledgeBase[]> {
+  const rows: KnowledgeBase[] = []
+  for (let offset = 0; ; offset += knowledgeBasePageSize) {
+    const page = await listKnowledgeBases(offset)
+    rows.push(...page)
+    if (page.length < knowledgeBasePageSize) return rows
+  }
 }
 
 export async function getKnowledgeBase(id: string): Promise<KnowledgeBase> {
@@ -156,6 +182,36 @@ export async function listKnowledgeDocuments(kbId: string): Promise<KnowledgeDoc
   return body.map(parseDocument)
 }
 
+export interface KnowledgeDocumentPage {
+  items: KnowledgeDocument[]
+  total: number
+  file_types: string[]
+  statuses: string[]
+  has_pending: boolean
+}
+
+export async function listKnowledgeDocumentPage(kbId: string, filters: {
+  q: string; fileType: string; status: string; offset: number; limit: number; refresh: boolean
+}): Promise<KnowledgeDocumentPage> {
+  const search = new URLSearchParams({
+    q: filters.q, file_type: filters.fileType, status: filters.status,
+    offset: String(filters.offset), limit: String(filters.limit), refresh: String(filters.refresh),
+  })
+  const body = await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/documents/page?' + search, {}, 40_000)
+  if (!record(body) || !Array.isArray(body.items) || typeof body.total !== 'number'
+    || !Array.isArray(body.file_types) || !body.file_types.every(value => typeof value === 'string')
+    || !Array.isArray(body.statuses) || !body.statuses.every(value => typeof value === 'string')
+    || typeof body.has_pending !== 'boolean') return invalid()
+  return {
+    items: body.items.map(parseDocument), total: body.total,
+    file_types: body.file_types, statuses: body.statuses, has_pending: body.has_pending,
+  }
+}
+
+export async function getKnowledgeDocument(id: string): Promise<KnowledgeDocument> {
+  return parseDocument(await requestJson('/api/knowledge-documents/' + encodeURIComponent(id)))
+}
+
 export async function listKnowledgeAccessMembers(kbId: string, query: string, offset: number, limit: number): Promise<KnowledgeAccessMember[]> {
   const search = new URLSearchParams({ q: query, offset: String(offset), limit: String(limit) })
   const body = await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/access-members?' + search.toString())
@@ -180,11 +236,54 @@ export async function setKnowledgeDocumentReaders(id: string, userIds: string[])
   }))
 }
 
-export async function uploadKnowledgeDocument(kbId: string, file: File, readers?: string[]): Promise<KnowledgeDocument> {
+interface DocumentUploadOptions {
+  idempotencyKey?: string
+  onProgress?: (fraction: number) => void
+}
+
+function documentUploadOptions(options?: DocumentUploadOptions): Parameters<typeof requestForm>[2] {
+  if (!options) return
+  return {
+    headers: options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : undefined,
+    onProgress: options.onProgress,
+  }
+}
+
+export async function uploadKnowledgeDocument(
+  kbId: string, file: File, readers?: string[], options?: DocumentUploadOptions,
+): Promise<KnowledgeDocument> {
   const form = new FormData()
   form.append('file', file)
   if (readers) form.append('readers', JSON.stringify({ user_ids: readers }))
-  return parseDocument(await requestForm('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/documents', form))
+  return parseDocument(await requestForm('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/documents', form, documentUploadOptions(options)))
+}
+
+export async function listDocumentVersions(id: string): Promise<KnowledgeDocument[]> {
+  const result = await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/versions')
+  if (!Array.isArray(result)) return invalid()
+  return result.map(parseDocument)
+}
+
+export async function uploadDocumentVersion(
+  id: string, file: File, changeSummary: string, options?: DocumentUploadOptions,
+): Promise<KnowledgeDocument> {
+  const form = new FormData()
+  form.set('file', file)
+  form.set('change_summary', changeSummary)
+  return parseDocument(await requestForm('/api/knowledge-documents/' + encodeURIComponent(id) + '/versions', form, documentUploadOptions(options)))
+}
+
+export async function getDocumentVersionDiff(id: string, against: string): Promise<DocumentVersionDiff> {
+  const result = await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/version-diff?' + new URLSearchParams({ against }))
+  if (!record(result) || !Array.isArray(result.lines) || !result.lines.every(line => typeof line === 'string') || typeof result.truncated !== 'boolean') return invalid()
+  return result as unknown as DocumentVersionDiff
+}
+
+export async function activateDocumentVersion(id: string, expectedCurrentId: string): Promise<KnowledgeDocument> {
+  return parseDocument(await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/activate-version', {
+    method: 'POST',
+    body: JSON.stringify({ expected_current_id: expectedCurrentId }),
+  }))
 }
 
 export async function parseKnowledgeDocument(id: string, parserSettings?: ParserSettings): Promise<KnowledgeDocument> {
@@ -196,8 +295,37 @@ export async function deleteKnowledgeDocument(id: string): Promise<void> {
   await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/delete', { method: 'POST' })
 }
 
-export function documentFileUrl(id: string): string {
-  return scopedApiUrl(`/api/knowledge-documents/${encodeURIComponent(id)}/file`)
+export function documentFileUrl(id: string, download = false, preview = false): string {
+  const query = new URLSearchParams(download ? { download: '1' } : {})
+  if (preview) query.set('preview', '1')
+  return scopedApiUrl(`/api/knowledge-documents/${encodeURIComponent(id)}/file`, query)
+}
+
+const previewByteLimit = 256 * 1024
+
+export async function readDocumentText(id: string, signal: AbortSignal): Promise<{ text: string; truncated: boolean }> {
+  const response = await fetch(documentFileUrl(id), { credentials: 'include', signal, cache: 'no-store' })
+  if (response.status === 403 || response.status === 404) throw new ApiError('原文已失效或你没有读取权限', response.status)
+  if (!response.ok || !response.body) throw new ApiError('暂时无法预览原文，请重试', response.status)
+  if (response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/plain') {
+    throw new ApiError('此原文无法作为文本预览，可以下载阅读', response.status)
+  }
+  // 只读取预览所需内容，关闭预览或达到上限时取消读取，保留完整原件的下载入口。
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let remaining = previewByteLimit
+  let text = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return { text: text + decoder.decode(), truncated: false }
+      text += decoder.decode(value.subarray(0, remaining), { stream: true })
+      remaining -= value.byteLength
+      if (remaining < 0) return { text, truncated: true }
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
 }
 
 export async function listDocumentChunks(id: string, offset = 0, limit = 20): Promise<KnowledgeChunkPage> {
@@ -205,8 +333,11 @@ export async function listDocumentChunks(id: string, offset = 0, limit = 20): Pr
   return parseChunkPage(body)
 }
 
-export async function retrievalTest(kbId: string, input: RetrievalTestInput): Promise<RetrievalTestResult> {
-  return parseRetrieval(await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/retrieval-test', { method: 'POST', body: JSON.stringify(input) }, 20000))
+export async function retrievalTest(kbId: string, input: RetrievalTestInput, shadow = false): Promise<RetrievalTestResult> {
+  const path = '/api/knowledge-bases/' + encodeURIComponent(kbId) + '/retrieval-test'
+  return parseRetrieval(await requestJson(path + (shadow ? '?shadow=true' : ''), {
+    method: 'POST', body: JSON.stringify(input),
+  }, 20000))
 }
 
 export async function reparseAllDocuments(kbId: string): Promise<KnowledgeDocument[]> {

@@ -53,4 +53,22 @@ describe('知识库模型设置', () => {
     expect(view.text()).toContain('fixed-model')
     expect(view.find('form').exists()).toBe(false)
   })
+
+  it('纯原生部署显示当前向量配置并停止查询旧模型', async () => {
+    vi.mocked(api.getTextModelStatus).mockClear()
+    vi.mocked(api.getEmbeddingStatus).mockResolvedValue({
+      state: 'not_connected',
+      model: null,
+      environment_override: '',
+      legacy_enabled: false,
+      native_model: { name: 'bge-small-zh-v1.5', revision: '2', dimensions: 512 },
+    })
+    const view = mount(KnowledgeModelSettingsView, { global: { stubs: ['RouterLink'] } })
+    await flushPromises()
+    expect(view.text()).toContain('bge-small-zh-v1.5')
+    expect(view.text()).toContain('512')
+    expect(view.text()).not.toContain('RAGFlow')
+    expect(api.getTextModelStatus).not.toHaveBeenCalled()
+    view.unmount()
+  })
 })

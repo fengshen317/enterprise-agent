@@ -14,7 +14,7 @@ async function submit(): Promise<void> {
   if (saving.value) return
   saving.value = true; error.value = ''
   try {
-    await parseKnowledgeDocument(props.document.id, settingsFromForm(form.value))
+    await parseKnowledgeDocument(props.document.id, props.kb.engine === 'native' ? undefined : settingsFromForm(form.value))
     emit('done')
   } catch (value) { error.value = value instanceof Error ? value.message : '重新解析失败' }
   finally { saving.value = false }
@@ -46,9 +46,10 @@ async function submit(): Promise<void> {
       </header>
       <div class="reparse-dialog__body">
         <p class="reparse-dialog__hint">
-          默认使用知识库当前配置；也可以只为本次文档覆盖解析参数。
+          {{ kb.engine === 'native' ? '重新提取原件正文并建立索引。' : '默认使用知识库当前配置；也可以只为本次文档覆盖解析参数。' }}
         </p>
         <ParserFields
+          v-if="kb.engine !== 'native'"
           v-model="form"
           :show-template="true"
         />

@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
+import { documentSourceRoute, knowledgeLocation } from '../../utils/knowledgeLocation'
 import type { SourceChunk } from './ChunkSourceCard.vue'
 
 const props = defineProps<{ chunks: SourceChunk[]; index: number | null }>()
 const emit = defineEmits<{ close: [] }>()
 const list = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
+const sources = computed(() => props.chunks.map(chunk => ({ ...chunk, location: knowledgeLocation(chunk.positions) })))
 
 function locate(): void {
   const target = list.value?.querySelector<HTMLElement>('.source-drawer__entry--selected')
@@ -47,14 +50,27 @@ watch(() => [props.chunks, props.index], locate, { flush: 'post' })
       class="source-drawer__list"
     >
       <li
-        v-for="chunk in chunks"
+        v-for="chunk in sources"
         :key="chunk.index"
         class="source-drawer__entry"
         :class="{ 'source-drawer__entry--selected': index === chunk.index }"
         tabindex="-1"
       >
         <h3><span>[{{ chunk.index }}]</span> {{ chunk.document_name }}</h3>
+        <p
+          v-if="chunk.version_number || chunk.location.label"
+          class="source-drawer__location"
+        >
+          {{ [chunk.version_number && 'V' + chunk.version_number, chunk.location.label].filter(Boolean).join(' · ') }}
+        </p>
         <p>{{ chunk.content }}</p>
+        <RouterLink
+          v-if="chunk.document_id"
+          :to="documentSourceRoute(chunk.document_id, chunk.location.page)"
+        >
+          查看引用原件 ↗
+        </RouterLink>
+        <small v-else>仅有已保存的摘录</small>
       </li>
     </ol>
   </aside>
@@ -81,6 +97,8 @@ watch(() => [props.chunks, props.index], locate, { flush: 'post' })
   &__entry--selected { background: #eaf2e7; border-radius: 6px; }
   h3 { font-size: 13px; line-height: 1.5; span { color: $green; } }
   &__entry p { margin-top: 8px; color: $muted; font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
+  &__entry &__location { color: $green; font-size: 12px; }
+  &__entry a, &__entry small { display: inline-block; margin-top: 8px; color: $green; font-size: 12px; }
 }
 
 @media (max-width: 960px) {

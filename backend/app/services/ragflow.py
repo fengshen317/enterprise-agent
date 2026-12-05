@@ -106,9 +106,14 @@ class RagflowClientProtocol(Protocol):
     """知识库服务依赖的最小 RAGFlow 接口，测试可注入替身。"""
 
     async def create_dataset(
-        self, name: str, parser_id: str, parse_type: int, embedding_model: str = "", language: str = ""
+        self, name: str, parser_id: str, parse_type: int, embedding_model: str = "", language: str = "",
+        *, permission: str | None = None,
     ) -> DatasetInfo:
         """创建 dataset。"""
+        ...
+
+    async def private_dataset_by_name(self, name: str) -> DatasetInfo | None:
+        """查找按名称保留的私有数据集，供回放重试。"""
         ...
 
     async def dataset_embedding_model(self, dataset_id: str) -> str:
@@ -293,7 +298,8 @@ class RagflowClient:
         return payload.get("data") if unwrap else payload
 
     async def create_dataset(
-        self, name: str, parser_id: str, parse_type: int, embedding_model: str = "", language: str = ""
+        self, name: str, parser_id: str, parse_type: int, embedding_model: str = "", language: str = "",
+        *, permission: str | None = None,
     ) -> DatasetInfo:
         """创建 dataset；RAGFlow 1.0 要求 parse_type 与 parser_id。
 
@@ -303,6 +309,7 @@ class RagflowClient:
             parse_type: 解析类型，1 为 BuiltIn。
             embedding_model: 可选 embedding 模型标识。
             language: 可选语言。
+            permission: 可选的目标数据集可见范围。
 
         Returns:
             dataset ID 与默认 parser_config。
@@ -312,6 +319,8 @@ class RagflowClient:
             body["embedding_model"] = embedding_model
         if language:
             body["language"] = language
+        if permission is not None:
+            body["permission"] = permission
         payload = await self._request("POST", "/api/v1/datasets", json=body)
         data = payload.get("data")
         if not isinstance(data, dict) or not isinstance(data.get("id"), str):
@@ -321,6 +330,27 @@ class RagflowClient:
         return DatasetInfo(
             dataset_id=data["id"],
             parser_config=config if isinstance(config, dict) else {},
+            embedding_model=embedding if isinstance(embedding, str) else "",
+        )
+
+    async def private_dataset_by_name(self, name: str) -> DatasetInfo | None:
+        """按精确名称寻找回放数据集，拒绝共享或重名目标。"""
+        payload = await self._request("GET", "/api/v1/datasets", params={"name": name})
+        rows = payload.get("data")
+        if not isinstance(rows, list):
+            raise ApplicationError("RAGFLOW_INVALID_RESPONSE", "知识库服务未返回有效数据集列表", 502)
+        matches = [
+            item for item in rows if isinstance(item, dict) and str(item.get("name", "")).casefold() == name.casefold()
+        ]
+        if not matches:
+            return None
+        if len(matches) > 1 or matches[0].get("permission") != "me" or not isinstance(matches[0].get("id"), str):
+            raise ApplicationError("KNOWLEDGE_REPLAY_TARGET_CONFLICT", "回放数据集重名或未启用私有权限", 409)
+        row = matches[0]
+        config = row.get("parser_config")
+        embedding = row.get("embedding_model") or row.get("embd_id")
+        return DatasetInfo(
+            dataset_id=row["id"], parser_config=config if isinstance(config, dict) else {},
             embedding_model=embedding if isinstance(embedding, str) else "",
         )
 

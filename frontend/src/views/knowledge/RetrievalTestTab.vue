@@ -7,10 +7,13 @@ const props = defineProps<{ kb: KnowledgeBase }>()
 const query = ref('')
 const topK = ref(5)
 const threshold = ref(0.2)
+const shadowThreshold = ref(0.35)
 const results = ref<RetrievalTestChunk[]>([])
 const loading = ref(false)
 const error = ref('')
 const searched = ref(false)
+const shadowResults = ref<RetrievalTestChunk[] | null>(null)
+const shadowError = ref('')
 
 function similarityLabel(value: number | null): string {
   return value === null ? '未知' : (value * 100).toFixed(1) + '%'
@@ -22,14 +25,27 @@ async function search(): Promise<void> {
     return
   }
   loading.value = true; error.value = ''
+  shadowResults.value = null
+  shadowError.value = ''
   try {
-    const result = await retrievalTest(props.kb.id, {
+    const request = {
       query: query.value.trim(),
       top_k: Math.max(1, Math.min(50, Number(topK.value) || 5)),
       threshold: Math.max(0, Math.min(1, Number(threshold.value) || 0)),
-    })
+    }
+    const result = await retrievalTest(props.kb.id, request)
     results.value = result.chunks
     searched.value = true
+    if (props.kb.migration_phase === 'staging') {
+      try {
+        const shadow = await retrievalTest(props.kb.id, {
+          ...request, threshold: Math.max(0, Math.min(1, Number(shadowThreshold.value) || 0)),
+        }, true)
+        shadowResults.value = shadow.chunks
+      } catch (value) {
+        shadowError.value = value instanceof Error ? value.message : '影子索引检索失败'
+      }
+    }
   } catch (value) { error.value = value instanceof Error ? value.message : '检索测试失败' }
   finally { loading.value = false }
 }
@@ -43,7 +59,7 @@ async function search(): Promise<void> {
     >
       <h2>检索测试</h2>
       <p class="retrieval-tab__hint">
-        直接测试当前知识库的召回效果；结果不写入对话，也不消耗 Agent 工具配额。
+        检查当前知识库返回的文档和原文片段。
       </p>
       <label>测试问题<input
         v-model="query"
@@ -60,6 +76,14 @@ async function search(): Promise<void> {
           type="number"
           min="1"
           max="50"
+          :disabled="loading"
+        /></label>
+        <label v-if="kb.migration_phase === 'staging'">Qdrant 影子阈值<input
+          v-model.number="shadowThreshold"
+          type="number"
+          min="0"
+          max="1"
+          step="0.05"
           :disabled="loading"
         /></label>
         <label>相似度阈值<input
@@ -114,9 +138,43 @@ async function search(): Promise<void> {
         没有命中结果。可以降低相似度阈值，或检查文档是否已经解析完成。
       </p>
     </section>
+    <p
+      v-if="shadowError"
+      class="retrieval-tab__error"
+      role="alert"
+    >
+      Qdrant 影子检索 {{ shadowError }}
+    </p>
+    <section
+      v-if="shadowResults !== null"
+      class="retrieval-tab__results"
+      aria-label="Qdrant 影子结果"
+    >
+      <header><h2>Qdrant 影子结果</h2><span>{{ shadowResults.length }} 条</span></header>
+      <article
+        v-for="(item, index) in shadowResults"
+        :key="index"
+        class="retrieval-tab__item"
+      >
+        <div class="retrieval-tab__item-head">
+          <span>来源 {{ index + 1 }} · {{ item.document_name }}</span>
+          <span class="retrieval-tab__score">{{ similarityLabel(item.similarity) }}</span>
+        </div>
+        <p class="retrieval-tab__content">
+          {{ item.content }}
+        </p>
+      </article>
+      <p
+        v-if="!shadowResults.length"
+        class="retrieval-tab__empty"
+      >
+        影子索引没有命中可读文档。
+      </p>
+    </section>
     <RetrievalEvaluation
       :key="kb.id"
       :kb="kb"
+      :shadow-threshold="shadowThreshold"
     />
   </section>
 </template>

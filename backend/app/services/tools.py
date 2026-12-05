@@ -583,7 +583,10 @@ async def list_tool_calls(
                 .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.kb_id)
                 .where(
                     KnowledgeDocument.id.in_(document_ids),
+                    KnowledgeDocument.workspace_id == scope.workspace_id,
                     KnowledgeBase.workspace_id == scope.workspace_id,
+                    KnowledgeBase.status != "deleting",
+                    KnowledgeDocument.status != "deleting",
                     or_(KnowledgeBase.visibility == "workspace", KnowledgeBase.owner_user_id == scope.user_id),
                     KnowledgeService.document_readable(scope),
                 )

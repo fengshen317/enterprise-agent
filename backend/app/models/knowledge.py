@@ -59,7 +59,18 @@ class KnowledgeBase(Base):
     status: Mapped[str] = mapped_column(String(20), default="creating", server_default="creating")
     ragflow_dataset_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     restricted_dataset_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    backend: Mapped[str] = mapped_column(String(16), default="ragflow", server_default="ragflow")
+    migration_phase: Mapped[str | None] = mapped_column(String(16))
+    migration_sequence: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    migration_verified_sequence: Mapped[int | None] = mapped_column(BigInteger)
+    migration_release_sequence: Mapped[int | None] = mapped_column(BigInteger)
+    replay_target: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    staged_embedding_model: Mapped[str | None] = mapped_column(String(200))
+    staged_embedding_revision: Mapped[str | None] = mapped_column(String(100))
+    legacy_embedding_model: Mapped[str | None] = mapped_column(String(200))
+    legacy_embedding_revision: Mapped[str | None] = mapped_column(String(100))
     embedding_model: Mapped[str] = mapped_column(String(200), default="", server_default="")
+    embedding_revision: Mapped[str] = mapped_column(String(100), default="", server_default="")
     parser_id: Mapped[str] = mapped_column(String(64), default="general", server_default="general")
     parse_type: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     parser_config: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
@@ -67,6 +78,18 @@ class KnowledgeBase(Base):
     error_code: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class KnowledgeMigrationChange(Base):
+    """单库业务变更，顺序与持有库行锁的写入事务一致。"""
+
+    __tablename__ = "knowledge_migration_changes"
+    kb_id: Mapped[UUID] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    kind: Mapped[str] = mapped_column(String(24))
+    document_id: Mapped[UUID | None] = mapped_column()
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class KnowledgeDocument(Base):
@@ -89,6 +112,15 @@ class KnowledgeDocument(Base):
             ondelete="CASCADE",
         ),
         UniqueConstraint("id", "workspace_id", name="uq_knowledge_documents_id_workspace"),
+        ForeignKeyConstraint(
+            ["version_root_id", "workspace_id"], ["knowledge_documents.id", "knowledge_documents.workspace_id"],
+            name="fk_knowledge_documents_version_root",
+        ),
+        UniqueConstraint("version_root_id", "version_number", name="uq_knowledge_documents_version"),
+        Index(
+            "uq_knowledge_documents_current_version", text("coalesce(version_root_id, id)"), unique=True,
+            postgresql_where=text("is_current"),
+        ),
         Index("ix_knowledge_documents_restricted_kb", "kb_id", postgresql_where=text("restricted")),
         Index("ix_knowledge_documents_kb_created", "kb_id", "created_at", "id"),
         Index("ix_knowledge_documents_workspace_status", "workspace_id", "status", "updated_at"),
@@ -103,6 +135,25 @@ class KnowledgeDocument(Base):
     mime: Mapped[str] = mapped_column(String(100), default="application/octet-stream")
     size: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     sha256: Mapped[str] = mapped_column(String(64))
+    object_key: Mapped[str | None] = mapped_column(String(512), unique=True)
+    preview_key: Mapped[str | None] = mapped_column(String(512))
+    preview_status: Mapped[str | None] = mapped_column(String(16))
+    preview_run_id: Mapped[UUID | None] = mapped_column()
+    preview_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    active_run_id: Mapped[UUID | None] = mapped_column()
+    staged_run_id: Mapped[UUID | None] = mapped_column()
+    staged_sha256: Mapped[str | None] = mapped_column(String(64))
+    staged_chunk_count: Mapped[int | None] = mapped_column()
+    legacy_index_state: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    pending_run_id: Mapped[UUID | None] = mapped_column()
+    index_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    index_attempt: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    version_root_id: Mapped[UUID | None] = mapped_column()
+    version_number: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    is_current: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    change_summary: Mapped[str] = mapped_column(Text, default="", server_default="")
+    upload_idempotency_key: Mapped[str | None] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(String(20), default="uploading", server_default="uploading")
     error_code: Mapped[str | None] = mapped_column(String(64))
     progress: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
@@ -113,6 +164,31 @@ class KnowledgeDocument(Base):
     token_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class KnowledgeIndexedChunk(Base):
+    """原生索引片段与原文位置，读取时按文档及生效运行复核。"""
+
+    __tablename__ = "knowledge_indexed_chunks"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["document_id", "workspace_id"],
+            ["knowledge_documents.id", "knowledge_documents.workspace_id"],
+            name="fk_knowledge_indexed_chunks_document",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("document_id", "run_id", "ordinal", name="uq_knowledge_indexed_chunks_ordinal"),
+        Index("ix_knowledge_indexed_chunks_identifiers", "identifier_terms", postgresql_using="gin"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    document_id: Mapped[UUID] = mapped_column()
+    workspace_id: Mapped[UUID] = mapped_column()
+    run_id: Mapped[UUID] = mapped_column()
+    ordinal: Mapped[int] = mapped_column()
+    content: Mapped[str] = mapped_column(Text)
+    positions: Mapped[list[object]] = mapped_column(JSONB)
+    identifier_terms: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
 
 
 

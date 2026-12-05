@@ -1,0 +1,318 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { documentFileUrl, readDocumentText, type KnowledgeBase, type KnowledgeDocument } from '../../api/knowledge'
+import { contentReadOnly, formatSize, timeLabel } from './knowledgeUi'
+import DocumentVersionHistory from './DocumentVersionHistory.vue'
+
+const props = defineProps<{
+  document: KnowledgeDocument
+  kb?: KnowledgeBase
+  initialSection?: 'original' | 'versions'
+  openVersionUpload?: boolean
+  initialPage?: number
+}>()
+const emit = defineEmits<{ close: []; published: [message: string] }>()
+const section = ref(props.initialSection ?? 'original')
+const activeVersion = ref<KnowledgeDocument>()
+const shown = computed(() => activeVersion.value ?? props.document)
+const unavailable = computed(() => shown.value.original_available === false)
+const narrow = window.matchMedia?.('(max-width: 1160px)')
+const compact = ref(narrow?.matches ?? false)
+const modal = computed(() => !!props.kb && compact.value)
+const panel = ref<HTMLElement>()
+const closeButton = ref<HTMLButtonElement>()
+const text = ref('')
+const truncated = ref(false)
+const loading = ref(false)
+const error = ref('')
+const retry = ref(0)
+const page = ref(props.initialPage ?? 1)
+const pageInput = ref(page.value)
+const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+const textTypes = new Set(['text/plain', 'text/markdown'])
+const mime = computed(() => shown.value.mime.split(';')[0].trim().toLowerCase())
+const officePreview = computed(() => shown.value.preview_status === 'ready' && mime.value !== 'application/pdf')
+const isPdf = computed(() => mime.value === 'application/pdf' || officePreview.value)
+const isImage = computed(() => imageTypes.has(mime.value))
+const isText = computed(() => textTypes.has(mime.value))
+const url = computed(() => documentFileUrl(shown.value.id))
+const pdfUrl = computed(() => documentFileUrl(shown.value.id, false, officePreview.value) + '#page=' + page.value)
+
+function changeViewport(event: MediaQueryListEvent): void {
+  compact.value = event.matches
+}
+
+async function focusPanel(): Promise<void> {
+  await nextTick()
+  if (panel.value instanceof HTMLDialogElement && panel.value.showModal && !panel.value.open) panel.value.showModal()
+  closeButton.value?.focus({ preventScroll: true })
+}
+
+function goToPage(): void {
+  if (Number.isSafeInteger(pageInput.value) && pageInput.value >= 1) page.value = pageInput.value
+}
+
+function viewVersion(version: KnowledgeDocument): void {
+  activeVersion.value = version.id === props.document.id ? undefined : version
+  section.value = 'original'
+}
+
+watch(modal, focusPanel)
+watch(() => props.document.id, () => {
+  activeVersion.value = undefined
+})
+watch(() => shown.value.id, () => {
+  page.value = props.initialPage ?? 1
+  pageInput.value = page.value
+  void focusPanel()
+})
+watch([() => shown.value.id, () => isText.value && !unavailable.value && section.value === 'original', retry],
+  async ([id, previewText], _previous, onCleanup) => {
+  text.value = ''
+  error.value = ''
+  truncated.value = false
+  loading.value = previewText
+  if (!previewText) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const result = await readDocumentText(id, controller.signal)
+    if (!controller.signal.aborted) {
+      text.value = result.text
+      truncated.value = result.truncated
+    }
+  } catch (value) {
+    if (!controller.signal.aborted) error.value = value instanceof Error ? value.message : '无法读取原文'
+  } finally {
+    if (!controller.signal.aborted) loading.value = false
+  }
+  }, { immediate: true })
+
+onMounted(() => {
+  narrow?.addEventListener('change', changeViewport)
+  void focusPanel()
+})
+onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
+</script>
+
+<template>
+  <component
+    :is="modal ? 'dialog' : 'aside'"
+    ref="panel"
+    class="document-preview"
+    aria-label="原文预览"
+    @cancel.prevent="emit('close')"
+    @keydown.esc.stop.prevent="emit('close')"
+  >
+    <header class="document-preview__header">
+      <div>
+        <h2>{{ section === 'original' ? shown.name : document.name }}</h2>
+        <p>
+          <template v-if="shown.version_number">
+            V{{ shown.version_number }} ·
+          </template>
+          {{ formatSize(shown.size) }} · {{ timeLabel(shown.updated_at) }}
+        </p>
+      </div>
+      <button
+        ref="closeButton"
+        class="document-preview__close"
+        type="button"
+        aria-label="关闭预览"
+        @click="emit('close')"
+      >
+        ×
+      </button>
+    </header>
+    <div class="document-preview__toolbar">
+      <nav
+        v-if="kb?.engine === 'native'"
+        class="document-preview__sections"
+        aria-label="文档详情"
+      >
+        <button
+          type="button"
+          :aria-pressed="section === 'original'"
+          @click="section = 'original'"
+        >
+          原文
+        </button>
+        <button
+          type="button"
+          :aria-pressed="section === 'versions'"
+          @click="section = 'versions'"
+        >
+          版本记录
+        </button>
+      </nav>
+      <span v-else>原文</span>
+      <form
+        v-if="section === 'original' && isPdf && !unavailable && !compact"
+        class="document-preview__pages"
+        @submit.prevent="goToPage"
+      >
+        <label>页码 <input
+          v-model.number="pageInput"
+          type="number"
+          min="1"
+          step="1"
+          required
+        /></label>
+        <button type="submit">
+          跳转
+        </button>
+      </form>
+    </div>
+    <DocumentVersionHistory
+      v-if="section === 'versions' && kb?.engine === 'native'"
+      :document="document"
+      :can-manage="!!kb.can_manage && !contentReadOnly(kb.migration_phase)"
+      :open-upload="!!openVersionUpload"
+      @view="viewVersion"
+      @published="emit('published', $event)"
+    />
+    <div
+      v-else
+      class="document-preview__reader"
+      :aria-busy="loading"
+    >
+      <p
+        v-if="unavailable"
+        class="document-preview__message"
+      >
+        此版本的原件不可用。
+      </p>
+      <p
+        v-else-if="loading"
+        class="document-preview__message"
+        role="status"
+      >
+        正在读取原文…
+      </p>
+      <p
+        v-else-if="error"
+        class="document-preview__message"
+        role="alert"
+      >
+        {{ error }}
+        <button
+          v-if="isText"
+          type="button"
+          @click="retry++"
+        >
+          重试
+        </button>
+      </p>
+      <iframe
+        v-else-if="isPdf && !compact"
+        :key="pdfUrl"
+        :src="pdfUrl"
+        :title="'PDF 预览 · ' + shown.name"
+      />
+      <div
+        v-else-if="isPdf"
+        class="document-preview__message"
+      >
+        <a
+          class="document-preview__open-pdf"
+          :href="pdfUrl"
+          target="_blank"
+          rel="noopener"
+        >在浏览器中阅读 PDF ↗</a>
+      </div>
+      <img
+        v-else-if="isImage"
+        :key="url"
+        :src="url"
+        :alt="shown.name"
+        @error="error = '原文加载失败，请重新打开或下载'"
+      />
+      <template v-else-if="isText">
+        <p
+          v-if="truncated"
+          class="document-preview__message"
+        >
+          预览显示开头 256 KB。可下载完整原文。
+        </p>
+        <pre v-if="text">{{ text }}</pre>
+        <p
+          v-else
+          class="document-preview__message"
+        >
+          原文没有可显示的文本。
+        </p>
+      </template>
+      <p
+        v-else
+        class="document-preview__message"
+      >
+        {{ shown.preview_status === 'pending'
+          ? '正在生成预览，可先下载原件。' : '此格式可下载原件阅读。' }}
+      </p>
+    </div>
+    <footer
+      v-if="section === 'original' && !unavailable"
+      class="document-preview__footer"
+    >
+      <a
+        v-if="(isPdf && !compact) || isImage || isText"
+        :href="isPdf ? pdfUrl : url"
+        target="_blank"
+        rel="noopener"
+      >{{ officePreview ? '打开 PDF 预览 ↗' : '打开原文 ↗' }}</a>
+      <a
+        :href="documentFileUrl(shown.id, true)"
+        :download="shown.name"
+      >下载原件</a>
+    </footer>
+  </component>
+</template>
+
+<style scoped lang="scss">
+@use '../../styles/variables' as *;
+@use '../../styles/knowledge';
+
+.document-preview {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid $line;
+  border-radius: $panel-radius;
+  background: $surface;
+  color: $ink;
+
+  &__header { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; padding: 15px; }
+  h2 { margin: 0; font-size: 16px; line-height: 1.5; overflow-wrap: anywhere; }
+  &__header p { margin-top: 5px; color: $muted; font-size: 12px; }
+  button, &__footer a, &__open-pdf { @include knowledge.row-action; text-decoration: none; }
+  &__open-pdf { min-height: 44px; color: $green; }
+  &__close { flex: none; justify-content: center; font-size: 21px; line-height: 1; width: 35px; }
+  &__toolbar { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 7px; padding: 7px 14px; border-block: 1px solid $line; color: $green; font-size: 13px; font-weight: 600; }
+  &__sections { display: flex; flex-wrap: wrap; gap: 5px; }
+  &__sections button[aria-pressed='true'] { background: $selection; border-color: $selection; }
+  &__pages { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 400; }
+  &__pages input { width: 63px; min-height: 34px; padding-inline: 5px; border: 1px solid $line; border-radius: $control-radius; color: $ink; }
+  &__reader { height: clamp(320px, 58dvh, 720px); flex: 0 0 auto; overflow: auto; background: $paper; }
+  &__reader iframe { display: block; width: 100%; height: 100%; border: 0; }
+  &__reader img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+  &__reader pre { padding: 16px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.75 $log-mono; }
+  &__message { padding: 16px; font-size: 13px; line-height: 1.65; color: $muted; }
+  &__footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; padding: 11px 14px; border-top: 1px solid $line; }
+}
+dialog.document-preview {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  overscroll-behavior: contain;
+
+  &:not([open]) { display: none; }
+  .document-preview__reader { height: auto; min-height: 0; flex: 1; }
+}
+</style>

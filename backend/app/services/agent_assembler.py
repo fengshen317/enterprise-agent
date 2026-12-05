@@ -230,13 +230,27 @@ class AgentAssembler:
                     overrides = selection.model_dump(mode="json", exclude_unset=True) if selection else {}
                     selection = ComposerSelection.model_validate({**previous, **overrides})
             assembly = await self.assemble(scope, conversation.agent_profile_id)
+            snapshot = assembly.snapshot
             if selection and (selection.skills or selection.connectors):
                 resources = await available_resources(session, scope, assembly, self.settings)
-                return resources.apply(assembly, selection, self.settings), assembly.agent_id
-        if selection and selection.model:
-            snapshot = {**assembly.snapshot, "selection": selection.model_dump(mode="json", exclude_defaults=True)}
-            return snapshot, assembly.agent_id
-        return assembly.snapshot, assembly.agent_id
+                snapshot = resources.apply(assembly, selection, self.settings)
+            elif selection and (selection.model or selection.knowledge_base_id):
+                snapshot = {**snapshot, "selection": selection.model_dump(mode="json", exclude_defaults=True)}
+            if selection and selection.knowledge_base_id:
+                kb_id = selection.knowledge_base_id
+                allowed = assembly.selected_kb_ids()
+                if allowed is not None and kb_id not in allowed:
+                    raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "当前 Agent 未获准使用此知识库", 403)
+                kb = await session.scalar(select(KnowledgeBase).where(
+                    KnowledgeBase.id == kb_id, KnowledgeBase.workspace_id == scope.workspace_id,
+                    KnowledgeBase.status == "ready",
+                ))
+                if kb is None or kb.visibility != "workspace" and kb.owner_user_id != scope.user_id:
+                    raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "知识库不可用或无权读取", 403)
+                if not any(tool.key == "search_knowledge_base" for tool in assembly.tools):
+                    raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "当前 Agent 未启用知识库检索", 403)
+                snapshot = {**snapshot, "knowledge_scope": {"mode": "selected", "kb_ids": [str(kb_id)]}}
+        return snapshot, assembly.agent_id
 
     async def _readable_agent(
         self, session: AsyncSession, scope: ResourceScope, agent_profile_id: UUID

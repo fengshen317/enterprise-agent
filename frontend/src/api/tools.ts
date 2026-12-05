@@ -9,6 +9,8 @@ export interface SourceChunk {
   document_name: string
   similarity: number | null
   document_id?: string
+  version_number?: number | null
+  positions?: unknown[]
 }
 
 export interface Tool {
@@ -50,6 +52,8 @@ export function isSourceChunk(value: unknown): value is SourceChunk {
     && typeof value.content === 'string' && !!value.content.trim() && typeof value.document_name === 'string'
     && (value.similarity === null || typeof value.similarity === 'number')
     && (value.document_id === undefined || typeof value.document_id === 'string')
+    && (value.version_number == null || typeof value.version_number === 'number' && Number.isSafeInteger(value.version_number) && value.version_number > 0)
+    && (value.positions === undefined || Array.isArray(value.positions))
 }
 export function parseTool(value: unknown): Tool {
   if (!record(value) || typeof value.key !== 'string' || typeof value.version !== 'number'

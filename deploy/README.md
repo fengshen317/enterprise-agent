@@ -1,6 +1,6 @@
 # Docker Compose 服务器部署
 
-在 Linux 服务器上运行 Caddy、FastAPI、PostgreSQL 16 和 RAGFlow。RAGFlow 使用独立的 CPU 镜像，Compose 同时管理 MySQL、Elasticsearch、S3 对象存储、Kvrocks、NATS 和 ClickHouse。Caddy 对外提供 Vue 页面和同源 `/api`。FastAPI 等 PostgreSQL 通过健康检查后执行 `alembic upgrade head`，RAGFlow 等自己的依赖就绪后启动。
+在 Linux 服务器上运行 Caddy、FastAPI 和 PostgreSQL 16。Caddy 对外提供 Vue 页面和同源 `/api`。默认编排包含 RAGFlow 及其 MySQL、Elasticsearch 等依赖。完成迁移后可使用[纯原生编排](#退役-ragflow-后的部署)，由 MinIO 和 Qdrant 提供知识库能力。
 
 ## 首次部署
 
@@ -195,7 +195,7 @@ docker compose exec -T db sh -ec 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" 
 docker compose exec -T db pg_restore --list < "$backup"
 ```
 
-将数据库备份和生成的部署密钥保存在受限位置。备份 `postgres_credentials` 和 `api_home`，后者保存 CLI 授权、工作台 API 配置密钥 `.enterprise-agent/integration-config.key` 和微信绑定密钥 `.enterprise-agent/wechat-token.key`。若使用知识库，应同时保存 RAGFlow 的持久化数据卷与 `ragflow_service_credentials`、`ragflow_admin_state`、`ragflow_api_credentials`。只恢复工作台数据库时，其中的知识库仍会引用原 RAGFlow dataset。数据库卷初始化后，轮换密码时须同步修改服务账号和根目录 `.env`。
+将数据库备份和生成的部署密钥保存在受限位置。备份 `postgres_credentials` 和 `api_home`，后者保存 CLI 授权、工作台 API 配置密钥 `.enterprise-agent/integration-config.key` 和微信绑定密钥 `.enterprise-agent/wechat-token.key`。原生知识库还需对齐 PostgreSQL 与 MinIO 原件清单的恢复点，同时保留 Qdrant 快照和模型修订。混合期另保留 RAGFlow 的持久化数据卷与 `ragflow_service_credentials`、`ragflow_admin_state`、`ragflow_api_credentials`。数据库卷初始化后，轮换密码时须同步修改服务账号和根目录 `.env`。
 
 更新到目标应用版本后构建镜像，安排短暂停机以确保迁移期间没有旧 API 写入。
 
@@ -210,11 +210,38 @@ docker compose logs --tail=100 api web db
 
 ### `main` 自动发布和部署
 
-GitHub Actions 从 `main` 构建 API 和 Web 镜像，推送到已验收的 GHCR 镜像包，并生成包含源码提交、镜像摘要和 Compose 基线的发布包。独立 Runner 拉取实际发布镜像，演练 PostgreSQL 升级、页面与 API 就绪检查，以及从备份恢复旧版。通过后，GitHub 托管 Runner 通过 Tailscale OIDC 和固定命令的 OpenSSH 密钥访问 Windows 部署机。
+GitHub Actions 从 `main` 构建 API、Web、知识库 Worker 和独立预览转换器镜像，推送到 GHCR，并生成包含源码提交、镜像摘要和 Compose 基线的发布包。独立 Runner 拉取实际发布镜像，演练 PostgreSQL 升级、从备份恢复旧版、原生知识库存储和 Office 转换。通过后，GitHub 托管 Runner 通过 Tailscale OIDC 和固定命令的 OpenSSH 密钥访问 Windows 部署机。
 
 生产环境 `deploy-production` 只允许 `main`，部署开关 `EA_PRODUCTION_AUTODEPLOY_ENABLED` 设为 `true` 后才会执行更新。部署节点只需 TCP 22，仓库凭据使用环境 Secret 保存，主机指纹按已确认值校验。部署机应以管理员身份安装 `deploy/production` 中的固定接收脚本，部署 SSH 密钥指向 `windows-entry.cmd`，具体安装由运维人员执行。升级已安装的接收脚本时，在管理员 CMD 里运行与新版 receiver.sh 同目录的 windows-update.cmd。接收脚本和备份写入部署机受管理员与系统账号保护的 `C:\ProgramData\ssh\enterprise-agent-auto`。
 
-每次更新前，部署机核对 `main` 当前提交、基础 Compose 文件、镜像摘要及构建提交。Compose 基线会统一换行和 SHA-256 输出格式，供 Linux Runner 与 Git for Windows 比对。为适配非交互式 SSH，公开 GHCR 镜像使用本次部署独立的 Docker 客户端配置匿名拉取，仍连接现有 Docker Desktop Linux 引擎。镜像下载、在线备份和空闲检查完成后暂停 Web 和 API，再确认维护窗口备份可读。先启动 API 并核对数据和数据库迁移版本，再启动 Web 验证入口。基础服务和数据卷沿用现有部署。一旦基础 Compose 或 RAGFlow 配置发生变更，应先安排对应配置更新，再执行发布。仅文档提交不会触发应用发布。
+原生知识库首次启用时，先升级接收器及其指纹脚本，在同一 `enterprise-agent` Compose 项目按[试点部署方案](../docs/development/知识库重构方案-MinIO与Qdrant.md#原生知识库试点)配置 `.env.knowledge` 并初始化 PostgreSQL、MinIO、Qdrant 和处理服务。保留机房已有入口覆盖文件和原卷。使用发布包镜像时，叠加 `compose.release.yaml`、`compose.knowledge-release.yaml` 及同一包的 `release.env`。该项目中的 API、Web、Worker 和预览容器均就绪后，将部署环境变量 `EA_PRODUCTION_KNOWLEDGE_ENABLED` 设为 `true`。安装状态与发布模式不一致时，接收器会在停止服务前拒绝请求。
+
+### 退役 RAGFlow 后的部署
+
+确认迁移恢复演练和数据保留要求已通过后，用当前混合部署的 API 容器执行以下数据库预检。退出码为 0 表示当前已没有旧引擎库或试切库，可以进入退役步骤。
+
+```bash
+docker compose -p enterprise-agent --env-file .env --env-file .env.knowledge \
+  -f compose.yaml -f compose.knowledge.yaml \
+  exec -T api python -m app.cli.knowledge_migrate --check-retirement
+```
+
+在服务器保留项目名与现有数据卷。在原混合配置下停止 `ragflow`、`ragflow-db`、`ragflow-search`、`ragflow-objects`、`ragflow-cache`、`ragflow-queue`、`ragflow-analytics`，为复核保留其数据。复制 `deploy/knowledge/native-only.env` 为部署目录的 `.env.knowledge-only`，启动纯原生配置。以下示例适用于 Funnel 和已解包的四镜像发布包，在服务器的安装目录执行。
+
+```bash
+docker compose -p enterprise-agent \
+  --env-file .env --env-file .env.knowledge --env-file release.env --env-file .env.knowledge-only \
+  -f compose.yaml -f compose.funnel.yaml -f compose.knowledge.yaml \
+  -f compose.release.yaml -f compose.knowledge-release.yaml \
+  -f compose.knowledge-only.yaml -f compose.knowledge-only-funnel.yaml \
+  up -d --no-build --wait web knowledge-worker knowledge-preview
+```
+
+自建 HTTPS 入口可省略两个 Funnel 覆盖文件。使用源码构建时可省略 `release.env`、`compose.release.yaml` 和 `compose.knowledge-release.yaml`，将 `--no-build` 换成 `--build`。启动后通过工作台检查就绪、原件预览和限定库问答。自动发布时继续启用 `EA_PRODUCTION_KNOWLEDGE_ENABLED`，并将 `EA_PRODUCTION_KNOWLEDGE_ONLY` 设为 `true`。接收器按纯原生配置指纹部署，应用就绪也会检查旧库状态。回环的 RAGFlow 管理端口在该配置中停止映射。
+
+### 发布、备份与回退
+
+每次更新前，部署机核对 `main` 当前提交、基础 Compose 文件、镜像摘要及构建提交。Compose 基线会统一换行和 SHA-256 输出格式，供 Linux Runner 与 Git for Windows 比对。为适配非交互式 SSH，公开 GHCR 镜像使用本次部署独立的 Docker 客户端配置匿名拉取，仍连接现有 Docker Desktop Linux 引擎。镜像下载、在线备份和空闲检查完成后，依次暂停 Web、已启用的知识库后台进程和 API，再确认维护窗口备份可读。API 迁移和数据校验通过后启动后台进程，最后恢复 Web。基础服务和数据卷沿用现有部署。一旦基础 Compose 或知识库覆盖文件发生变更，应先安排对应配置更新，再执行发布。仅文档提交不会触发应用发布。
 
 GitHub 串行运行发布，部署机另持有更新锁。若部署机离线，可在上线后对 `main` 手动触发工作流。新版失败时，数据库仍在旧迁移版本则自动恢复旧镜像和入口；数据库版本变化或回退失败时，入口保持维护状态，保留旧镜像、备份及本地日志，等待恢复检查。Windows 部署机的 `current-compose-override` 记录当前发布的 Compose 覆盖文件，手动重建服务时需要追加该文件。
 

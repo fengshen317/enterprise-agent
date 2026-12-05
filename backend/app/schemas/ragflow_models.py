@@ -48,12 +48,22 @@ class ActiveEmbedding(BaseModel):
     instance: str
 
 
+class NativeEmbedding(BaseModel):
+    """显示原生知识库使用的部署级向量配置。"""
+
+    name: str
+    revision: str
+    dimensions: int
+
+
 class EmbeddingStatus(BaseModel):
     """部署连接状态及可显示的模型信息。"""
 
     state: Literal["not_connected", "needs_model", "ready"]
     model: ActiveEmbedding | None = None
     environment_override: str = ""
+    legacy_enabled: bool = True
+    native_model: NativeEmbedding | None = None
 
 
 class TextModelStatus(BaseModel):

@@ -44,7 +44,7 @@ RUN uv export --locked --no-dev --no-emit-project --output-file /tmp/requirement
     && uv venv \
     && uv pip sync --default-index "$EA_PYPI_INDEX_URL" --require-hashes /tmp/requirements.txt
 
-FROM python:3.13-slim-bookworm
+FROM python:3.13-slim-bookworm AS runtime
 # 微信密钥保存在 API 主目录的持久卷中，镜像升级可沿用已安装的 Compose。
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
@@ -67,3 +67,28 @@ USER enterprise-agent
 # 迁移失败时拒绝启动 API。同一进程承载调度和渠道轮询，保持单 Worker。
 # API 端口仅供 Compose 内部访问，Caddy 会覆盖外部的转发地址头。
 CMD ["sh", "-ec", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --forwarded-allow-ips='*' --timeout-graceful-shutdown 20"]
+
+FROM runtime AS knowledge-worker
+USER root
+# 只有知识库处理进程需要在本机识别扫描件。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-chi-sim \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -o 10001 -g 10001 -m 0700 /run/knowledge-preview
+ENV EA_KNOWLEDGE_TESSERACT_COMMAND=/usr/bin/tesseract \
+    EA_KNOWLEDGE_PDFTOPPM_COMMAND=/usr/bin/pdftoppm
+USER enterprise-agent
+CMD ["python", "-m", "app.cli.knowledge_worker"]
+
+FROM python:3.13-slim-bookworm AS knowledge-preview
+# 转换进程只挂作业卷，不含 API 客户端、应用依赖和业务凭据。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -o 10001 -g 10001 -m 0700 /run/knowledge-preview
+COPY app/cli/knowledge_preview_converter.py /app/preview.py
+ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
+USER 10001:10001
+CMD ["python", "/app/preview.py"]
+
+FROM runtime AS api

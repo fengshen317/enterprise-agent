@@ -36,7 +36,8 @@ const dimension = ref<number>()
 const batchSize = ref<number>()
 const maxTokens = ref(8192)
 const custom = computed(() => preset.value === 'compatible')
-const canConfigure = computed(() => !!status.value && status.value.state !== 'not_connected'
+const legacyEnabled = computed(() => status.value?.legacy_enabled !== false)
+const canConfigure = computed(() => legacyEnabled.value && !!status.value && status.value.state !== 'not_connected'
   && !status.value.environment_override)
 
 async function refresh(): Promise<void> {
@@ -44,6 +45,7 @@ async function refresh(): Promise<void> {
   loadError.value = ''
   try {
     status.value = await getEmbeddingStatus()
+    if (legacyEnabled.value) void refreshText()
   } catch (error) {
     loadError.value = error instanceof Error ? error.message : '加载知识库模型失败'
   } finally {
@@ -93,7 +95,7 @@ async function configureText(): Promise<void> {
   finally { textSaving.value = false }
 }
 
-onMounted(() => { void refresh(); void refreshText() })
+onMounted(refresh)
 </script>
 
 <template>
@@ -106,7 +108,6 @@ onMounted(() => { void refresh(); void refreshText() })
         <h1 id="knowledge-model-title">
           知识库模型
         </h1>
-        <p>为新建知识库选择用于索引和检索的向量模型。</p>
       </div>
       <RouterLink
         to="/knowledge"
@@ -114,14 +115,32 @@ onMounted(() => { void refresh(); void refreshText() })
       >进入知识库 <span aria-hidden="true">↗</span></RouterLink>
     </header>
 
-    <div class="knowledge-model__layout">
+    <section
+      v-if="status?.native_model"
+      class="knowledge-model__current knowledge-model__native"
+      aria-labelledby="native-model-title"
+    >
+      <h2 id="native-model-title">
+        原生知识库向量模型
+      </h2>
+      <dl>
+        <div><dt>模型</dt><dd>{{ status.native_model.name }}</dd></div>
+        <div><dt>修订</dt><dd>{{ status.native_model.revision }}</dd></div>
+        <div><dt>向量维度</dt><dd>{{ status.native_model.dimensions }}</dd></div>
+      </dl>
+      <p>由部署配置提供，用于新建原生知识库。</p>
+    </section>
+    <div
+      v-if="legacyEnabled"
+      class="knowledge-model__layout"
+    >
       <aside
         class="knowledge-model__current"
         aria-labelledby="embedding-current-title"
       >
         <div class="knowledge-model__current-header">
           <h2 id="embedding-current-title">
-            当前默认模型
+            {{ status?.native_model ? '旧知识库向量模型' : '当前默认模型' }}
           </h2>
           <span
             v-if="status"
@@ -270,6 +289,7 @@ onMounted(() => { void refresh(); void refreshText() })
       </form>
     </div>
     <section
+      v-if="status && legacyEnabled"
       class="knowledge-model__text"
       aria-labelledby="text-model-title"
     >
@@ -347,6 +367,11 @@ onMounted(() => { void refresh(); void refreshText() })
     grid-template-columns: minmax(14rem, .85fr) minmax(0, 1.45fr);
     gap: 1rem;
     align-items: start;
+  }
+  &__native {
+    display: grid;
+    gap: .85rem;
+    margin-bottom: 1rem;
   }
   &__text {
     padding: 1.4rem;

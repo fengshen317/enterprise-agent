@@ -35,6 +35,10 @@ class KnowledgeCitation(BaseModel):
     document_name: str
     content: str
     similarity: float | None = None
+    version_number: int | None = None
+    chunk_id: UUID | None = None
+    index_run_id: UUID | None = None
+    positions: list[object] = Field(default_factory=list)
 
 
 class ToolCallView(BaseModel):
