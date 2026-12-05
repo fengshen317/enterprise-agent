@@ -7,6 +7,18 @@ release_dir="${1:?请提供解包后的发布目录}"
 : "${GITHUB_RUN_ID:?缺少工作流运行编号}"
 : "${GITHUB_RUN_ATTEMPT:?缺少工作流运行次数}"
 
+# Windows CMD 嵌套 CALL 依赖 CRLF，检查最终解包的文件，防止 Linux 打包引入回归。
+python3 - "$release_dir/deploy/production" <<'PY'
+from pathlib import Path
+from sys import argv
+
+for name in ("setup-cloud-release.cmd", "setup-knowledge-release.cmd", "windows-update.cmd"):
+    script = (Path(argv[1]) / name).read_bytes()
+    without_crlf = script.replace(b"\r\n", b"")
+    if not script.endswith(b"\r\n") or b"\r" in without_crlf or b"\n" in without_crlf:
+        raise SystemExit(f"Windows 发布入口必须使用 CRLF 换行：{name}")
+PY
+
 baseline_commit=0da2207856c0a155b865c8366f740697d807f283
 baseline_revision=0026
 baseline_image=enterprise-agent-release-test-api:baseline

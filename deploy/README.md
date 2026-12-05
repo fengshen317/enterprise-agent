@@ -234,6 +234,8 @@ GitHub Actions 构建 API、Web、云端浏览器运行器、知识库 Worker �
 deploy\production\setup-knowledge-release.cmd
 ```
 
+发布演练会检查解包后 `.cmd` 的 Windows CRLF 换行。如果旧包已输出 `PASS: native knowledge settings staged.`，随后出现截断命令或路径错误，核验同版本的 `windows-update.cmd` 并修复其换行后，可在管理员 CMD 单独运行该脚本，继续更新接收器。
+
 发布接收器验证固定修订的内网 BGE 模型能生成 512 维向量，再进入维护窗口。维护期间按原流程备份和检查业务数据，启动云端浏览器、API、知识库 Worker、预览转换器与 Web。确认新服务就绪后停止旧 RAGFlow 栈。旧数据卷及 PostgreSQL 旧记录保留供恢复。旧库退出应用目录、预览、检索和引用入口，新文档从 MinIO、Qdrant 的原生工作流开始。需要逐库迁移的其他实例可继续参考[混合迁移方案](../docs/development/知识库重构方案-MinIO与Qdrant.md)。
 
 ### 发布、备份与回退
