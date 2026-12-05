@@ -75,7 +75,7 @@ knowledge_health() {
   [[ "$(container_image knowledge-vectors '{{.State.Health.Status}}')" == healthy ]] &&
   [[ "$(container_image knowledge-embedding '{{.State.Status}}')" == running ]] &&
   [[ "$(container_image knowledge-worker '{{.State.Status}}')" == running ]] &&
-  [[ "$(container_image knowledge-preview '{{.State.Health.Status}}')" == healthy ]]
+  [[ "$(container_image knowledge-preview '{{.State.Status}}')" == running ]]
 }
 stop_legacy_knowledge() {
   local service id

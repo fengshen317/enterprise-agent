@@ -18,6 +18,13 @@ set -euo pipefail
 case "$*" in
   *' context inspect '*) printf 'npipe:////./pipe/dockerDesktopLinuxEngine\n'; exit 0 ;;
   *' image pull '*|*' image tag '*) exit 0 ;;
+  *' image inspect '*'.Config.Labels "org.opencontainers.image.title"'*)
+    case "${*: -1}" in
+      "${MOCK_WORKER:-unused}") echo knowledge-worker ;;
+      "${MOCK_PREVIEW:-unused}") echo knowledge-preview ;;
+      *) exit 70 ;;
+    esac
+    exit 0 ;;
   *' image inspect '*) printf '%s\n' "$MOCK_COMMIT"; exit 0 ;;
   *' run '*' heads') printf '0040 (head)\n'; exit 0 ;;
   *' run '*' history '*) exit 0 ;;
@@ -28,9 +35,19 @@ if [[ "$1" == inspect ]]; then
     a1) service=api ;;
     b1) service=web ;;
     c1) service=browser-runner ;;
+    d1) service=knowledge-worker ;;
+    e1) service=knowledge-preview ;;
+    aa) service=knowledge-objects ;;
+    bb) service=knowledge-vectors ;;
+    cc) service=knowledge-embedding ;;
     *) exit 70 ;;
   esac
-  cat "$MOCK_STATE/$service"
+  case "$3:$service" in
+    *State.Health.Status*:knowledge-objects|*State.Health.Status*:knowledge-vectors) echo healthy ;;
+    *State.Health.Status*) exit 70 ;;
+    *State.Status*) echo running ;;
+    *) cat "$MOCK_STATE/$service" ;;
+  esac
   exit
 fi
 [[ "$1" == compose ]]
@@ -41,28 +58,50 @@ while [[ "$1" == -p || "$1" == -f || "$1" == --env-file ]]; do
   shift 2
 done
 case "$1" in
-  config) [[ "$2" == --quiet ]] ;;
+  config)
+    if [[ "$2" == --services ]]; then printf 'api\nweb\nragflow\nragflow-objects\n';
+    else [[ "$2" == --quiet ]]; fi
+    ;;
   port) printf '127.0.0.1:18080\n' ;;
   ps)
+    if [[ "$2" == --status ]]; then
+      [[ ! -s "$MOCK_STATE/$5" ]] || echo 99
+      exit 0
+    fi
     [[ -s "$MOCK_STATE/$3" ]] || exit 0
     case "$3" in
       api) printf 'a1\n' ;;
       web) printf 'b1\n' ;;
       browser-runner) printf 'c1\n' ;;
+      knowledge-worker) echo d1 ;;
+      knowledge-preview) echo e1 ;;
+      knowledge-objects) echo aa ;;
+      knowledge-vectors) echo bb ;;
+      knowledge-embedding) echo cc ;;
       *) exit 70 ;;
     esac
     ;;
   stop)
     if [[ " $* " == *' browser-runner '* ]]; then : > "$MOCK_STATE/browser-runner"; fi
+    if [[ " $* " == *' ragflow '* ]]; then
+      [[ -s "$MOCK_STATE/knowledge-worker" && -s "$MOCK_STATE/knowledge-preview" ]]
+      : > "$MOCK_STATE/ragflow"
+      : > "$MOCK_STATE/ragflow-objects"
+    fi
     ;;
   up)
     while [[ "$1" != --wait-timeout ]]; do shift; done
     shift 2
     for service; do
-      awk -v service="$service" '$1 == service ":" {matched=1; next}
-        matched && $1 == "image:" {gsub(/"/, "", $2); print $2; exit}' "$override" > "$MOCK_STATE/$service"
+      case "$service" in
+        knowledge-objects-init) echo initialized > "$MOCK_STATE/knowledge-objects" ;;
+        knowledge-vectors|knowledge-embedding) echo running > "$MOCK_STATE/$service" ;;
+        *) awk -v service="$service" '$1 == service ":" {matched=1; next}
+          matched && $1 == "image:" {gsub(/"/, "", $2); print $2; exit}' "$override" > "$MOCK_STATE/$service" ;;
+      esac
     done
     ;;
+  run) cat >/dev/null; [[ "${MOCK_EMBED_FAIL:-0}" == 0 ]] ;;
   exec)
     case "$3:$4" in
       api:python) cat >/dev/null ;;
@@ -154,3 +193,27 @@ grep -Fq 'production browser runner and API connection verified' "$work/result"
 [[ "$(cat "$MOCK_STATE/api")" == "$api" && "$(cat "$MOCK_STATE/web")" == "$web" ]]
 [[ "$(cat "$MOCK_STATE/browser-runner")" == "$browser" ]]
 printf 'PASS: 生产接收器协议、镜像来源、联合切换与首次/常规回滚验证通过。\n'
+
+mkdir -p deploy/knowledge
+for file in compose.knowledge.yaml compose.knowledge-only.yaml compose.knowledge-only-funnel.yaml \
+  compose.knowledge-embedding.yaml deploy/knowledge/no-legacy.yaml deploy/knowledge/native-only.env \
+  deploy/knowledge/embedding.env; do
+  cp "$repo/$file" "$file"
+done
+standalone="$(bash "$work/state/base-fingerprint.sh" --knowledge-only)"
+printf 'EA_KNOWLEDGE_S3_BUCKET=release-test\n' > "$work/state/knowledge.env"
+printf -v worker_digest '%064d' 3
+printf -v preview_digest '%064d' 4
+export MOCK_WORKER="$registry-api@sha256:$worker_digest" MOCK_PREVIEW="$registry-api@sha256:$preview_digest"
+printf 'old-legacy\n' > "$MOCK_STATE/ragflow"
+printf 'old-legacy-objects\n' > "$MOCK_STATE/ragflow-objects"
+request=(EA-DEPLOY-3 "$commit" "$standalone" "$api" "$web" "$browser" "$MOCK_WORKER" "$MOCK_PREVIEW")
+MOCK_EMBED_FAIL=1 expect_rejection 1 "${request[@]}"
+grep -Fq 'FAIL: prepare_native_dependencies' "$work/result"
+[[ -s "$MOCK_STATE/ragflow" && ! -s "$MOCK_STATE/knowledge-worker" ]]
+receive "${request[@]}" > "$work/result"
+grep -Fq 'native knowledge services are running and legacy RAGFlow containers are stopped' "$work/result"
+[[ "$(cat "$MOCK_STATE/knowledge-worker")" == "$MOCK_WORKER" ]]
+[[ "$(cat "$MOCK_STATE/knowledge-preview")" == "$MOCK_PREVIEW" ]]
+[[ ! -s "$MOCK_STATE/ragflow" && ! -s "$MOCK_STATE/ragflow-objects" ]]
+printf 'PASS: 初次启用纯原生服务成功且 RAGFlow 已停止，模型探针失败时保留旧入口。\n'
