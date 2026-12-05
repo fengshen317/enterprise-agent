@@ -11,6 +11,7 @@ from zipfile import ZipFile
 
 from app.core.config import Settings
 from app.core.database import Database
+from app.core.errors import ApplicationError
 from app.services.knowledge_native import NativeKnowledge
 from sqlalchemy import text
 
@@ -48,8 +49,17 @@ async def main() -> None:
     key = f"ws/{identity}/release-probe.txt"
     content = "发布演练".encode()
     digest = hashlib.sha256(content).hexdigest()
-    vector = [1.0, 0.0, 0.0, 0.0]
     try:
+        # 首次启动还要下载固定修订的权重，等待真实请求通过。
+        async with asyncio.timeout(180):
+            while True:
+                try:
+                    (vector,) = await worker.vectors.embed(settings.knowledge_embedding_model, [content.decode()])
+                    break
+                except ApplicationError as exc:
+                    if exc.code != "KNOWLEDGE_EMBEDDING_UNAVAILABLE":
+                        raise
+                    await asyncio.sleep(5)
         async with database.session_factory() as session:
             assert (await session.execute(text("SELECT 1 FROM alembic_version"))).scalar_one() == 1
         await worker.objects.put(key, content, "text/plain", digest)

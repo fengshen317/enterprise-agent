@@ -23,6 +23,7 @@ from app.models.conversation import Conversation, Run
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.models.tool_call import ToolCall
 from app.schemas.auth import ResourceScope
+from app.schemas.browser_task import BROWSER_TASK_TOOL
 from app.schemas.chat_agent import PROGRESS_TOOL
 from app.schemas.knowledge import KNOWLEDGE_TOOL, KnowledgeSearchArgs
 from app.schemas.tools import CITATION_PREVIEW_CHARACTERS, KnowledgeCitation, RunStatsArgs, RunStatsResult, ToolCallView
@@ -38,6 +39,12 @@ if TYPE_CHECKING:
     from app.services.schedule_store import ScheduleStore
 
 ACCESS_CODES = ("ACCESS_REVOKED", "WORKSPACE_ACCESS_DENIED", "WORKSPACE_ARCHIVED")
+INVALID_ARGUMENTS_CODE = "TOOL_INVALID_ARGUMENTS"
+BROWSER_MAX_ARGUMENT_FAILURES = 2
+BROWSER_ARGUMENT_HINT = (
+    "请检查浏览器任务参数。overview 只需提供 url，read 使用 columns 指定列名，"
+    "fill_preview 使用 fields 数组，每项包含 label 和 value。请按所选操作提供字段。"
+)
 CONNECTOR_ERRORS = {
     RSS_NON_PUBLIC_ADDRESS: ("CONNECTOR_NETWORK_ERROR", RSS_NON_PUBLIC_MESSAGE),
     "not_logged_in": ("CONNECTOR_NOT_LOGGED_IN", "连接器账号未登录，请在连接器页面完成账号授权后重试"),
@@ -50,7 +57,7 @@ CONNECTOR_ERRORS = {
     "missing_api_key": ("CONNECTOR_NOT_LOGGED_IN", "连接器缺少 API Key，请在连接器页面配置凭证"),
     "not_configured": ("CONNECTOR_NOT_CONFIGURED", "连接器缺少运行依赖，请联系管理员"),
     "not_found": ("CONNECTOR_RECORD_NOT_FOUND", "来源已失效，请重新搜索"),
-    "invalid_arguments": ("TOOL_INVALID_ARGUMENTS", "请检查工具查询参数"),
+    "invalid_arguments": (INVALID_ARGUMENTS_CODE, "请检查工具查询参数"),
     "upstream_error": ("CONNECTOR_UPSTREAM_ERROR", "上游服务未能完成请求"),
     "outcome_unknown": ("CONNECTOR_OUTCOME_UNKNOWN", "未能确认外部执行结果，请先在对应服务核对，再决定是否重试"),
     "approval_target_changed": ("CONNECTOR_APPROVAL_TARGET_CHANGED", "账号绑定或操作目标在审批期间变化，请重新确认"),
@@ -163,6 +170,25 @@ class ToolExecutor:
         """按工具类别分配调用额度，同时保留显式的更严格限制。"""
         return effective_tool_limit(spec, self.settings)
 
+    async def _browser_argument_budget_exhausted(self, session: AsyncSession) -> bool:
+        """单独限制浏览器的参数纠正次数，给首次错误留一次纠正机会。
+
+        Args:
+            session: 当前运行的预算查询会话。
+
+        Returns:
+            已达到允许的浏览器参数错误次数时返回 True。
+        """
+        failures = await session.scalar(
+            select(func.count()).select_from(ToolCall).where(
+                ToolCall.run_id == self.run_id,
+                ToolCall.tool_name == BROWSER_TASK_TOOL,
+                ToolCall.budget_reserved.is_(False),
+                ToolCall.error_code == INVALID_ARGUMENTS_CODE,
+            )
+        )
+        return (failures or 0) >= BROWSER_MAX_ARGUMENT_FAILURES
+
     async def budget_snapshot(self, *, reserve_final: bool = False) -> ToolBudgetSnapshot:
         """读取运行共享预算，并在模型额度用尽前停止增加工具任务。"""
         async with self.factory() as session:
@@ -178,13 +204,20 @@ class ToolExecutor:
                 counts[name] = count
                 if not is_system:
                     business_calls += count
+            browser_arguments_exhausted = (
+                BROWSER_TASK_TOOL in self.assembly.tool_keys and await self._browser_argument_budget_exhausted(session)
+            )
         model_calls = counts.get("model_request", 0)
         closing = (
             business_calls >= self.settings.tool_total_calls_per_run
             or model_calls >= self.settings.model_max_calls_per_run - int(reserve_final)
         )
         exhausted = frozenset(
-            spec.key for spec in self.assembly.tools if closing or counts.get(spec.key, 0) >= self._call_limit(spec)
+            spec.key
+            for spec in self.assembly.tools
+            if closing
+            or counts.get(spec.key, 0) >= self._call_limit(spec)
+            or (spec.key == BROWSER_TASK_TOOL and browser_arguments_exhausted)
         )
         return ToolBudgetSnapshot(exhausted, closing, business_calls, model_calls)
 
@@ -193,7 +226,8 @@ class ToolExecutor:
         return (await self.budget_snapshot()).exhausted
 
     async def _begin(
-        self, name: str, limit: int, spec: ToolSpec | None = None, *, reserve_final: bool = False
+        self, name: str, limit: int, spec: ToolSpec | None = None, *, reserve_final: bool = False,
+        browser_arguments_invalid: bool = False,
     ) -> tuple[UUID, bool]:
         """锁定运行后按能力计数，防止并行调用绕过次数限制。
 
@@ -202,6 +236,7 @@ class ToolExecutor:
             limit: 该能力配额。
             spec: 可选的工具声明，用于在审计行记录风险。
             reserve_final: 子助手要保留主助手最后一次模型调用。
+            browser_arguments_invalid: 浏览器入参在进入处理器前被校验拒绝。
 
         Returns:
             审计 ID 和是否允许执行。
@@ -217,6 +252,8 @@ class ToolExecutor:
                 )
             )
             allowed = (count or 0) < limit
+            if allowed and name == BROWSER_TASK_TOOL:
+                allowed = not await self._browser_argument_budget_exhausted(session)
             is_system = spec is None or spec.system
             if name != "model_request":
                 total = await session.scalar(
@@ -238,13 +275,16 @@ class ToolExecutor:
                     and (model_calls or 0) < self.settings.model_max_calls_per_run - int(reserve_final)
                 )
             identifier = uuid4()
+            # 在持有运行锁时记录校验失败，防止并行请求都把自己视作第一次失败。
+            rejected_arguments = allowed and browser_arguments_invalid
             session.add(
                 ToolCall(
                     id=identifier,
                     run_id=self.run_id,
                     tool_name=name,
                     is_system=is_system,
-                    budget_reserved=allowed,
+                    budget_reserved=allowed and not rejected_arguments,
+                    error_code=INVALID_ARGUMENTS_CODE if rejected_arguments else None,
                     tool_version=spec.version if spec is not None else None,
                     risk_level=spec.risk if spec is not None else None,
                     approval_required=spec.approval == "always" if spec is not None else False,
@@ -411,16 +451,27 @@ class ToolExecutor:
         spec = self.assembly.tool_map.get(name)
         if spec is None:
             raise ApplicationError("TOOL_NOT_ALLOWED", "当前工具未获授权", 403)
+        arguments: BaseModel | None = None
+        browser_arguments_invalid = False
+        if name == BROWSER_TASK_TOOL:
+            try:
+                arguments = spec.args_model.model_validate(raw_arguments)
+            except ValidationError:
+                browser_arguments_invalid = True
         # 系统工具按自身配额，业务工具再受全局单次运行上限约束。
         limit = self._call_limit(spec)
-        identifier, allowed = await self._begin(name, limit, spec, reserve_final=reserve_final)
-        arguments: BaseModel | None = None
+        identifier, allowed = await self._begin(
+            name, limit, spec, reserve_final=reserve_final, browser_arguments_invalid=browser_arguments_invalid,
+        )
         approval_approved = False
         connector_write_started = False
         try:
             if not allowed:
                 raise ApplicationError("TOOL_CALL_LIMIT", "本次回答的工具调用次数已达上限", 422)
-            arguments = spec.args_model.model_validate(raw_arguments)
+            if browser_arguments_invalid:
+                raise ApplicationError(INVALID_ARGUMENTS_CODE, BROWSER_ARGUMENT_HINT, 422)
+            if arguments is None:
+                arguments = spec.args_model.model_validate(raw_arguments)
             if spec.approval == "always":
                 if self.approval_service is None:
                     raise ApplicationError("APPROVAL_UNAVAILABLE", "当前环境未启用写操作审批", 503)
@@ -511,7 +562,7 @@ class ToolExecutor:
                 code, error_message = CONNECTOR_ERRORS.get(exc.code, ("TOOL_EXECUTION_FAILED", None))
                 diagnostics = exc.diagnostics or {"phase": CONNECTOR_PHASES.get(exc.code)}
             elif isinstance(exc, ValidationError):
-                code = "TOOL_INVALID_ARGUMENTS"
+                code = INVALID_ARGUMENTS_CODE
                 diagnostics = {"phase": "request_validation"}
             elif isinstance(exc, TimeoutError):
                 if connector_write_started:
@@ -521,7 +572,10 @@ class ToolExecutor:
                 diagnostics = {"phase": "transport"}
             elif isinstance(exc, ApplicationError):
                 code = exc.code
-                if code.startswith(("REPORT_", "PROGRESS_")) or code in {"TOOL_NO_PROGRESS", "TOOL_CALL_LIMIT"}:
+                if browser_arguments_invalid and code == INVALID_ARGUMENTS_CODE:
+                    error_message = exc.message
+                    diagnostics = {"phase": "request_validation"}
+                elif code.startswith(("REPORT_", "PROGRESS_")) or code in {"TOOL_NO_PROGRESS", "TOOL_CALL_LIMIT"}:
                     error_message = exc.message
             else:
                 code = "TOOL_EXECUTION_FAILED"
@@ -550,7 +604,7 @@ class ToolExecutor:
 
 
 async def list_tool_calls(
-    factory: async_sessionmaker[AsyncSession], run_id: UUID, scope: ResourceScope
+    factory: async_sessionmaker[AsyncSession], run_id: UUID, scope: ResourceScope, *, legacy_enabled: bool = True,
 ) -> list[ToolCallView]:
     """按运行归属读取审计，不能通过列表访问其他人的结果。
 
@@ -558,6 +612,7 @@ async def list_tool_calls(
         factory: 独立数据库会话工厂。
         run_id: 目标运行。
         scope: 已验证用户和空间。
+        legacy_enabled: 是否仍向用户提供旧引擎知识库的引用。
 
     Returns:
         按调用时间排列的安全记录。
@@ -585,6 +640,7 @@ async def list_tool_calls(
                     KnowledgeDocument.id.in_(document_ids),
                     KnowledgeDocument.workspace_id == scope.workspace_id,
                     KnowledgeBase.workspace_id == scope.workspace_id,
+                    KnowledgeService.library_enabled(legacy_enabled),
                     KnowledgeBase.status != "deleting",
                     KnowledgeDocument.status != "deleting",
                     or_(KnowledgeBase.visibility == "workspace", KnowledgeBase.owner_user_id == scope.user_id),

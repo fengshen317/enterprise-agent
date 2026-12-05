@@ -5,8 +5,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision: str = "0035_knowledge_shadow"
-down_revision: str = "0034_native_knowledge"
+revision: str = "0037_knowledge_shadow"
+down_revision: str = "0036_native_knowledge"
 branch_labels: str | None = None
 depends_on: str | None = None
 
@@ -22,7 +22,7 @@ def upgrade() -> None:
     op.add_column("knowledge_documents", sa.Column("staged_sha256", sa.String(64)))
     op.add_column("knowledge_documents", sa.Column("staged_chunk_count", sa.Integer()))
     op.add_column("knowledge_documents", sa.Column("legacy_index_state", postgresql.JSONB()))
-    op.execute("UPDATE system_metadata SET value = '35' WHERE key = 'schema_version'")
+    op.execute("UPDATE system_metadata SET value = '37' WHERE key = 'schema_version'")
 
 
 def downgrade() -> None:
@@ -34,4 +34,4 @@ def downgrade() -> None:
         "legacy_embedding_model", "legacy_embedding_revision",
     ):
         op.drop_column("knowledge_bases", column)
-    op.execute("UPDATE system_metadata SET value = '34' WHERE key = 'schema_version'")
+    op.execute("UPDATE system_metadata SET value = '36' WHERE key = 'schema_version'")

@@ -55,3 +55,14 @@ it('renderCitations 不替换越界编号', () => {
   expect(html).toContain('[99]')
   expect(html).not.toContain('data-cite="99"')
 })
+
+it('问答正文保留中文说明并把哈希路由链接到正确地址', () => {
+  const html = renderMarkdown('帮我看下http://example.test/#/overview/index这个网站', true)
+  expect(html).toContain('href="http://example.test/#/overview/index"')
+  expect(html).toContain('index</a>这个网站')
+})
+
+it('显式 Markdown 写出的中文地址保持原始链接', () => {
+  const html = renderMarkdown('[详情](<http://example.test/#/index这个网站>)', true)
+  expect(html).toContain('href="http://example.test/#/index%E8%BF%99%E4%B8%AA%E7%BD%91%E7%AB%99"')
+})

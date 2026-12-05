@@ -5,9 +5,9 @@ import { decorateMarkdownBlocks } from '../utils/markdownBlocks'
 import type { highlightCode } from '../utils/codeHighlight'
 
 defineOptions({ inheritAttrs: false })
-const props = defineProps<{ content: string; citationIndices?: number[]; enhanceBlocks?: boolean; canCopyCode?: boolean }>()
+const props = defineProps<{ content: string; citationIndices?: number[]; enhanceBlocks?: boolean; canCopyCode?: boolean; userMessage?: boolean }>()
 const emit = defineEmits<{ cite: [index: number, trigger: HTMLElement, cited: number[]] }>()
-const sanitized = computed(() => renderMarkdown(props.content))
+const sanitized = computed(() => renderMarkdown(props.content, props.userMessage))
 const rendered = computed(() => renderCitations(sanitized.value, props.citationIndices ?? []))
 const highlight = shallowRef<typeof highlightCode>()
 const html = computed(() => props.enhanceBlocks

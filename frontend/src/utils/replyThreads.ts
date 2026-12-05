@@ -43,7 +43,8 @@ export function buildReplyEntries(messages: Message[]): ReplyEntry[] {
       startedAt: parent.execution?.started_at, finishedAt: parent.execution?.finished_at,
     }]
     previous.activityContinues = true
-    if ((!parent.content.trim() || parent.content.trim() === card.question) && !parent.attachments?.length && !parent.reports?.length) {
+    if (!card.browser_task_id && (!parent.content.trim() || parent.content.trim() === card.question)
+      && !parent.attachments?.length && !parent.reports?.length) {
       hidden.add(parent.id)
     }
     const previouslyAttached = new Set(entry.priorRuns.flatMap(run => run.attachments.map(file => file.id)))

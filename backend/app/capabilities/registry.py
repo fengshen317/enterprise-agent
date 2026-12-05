@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from app.capabilities.builtins.authoring import authoring_specs
+from app.capabilities.builtins.browser import browser_read_spec, browser_task_spec
 from app.capabilities.builtins.deliverables import deliverable_spec
 from app.capabilities.builtins.knowledge import knowledge_specs
 from app.capabilities.builtins.materials import material_specs
@@ -114,6 +115,9 @@ def build_default_registry(
     registry.register(deliverable_spec(settings))
     for spec in source_reading_specs(settings):
         registry.register(spec)
+    if settings.browser_pilot_enabled:
+        registry.register(browser_read_spec(settings))
+        registry.register(browser_task_spec(settings))
     if settings.report_sandbox_image or settings.report_sandbox_broker_url:
         for spec in report_specs(settings):
             registry.register(spec)

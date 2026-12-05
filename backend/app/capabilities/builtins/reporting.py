@@ -59,8 +59,15 @@ for path in sorted(Path('/inputs').glob('input_*')):
                     raise
         profile.update({"encoding": encoding, **describe(frame)})
     else:
-        report = json.loads(path.read_text(encoding='utf-8'))
-        profile.update(describe(pd.DataFrame(report['rows'], columns=report['columns'])))
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if 'tables' in data:
+            profile['source'] = data['source']
+            profile['tables'] = [
+                {**describe(pd.DataFrame(table['rows'], columns=table['columns'])), 'truncated': table['truncated']}
+                for table in data['tables']
+            ]
+        else:
+            profile.update(describe(pd.DataFrame(data['rows'], columns=data['columns'])))
     profiles.append(profile)
 print(json.dumps(profiles, ensure_ascii=False, allow_nan=False))
 """
@@ -122,9 +129,9 @@ async def _inspect(context: ToolContext, arguments: BaseModel) -> object:
         sources = await _authorized_inputs(context, arguments.source_ids)
         return {"profiles": await _execute(context, PROFILE_CODE, sources)}
     async with context.factory() as session:
-        await context.executor._scope_row(session)
+        scope, _ = await context.executor._scope_row(session)
         run = await session.get_one(Run, context.run_id)
-        return await source_inventory(session, run)
+        return await source_inventory(session, scope, run)
 
 
 async def _analyze(context: ToolContext, arguments: BaseModel) -> object:
@@ -186,7 +193,10 @@ def report_specs(settings: Settings) -> tuple[ToolSpec, ToolSpec]:
             key=INSPECT_ANALYSIS_DATA,
             version=1,
             display_name="检查报表数据",
-            description="列出本对话上传的 CSV/Excel 和历史报表。传 source_ids 则读取工作表、字段、行数和少量样例。",
+            description=(
+                "列出本对话上传的 CSV/Excel、历史报表，以及当前任务中各浏览器流程最新筛选条件下的表格。"
+                "浏览器目录包含表格编号、表头、截断状态及已读行数 rows_read。传 source_ids 还能读取少量样例。"
+            ),
             args_model=AnalysisSources,
             risk="read",
             approval="never",
@@ -201,10 +211,13 @@ def report_specs(settings: Settings) -> tuple[ToolSpec, ToolSpec]:
             version=1,
             display_name="运行 Python 生成报表",
             description=(
-                "用 Python/pandas/openpyxl 读取本对话 source_ids 指定的实际文件并生成图表。"
-                "路径按 source_ids 顺序为 /inputs/input_1.csv（或 .xlsx、历史报表 .json）等；"
-                "历史报表 JSON 请用 json.load(open('/inputs/input_1.json', encoding='utf-8')) 读取，"
-                "再用 pd.DataFrame(data['rows'], columns=data['columns']) 建表。CSV 编码以检视结果为准。"
+                "用 Python/pandas/openpyxl 读取 source_ids 指定的授权数据并生成图表。"
+                "路径按 source_ids 顺序为 /inputs/input_1.csv、.xlsx 或 .json 等。CSV 编码以检视结果为准。"
+                "JSON 用 json.load(open('/inputs/input_1.json', encoding='utf-8')) 读取。"
+                "历史报表的 columns 和 rows 在顶层，浏览器数据在 tables 中，每张表有 columns、rows 和 truncated。"
+                "用 pd.DataFrame(table['rows'], columns=table['columns']) 建表。"
+                "浏览器单元格是文本，按任务所需转换数值。truncated 为 true 时在结果中注明统计范围为已读取行。"
+                "浏览器 JSON 的 source 包含记录编号和脱敏 URL。"
                 "stdout 只输出一份标准 JSON，字段为 title、explanation（统计范围、公式和缺失值处理）、"
                 "columns（唯一列名）、rows（最多249行）、charts（1到4张）。每张图字段为 title、"
                 "type（bar或line）、x（维度列名）、y（数值列名数组）、可选 unit。"

@@ -6,6 +6,7 @@ import MarkdownBody from '../MarkdownBody.vue'
 import ToolCallList from '../ToolCallList.vue'
 import ChatFileCard from './ChatFileCard.vue'
 import ChatReportCard from './ChatReportCard.vue'
+import BrowserTaskCard from './BrowserTaskCard.vue'
 import ClarificationCard from './ClarificationCard.vue'
 import type { SourceChunk } from './ChunkSourceCard.vue'
 import type { PreviousReply } from '../../utils/replyThreads'
@@ -40,7 +41,9 @@ const timestamp = computed(() => Date.parse(props.message.created_at ?? ''))
 const time = computed(() => Number.isFinite(timestamp.value)
   ? new Date(timestamp.value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '')
 const status = computed(() => {
-  const label = props.message.clarification?.status === 'pending' ? '等待补充' : props.statusLabel || (props.message.status === 'completed' ? '已完成'
+  const label = props.message.clarification?.status === 'pending'
+    ? (props.message.clarification.browser_task_id ? '等待浏览器任务' : '等待补充')
+    : props.statusLabel || (props.message.status === 'completed' ? '已完成'
     : props.message.status === 'interrupted' ? '未完成' : '正在处理')
   const elapsed = [...(props.priorRuns ?? []), {
     startedAt: props.message.execution?.started_at ?? props.run?.started_at,
@@ -100,6 +103,7 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
       @auto-chunks="chunks = $event"
     />
   </div>
+  <slot name="work-progress" />
   <p
     v-if="message.status === 'interrupted'"
     class="answer-message__notice"
@@ -135,9 +139,22 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
       </ul>
     </template>
   </MarkdownBody>
+  <BrowserTaskCard
+    v-if="message.clarification?.browser_task_id"
+    :id="'work-action-' + message.id"
+    :key="message.clarification.browser_task_id"
+    tabindex="-1"
+    :task-id="message.clarification.browser_task_id"
+    :question-id="message.clarification.id"
+    :pending="message.clarification.status === 'pending'"
+    :disabled="clarificationDisabled"
+    @answer="emit('answer', $event)"
+  />
   <ClarificationCard
-    v-if="message.clarification && !activityContinues"
+    v-else-if="message.clarification && !activityContinues"
+    :id="'work-action-' + message.id"
     :key="message.clarification.id"
+    tabindex="-1"
     :question="message.clarification"
     :disabled="clarificationDisabled"
     @answer="emit('answer', $event)"

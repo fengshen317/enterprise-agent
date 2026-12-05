@@ -7,9 +7,10 @@ files=(compose.yaml compose.funnel.yaml deploy/init-service-passwords.py)
 legacy_files=(deploy/ragflow/compose.yaml deploy/ragflow/entrypoint.sh)
 case "${1:-}" in
   "") files+=("${legacy_files[@]}") ;;
-  --knowledge) files+=("${legacy_files[@]}" compose.knowledge.yaml) ;;
-  --knowledge-only) files+=(compose.knowledge.yaml compose.knowledge-only.yaml compose.knowledge-only-funnel.yaml
-    deploy/knowledge/no-legacy.yaml deploy/knowledge/native-only.env) ;;
+  --with-browser) files+=("${legacy_files[@]}" compose.browser.yaml) ;;
+  --knowledge-only) files+=(compose.browser.yaml compose.knowledge.yaml compose.knowledge-only.yaml
+    compose.knowledge-only-funnel.yaml compose.knowledge-embedding.yaml deploy/knowledge/no-legacy.yaml
+    deploy/knowledge/native-only.env deploy/knowledge/embedding.env) ;;
   *) exit 64 ;;
 esac
 for file in "${files[@]}"; do

@@ -1255,6 +1255,43 @@ async def test_upload_validation_delete_and_dataset_cleanup(
 
 
 
+async def test_native_only_hides_legacy_library_without_copying(
+    knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow],
+) -> None:
+    """已有库和文档保留原记录，纯原生 API 拒绝旧库及原件入口。"""
+    app, client, fake = knowledge_app
+    old = await create_kb(client, "旧库归档")
+    doc = await upload_document(client, str(old["id"]), "只留在旧引擎.txt")
+    trial = await create_kb(client, "试切中的旧库")
+    native = await create_kb(client, "可用原生库")
+    async with app.state.database.session_factory.begin() as session:
+        converted = await session.get(KnowledgeBase, UUID(str(native["id"])))
+        staged = await session.get(KnowledgeBase, UUID(str(trial["id"])))
+        assert converted is not None and staged is not None
+        converted.backend = staged.backend = "native"
+        staged.migration_phase = "replay_legacy"
+
+    scope = app.state.test_scope
+    executor = await executor_for(app, client, scope)
+    assert json.loads(await executor.invoke(KNOWLEDGE_TOOL, {"query": "旧引擎", "kb_ids": [old["id"]]}))["ok"]
+    settings = app.state.settings
+    settings.knowledge_legacy_enabled = False
+    settings.knowledge_native_enabled = True
+    listing = await client.get("/api/knowledge-bases")
+    assert [row["id"] for row in listing.json()] == [native["id"]]
+    for suffix in ("", "/documents", "/documents/page"):
+        assert (await client.get(f"/api/knowledge-bases/{old['id']}{suffix}")).status_code == 404
+    assert (await client.get(f"/api/knowledge-documents/{doc['id']}/file")).status_code == 404
+    search = await client.post(f"/api/knowledge-bases/{old['id']}/retrieval-test", json={"query": "旧引擎"})
+    assert search.status_code == 404
+    audit = await client.get(f"/api/runs/{executor.run_id}/tool-calls")
+    assert audit.json()[0]["source_chunks"] == []
+    async with app.state.database.session_factory() as session:
+        archived = await session.get(KnowledgeDocument, UUID(str(doc["id"])))
+        assert archived is not None and archived.object_key is None and archived.ragflow_document_id
+        assert fake.datasets
+
+
 async def test_document_page_search_filters_and_permissions(
     knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow],
 ) -> None:

@@ -18,6 +18,7 @@ from app.capabilities.spec import AgentAssembly, ToolContext, ToolSpec
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.models.tool_call import ToolCall
+from app.schemas.browser_task import BROWSER_TASK_TOOL
 from app.schemas.chat import ClarificationRequest
 from app.schemas.chat_agent import (
     ASK_USER_TOOL,
@@ -61,6 +62,7 @@ class ChatAgentExecutor(ToolExecutor):
         approval_service: ApprovalService | None = None,
         schedule_store: ScheduleStore | None = None,
         interactive: bool = True,
+        browser_interactive: bool = True,
     ) -> None:
         """绑定运行身份、共享并发门限与本次能力装配。
 
@@ -74,6 +76,7 @@ class ChatAgentExecutor(ToolExecutor):
             approval_service: 写操作审批服务。
             schedule_store: 定时任务存储。
             interactive: 是否能把问题交给发起人；后台定时运行没有即时答复入口。
+            browser_interactive: 是否能在网页显示浏览器任务卡。
         """
         super().__init__(
             factory,
@@ -87,6 +90,14 @@ class ChatAgentExecutor(ToolExecutor):
         )
         system_specs: list[ToolSpec] = []
         self._reported_sources: set[UUID] = set()
+        if not (interactive and browser_interactive):
+            self.assembly = replace(self.assembly, tools=tuple(
+                tool for tool in self.assembly.tools if tool.key != BROWSER_TASK_TOOL
+            ))
+        elif settings.browser_pilot_enabled and BROWSER_TASK_TOOL not in self.assembly.tool_map:
+            from app.capabilities.builtins.browser import browser_task_spec
+
+            system_specs.append(browser_task_spec(settings))
         if interactive:
             system_specs.append(ToolSpec(
                 key=PROGRESS_TOOL,

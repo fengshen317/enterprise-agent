@@ -5,8 +5,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from alembic import op
 
-revision: str = "0037_knowledge_changes"
-down_revision: str = "0036_knowledge_preview"
+revision: str = "0039_knowledge_changes"
+down_revision: str = "0038_knowledge_preview"
 branch_labels: str | None = None
 depends_on: str | None = None
 
@@ -27,7 +27,7 @@ def upgrade() -> None:
         sa.Column("payload", JSONB(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
     )
-    op.execute("UPDATE system_metadata SET value = '37' WHERE key = 'schema_version'")
+    op.execute("UPDATE system_metadata SET value = '39' WHERE key = 'schema_version'")
 
 
 def downgrade() -> None:
@@ -35,4 +35,4 @@ def downgrade() -> None:
     op.drop_table("knowledge_migration_changes")
     for column in ("migration_release_sequence", "migration_verified_sequence", "migration_sequence"):
         op.drop_column("knowledge_bases", column)
-    op.execute("UPDATE system_metadata SET value = '36' WHERE key = 'schema_version'")
+    op.execute("UPDATE system_metadata SET value = '38' WHERE key = 'schema_version'")

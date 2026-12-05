@@ -7,6 +7,7 @@ on:
     paths:
       - .github/workflows/production-release.yml
       - backend/**
+      - browser-runner/**
       - frontend/**
       - compose*.yaml
       - deploy/production/**
@@ -26,7 +27,7 @@ jobs:
   publish:
     name: 构建和发布应用镜像
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
@@ -43,35 +44,49 @@ jobs:
           set -euo pipefail
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           release_dir="$RUNNER_TEMP/release"
-          mkdir -p "$release_dir/deploy"
-          cp compose.yaml compose.funnel.yaml compose.report.yaml compose.release.yaml \
-            compose.knowledge.yaml compose.knowledge-release.yaml compose.knowledge-only.yaml \
-            compose.knowledge-only-funnel.yaml "$release_dir/"
+          mkdir -p "$release_dir/deploy/production"
+          cp compose.yaml compose.funnel.yaml compose.report.yaml compose.release.yaml compose.browser.yaml "$release_dir/"
+          cp compose.knowledge.yaml compose.knowledge-release.yaml compose.knowledge-only.yaml \
+            compose.knowledge-only-funnel.yaml compose.knowledge-embedding.yaml "$release_dir/"
           cp deploy/init-service-passwords.py "$release_dir/deploy/"
           cp -R deploy/ragflow deploy/knowledge "$release_dir/deploy/"
+          cp deploy/production/{receiver.sh,base-fingerprint.sh,windows-update.cmd} "$release_dir/deploy/production/"
+          cp deploy/production/{setup-cloud-release.cmd,stage-cloud-config.sh} "$release_dir/deploy/production/"
+          cp deploy/production/{setup-knowledge-release.cmd,stage-knowledge-config.sh} "$release_dir/deploy/production/"
+          seccomp="$release_dir/deploy/production/seccomp-playwright-1.60.0.json"
+          curl --fail --silent --show-error --retry 3 --max-time 30 \
+            'https://raw.githubusercontent.com/microsoft/playwright/v1.60.0/utils/docker/seccomp_profile.json' -o "$seccomp"
+          printf '%s  %s\n' cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849 "$seccomp" | sha256sum --check
           printf '%s\n' "$GITHUB_SHA" > "$release_dir/source-revision"
 
-          for service in api web knowledge-worker knowledge-preview; do
-            context=backend
-            target=(--target "$service")
-            if [[ "$service" == web ]]; then
-              context=frontend
-              target=()
+          for service in api web browser-runner knowledge-worker knowledge-preview; do
+            target=()
+            case "$service" in
+              api|knowledge-worker|knowledge-preview) context=backend; target=(--target "$service") ;;
+              web) context=frontend ;;
+              browser-runner) context=browser-runner ;;
+            esac
+            package="$service"
+            suffix=""
+            if [[ "$service" == knowledge-* ]]; then
+              # 复用已可匿名拉取的 API 包，生产接收器无需新增仓库凭据。
+              package=api
+              suffix="-$service"
             fi
-            image="ghcr.io/${GITHUB_REPOSITORY,,}-release-test-$service"
-            tag="$image:main-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
+            image="ghcr.io/${GITHUB_REPOSITORY,,}-release-test-$package"
+            tag="$image:main-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT$suffix"
             metadata="$RUNNER_TEMP/$service-image.json"
             docker buildx build --platform linux/amd64 --push --tag "$tag" \
               "${target[@]}" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.title=$service" \
               --metadata-file "$metadata" "$context"
             digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata")"
-            variable="${service^^}"
-            printf 'EA_RELEASE_%s_IMAGE=%s@%s\n' "${variable//-/_}" "$image" "$digest" >> "$release_dir/release.env"
+            key="${service^^}"
+            printf 'EA_RELEASE_%s_IMAGE=%s@%s\n' "${key//-/_}" "$image" "$digest" >> "$release_dir/release.env"
           done
-          bash deploy/production/base-fingerprint.sh > "$release_dir/deployment-base"
-          bash deploy/production/base-fingerprint.sh --knowledge > "$release_dir/deployment-base-knowledge"
+          bash deploy/production/base-fingerprint.sh --with-browser > "$release_dir/deployment-base"
           bash deploy/production/base-fingerprint.sh --knowledge-only > "$release_dir/deployment-base-knowledge-only"
           tar -czf "$RUNNER_TEMP/production-release.tar.gz" -C "$release_dir" .
 
@@ -114,7 +129,9 @@ jobs:
           release_dir="$RUNNER_TEMP/release"
           mkdir -p "$release_dir"
           tar -xzf "$RUNNER_TEMP/release-download/production-release.tar.gz" -C "$release_dir"
+          bash deploy/tests/browser-release-protocol.sh
           bash deploy/tests/knowledge-release-receiver.sh
+          bash deploy/tests/browser-bootstrap.sh "$release_dir/deploy/production/seccomp-playwright-1.60.0.json"
           bash deploy/tests/release-rehearsal.sh "$release_dir"
 
   deploy:
@@ -149,8 +166,6 @@ jobs:
           SSH_KEY: ${{ secrets.EA_PROD_SSH_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.EA_PROD_SSH_KNOWN_HOSTS }}
           AUTODEPLOY: ${{ vars.EA_PRODUCTION_AUTODEPLOY_ENABLED }}
-          KNOWLEDGE_ENABLED: ${{ vars.EA_PRODUCTION_KNOWLEDGE_ENABLED }}
-          KNOWLEDGE_ONLY: ${{ vars.EA_PRODUCTION_KNOWLEDGE_ONLY }}
         run: |
           set -euo pipefail
           : "${SSH_HOST:?缺少部署地址}" "${SSH_USER:?缺少部署账号}"
@@ -165,24 +180,13 @@ jobs:
           mkdir -p "$release_dir"
           tar -xzf "$RUNNER_TEMP/release-download/production-release.tar.gz" -C "$release_dir"
           [[ "$(cat "$release_dir/source-revision")" == "$GITHUB_SHA" ]]
+          base="$(cat "$release_dir/deployment-base-knowledge-only")"
           api="$(sed -n 's/^EA_RELEASE_API_IMAGE=//p' "$release_dir/release.env")"
           web="$(sed -n 's/^EA_RELEASE_WEB_IMAGE=//p' "$release_dir/release.env")"
-          request=(EA-DEPLOY-1 "$GITHUB_SHA" "$(cat "$release_dir/deployment-base")" "$api" "$web")
-          if [[ "$KNOWLEDGE_ONLY" == true && "$KNOWLEDGE_ENABLED" != true ]]; then
-            echo "纯原生发布需要启用 EA_PRODUCTION_KNOWLEDGE_ENABLED。" >&2
-            exit 65
-          fi
-          if [[ "$KNOWLEDGE_ENABLED" == true ]]; then
-            worker="$(sed -n 's/^EA_RELEASE_KNOWLEDGE_WORKER_IMAGE=//p' "$release_dir/release.env")"
-            preview="$(sed -n 's/^EA_RELEASE_KNOWLEDGE_PREVIEW_IMAGE=//p' "$release_dir/release.env")"
-            [[ "$worker" =~ @sha256:[a-f0-9]{64}$ && "$preview" =~ @sha256:[a-f0-9]{64}$ ]]
-            base_file=deployment-base-knowledge
-            if [[ "$KNOWLEDGE_ONLY" == true ]]; then
-              base_file=deployment-base-knowledge-only
-            fi
-            request=(EA-DEPLOY-2 "$GITHUB_SHA" "$(cat "$release_dir/$base_file")"
-              "$api" "$web" "$worker" "$preview")
-          fi
+          browser="$(sed -n 's/^EA_RELEASE_BROWSER_RUNNER_IMAGE=//p' "$release_dir/release.env")"
+          worker="$(sed -n 's/^EA_RELEASE_KNOWLEDGE_WORKER_IMAGE=//p' "$release_dir/release.env")"
+          preview="$(sed -n 's/^EA_RELEASE_KNOWLEDGE_PREVIEW_IMAGE=//p' "$release_dir/release.env")"
+          for image in "$browser" "$worker" "$preview"; do [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]]; done
           umask 077
           ssh_dir="$(mktemp -d)"
           printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$ssh_dir/key"
@@ -191,10 +195,14 @@ jobs:
             -o ServerAliveInterval=10 -o ServerAliveCountMax=6
             -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519
             -o "UserKnownHostsFile=$ssh_dir/known_hosts" -i "$ssh_dir/key" -l "$SSH_USER")
-          printf '%s\n' EA-VERIFY-1 | ssh "${ssh_args[@]}" "$SSH_HOST" verify
           if [[ "$AUTODEPLOY" != true ]]; then
+            printf '%s\n' EA-VERIFY-1 | ssh "${ssh_args[@]}" "$SSH_HOST" verify
             echo "生产接收端已通过只读检查，等待启用自动部署。"
             exit 0
           fi
-          printf '%s\n' "${request[@]}" \
+          if ! printf '%s\n' EA-VERIFY-3 | ssh "${ssh_args[@]}" "$SSH_HOST" verify; then
+            echo '::error::生产部署需要纯原生知识库接收器及主机配置。请按发布文档在生产机完成一次初始化。'
+            exit 1
+          fi
+          printf '%s\n' EA-DEPLOY-3 "$GITHUB_SHA" "$base" "$api" "$web" "$browser" "$worker" "$preview" \
             | ssh "${ssh_args[@]}" "$SSH_HOST" deploy

@@ -8,15 +8,17 @@ from uuid import UUID
 import httpx
 import pytest
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 from sqlalchemy import select, update
 
 from app.agents.provider import DeepSeekProvider
+from app.capabilities.builtins.browser import browser_task_spec
 from app.capabilities.spec import ToolContext
 from app.connectors.base import ConnectorError
 from app.core.errors import ApplicationError
 from app.models.identity import Workspace, WorkspaceMembership
 from app.models.tool_call import ToolCall
+from app.schemas.browser_task import BROWSER_TASK_TOOL, BrowserTaskArgs
 from app.schemas.chat import RunCreate
 from app.schemas.tools import TOOL_NAME, RunStatsArgs
 from app.services.chat_agent import ChatAgentExecutor
@@ -107,9 +109,117 @@ async def test_invalid_tool_arguments_are_audited_without_raw_input(
     executor = await executor_for(app, client)
     result = json.loads(await executor.invoke(TOOL_NAME, arguments))
     assert result["error_code"] == "TOOL_INVALID_ARGUMENTS"
+    assert (await executor.budget_snapshot()).business_calls == 1
     rows = (await client.get(f"/api/runs/{executor.run_id}/tool-calls")).json()
     assert rows[0]["status"] == "failed" and rows[0]["days"] is None
     assert rows[0]["result"] is None and "spoof" not in json.dumps(rows)
+
+
+async def test_real_sdk_retries_browser_schema_after_invalid_arguments(
+    chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模型能纠正一次无效的浏览器参数，实际工具仍然只执行一次。"""
+    from langchain_deepseek import ChatDeepSeek
+
+    from tests.test_chat_agent_integration import response
+
+    app, client, _ = chat
+    executor = await executor_for(app, client)
+    executor.settings = executor.settings.model_copy(update={
+        "deepseek_api_key": SecretStr("test-only"), "tool_total_calls_per_run": 1,
+    })
+    model_requests = 0
+    handler_calls = 0
+    target = {"url": "https://example.test/orders", "operation": "fill_preview"}
+    private = "不应回显的拟填值"
+    valid = {**target, "fields": [{"label": "公司", "value": "测试公司"}]}
+
+    async def handle(context: ToolContext, arguments: BaseModel) -> object:
+        """只记录修正后的调用次数，无需启动浏览器。"""
+        nonlocal handler_calls
+        assert isinstance(arguments, BrowserTaskArgs)
+        assert arguments.fields[0].value == "测试公司"
+        handler_calls += 1
+        return {"status": "completed"}
+
+    spec = replace(browser_task_spec(executor.settings), handler=handle)
+    executor.assembly = replace(executor.assembly, tools=(spec,))
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        """验证模型收到的工具定义、参数提示和运行状态。"""
+        nonlocal model_requests
+        model_requests += 1
+        body = json.loads(request.content)
+        names = {tool["function"]["name"] for tool in body.get("tools", [])}
+        if model_requests == 1:
+            assert BROWSER_TASK_TOOL in names
+            return response(name=BROWSER_TASK_TOOL, arguments={**target, "fields": {"公司": private}})
+        result = json.loads(body["messages"][-1]["content"])
+        if model_requests == 2:
+            assert BROWSER_TASK_TOOL in names
+            assert result["error_code"] == "TOOL_INVALID_ARGUMENTS"
+            assert "fill_preview" in result["error_message"]
+            assert private not in json.dumps(result, ensure_ascii=False)
+            return response(name=BROWSER_TASK_TOOL, arguments=valid)
+        assert model_requests == 3 and BROWSER_TASK_TOOL not in names
+        assert result["ok"] and result["data"]["status"] == "completed"
+        return response("已经检查浏览器参数")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as transport_client:
+
+        def model(**kwargs: object) -> ChatDeepSeek:
+            """使用真实模型适配器和受控传输。"""
+            return ChatDeepSeek(**kwargs, http_async_client=transport_client)
+
+        monkeypatch.setattr("langchain_deepseek.ChatDeepSeek", model)
+        provider = DeepSeekProvider(executor.settings, executor)
+        answer = "".join([part async for part in provider.stream([("user", "检查订单表单")])])
+
+    assert "已经检查浏览器参数" in answer and handler_calls == 1
+    async with executor.factory() as session:
+        rows = (await session.scalars(select(ToolCall).where(ToolCall.run_id == executor.run_id))).all()
+    assert sorted(row.budget_reserved for row in rows) == [False, True]
+    failed = next(row for row in rows if row.status == "failed")
+    assert failed.error_code == "TOOL_INVALID_ARGUMENTS" and failed.result is None
+
+
+@pytest.mark.parametrize("corrected", [True, False])
+async def test_browser_argument_correction_is_bounded_across_executors(
+    chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], corrected: bool,
+) -> None:
+    """共享运行中的参数纠正次数及实际执行额度受同一行锁约束。"""
+    app, client, _ = chat
+    executor = await executor_for(app, client)
+    calls = 0
+
+    async def handle(context: ToolContext, arguments: BaseModel) -> object:
+        """统计在并发中真正进入处理器的调用。"""
+        nonlocal calls
+        calls += 1
+        return {"status": "completed"}
+
+    spec = replace(browser_task_spec(executor.settings), handler=handle)
+    executor.assembly = replace(executor.assembly, tools=(*executor.assembly.tools, spec))
+    shared = ToolExecutor(executor.factory, executor.settings, executor.run_id, assembly=executor.assembly)
+    target: dict[str, object] = {"url": "https://example.test/orders", "operation": "read", "columns": ["公司"]}
+    invalid = {**target, "extra": "不应保存的参数"}
+    first = json.loads(await executor.invoke(BROWSER_TASK_TOOL, invalid))
+    assert first["error_code"] == "TOOL_INVALID_ARGUMENTS"
+    before = await shared.budget_snapshot()
+    assert BROWSER_TASK_TOOL not in before.exhausted and before.business_calls == 0
+
+    arguments = target if corrected else invalid
+    first_retry, second_retry = await asyncio.gather(
+        executor.invoke(BROWSER_TASK_TOOL, arguments), shared.invoke(BROWSER_TASK_TOOL, arguments),
+    )
+    retry_results = [json.loads(item) for item in (first_retry, second_retry)]
+    codes = {item.get("error_code") for item in retry_results}
+    assert codes == {"TOOL_CALL_LIMIT", None if corrected else "TOOL_INVALID_ARGUMENTS"}
+    assert calls == int(corrected)
+    after = await shared.budget_snapshot()
+    assert BROWSER_TASK_TOOL in after.exhausted and after.business_calls == int(corrected)
+    assert json.loads(await shared.invoke(BROWSER_TASK_TOOL, target))["error_code"] == "TOOL_CALL_LIMIT"
+    assert json.loads(await shared.invoke(TOOL_NAME, {}))["ok"]
 
 
 async def test_tool_limits_timeout_cancel_and_whitelist(
@@ -253,6 +363,8 @@ async def test_real_sdk_tool_roundtrip_and_builtin_denial(
             "publish_private_skill",
             "create_private_agent",
         }
+        if runtime.settings.browser_pilot_enabled:
+            expected_tools.update({"read_browser_result", BROWSER_TASK_TOOL})
         if len(captured) > 1 and (total_limit == 1 or model_limit == 2):
             expected_tools.clear()
         elif len(captured) > 1:

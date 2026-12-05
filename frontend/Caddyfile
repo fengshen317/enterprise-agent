@@ -7,7 +7,14 @@
 
 	handle /assets/* {
 		root * /srv
+		encode zstd gzip
 		header >Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+
+	handle /downloads/* {
+		root * /srv
+		header Cache-Control "no-cache"
 		file_server
 	}
 

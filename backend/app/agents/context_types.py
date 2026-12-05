@@ -1,6 +1,7 @@
 """可持久化摘要与未摘要消息的执行快照。"""
 
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID
 
 
@@ -24,3 +25,8 @@ class ContextState:
     messages: list[ContextMessage]
     query: str | None = None
     images: tuple[tuple[str, bytes], ...] = ()
+    browser_result_ready: bool = False
+    direct_browser_target: str | None = None
+    browser_workflow_active: bool = False
+    work_started_at: datetime | None = None
+    work_report_ready: bool = False

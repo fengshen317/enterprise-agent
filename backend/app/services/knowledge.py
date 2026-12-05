@@ -9,7 +9,7 @@ from difflib import unified_diff
 from itertools import zip_longest
 from uuid import UUID
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -300,6 +300,17 @@ class KnowledgeService:
         """授权管理与内容读取分别校验。"""
         return kb.owner_user_id == scope.user_id or (kb.visibility == "workspace" and role == "admin")
 
+    @staticmethod
+    def library_enabled(legacy_enabled: bool) -> ColumnElement[bool]:
+        """纯原生部署隐藏还依赖旧引擎的库，保留原记录用于恢复。"""
+        if legacy_enabled:
+            return true()
+        return and_(
+            KnowledgeBase.backend == "native",
+            or_(KnowledgeBase.migration_phase.is_(None),
+                KnowledgeBase.migration_phase.not_in(READ_ONLY_MIGRATION_PHASES)),
+        )
+
     async def _kb(
         self, session: AsyncSession, scope: ResourceScope, kb_id: UUID, *, lock: bool = False
     ) -> KnowledgeBase:
@@ -316,6 +327,7 @@ class KnowledgeService:
         query = select(KnowledgeBase).where(
             KnowledgeBase.id == kb_id,
             KnowledgeBase.workspace_id == scope.workspace_id,
+            self.library_enabled(self.settings.knowledge_legacy_enabled),
         )
         kb = await session.scalar(query.with_for_update() if lock else query)
         if kb is None:
@@ -479,6 +491,7 @@ class KnowledgeService:
                     select(KnowledgeBase)
                     .where(
                         KnowledgeBase.workspace_id == scope.workspace_id,
+                        self.library_enabled(self.settings.knowledge_legacy_enabled),
                         or_(KnowledgeBase.backend != "native", KnowledgeBase.status != "deleting"),
                         or_(
                             KnowledgeBase.visibility == "workspace",
@@ -1597,6 +1610,7 @@ class KnowledgeService:
             statement = select(KnowledgeBase).where(
                 KnowledgeBase.workspace_id == scope.workspace_id,
                 KnowledgeBase.status == "ready",
+                self.library_enabled(self.settings.knowledge_legacy_enabled),
                 or_(KnowledgeBase.backend == "native", KnowledgeBase.ragflow_dataset_id.is_not(None)),
                 or_(KnowledgeBase.visibility == "workspace", KnowledgeBase.owner_user_id == scope.user_id),
             )

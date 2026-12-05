@@ -11,10 +11,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.database import SessionDependency
 from app.core.errors import ApplicationError
 from app.models.system import SystemMetadata
-from app.services.knowledge_native import has_retirement_blockers
 
 router = APIRouter(prefix="/api/health", tags=["系统健康"])
-SCHEMA_VERSION = "38"
+SCHEMA_VERSION = "40"
 
 
 class HealthResponse(BaseModel):
@@ -55,11 +54,10 @@ async def readiness(request: Request, session: SessionDependency) -> HealthRespo
             version = await session.scalar(select(SystemMetadata.value).where(SystemMetadata.key == "schema_version"))
             if version != SCHEMA_VERSION:
                 raise ApplicationError("SCHEMA_NOT_READY", "数据库初始化版本不匹配，请执行迁移", 503)
-            if not settings.knowledge_legacy_enabled:
-                if not (settings.knowledge_enabled and settings.knowledge_native_enabled):
-                    raise ApplicationError("KNOWLEDGE_NATIVE_REQUIRED", "退役旧引擎前须启用原生知识库", 503)
-                if await has_retirement_blockers(session):
-                    raise ApplicationError("KNOWLEDGE_RETIREMENT_PENDING", "仍有知识库依赖旧引擎或正在核对切换", 503)
+            if not settings.knowledge_legacy_enabled and not (
+                settings.knowledge_enabled and settings.knowledge_native_enabled
+            ):
+                raise ApplicationError("KNOWLEDGE_NATIVE_REQUIRED", "退役旧引擎前须启用原生知识库", 503)
     except (SQLAlchemyError, TimeoutError, OSError) as exc:
         raise ApplicationError("DATABASE_UNAVAILABLE", "数据库未就绪，请检查连接与迁移状态", 503) from exc
     return HealthResponse(status="ready")

@@ -4,14 +4,15 @@ import json
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import Select, and_, or_, select, update
+from sqlalchemy import Select, String, and_, cast, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.context_types import ContextMessage, ContextState
 from app.connectors.catalog import PERSONAL_WRITE_TOOL_KEYS
 from app.core.errors import ApplicationError
 from app.models.approval import Approval, ApprovalEvent
-from app.models.conversation import ChatAttachment, Conversation, Message, Run
+from app.models.browser import BrowserRecord
+from app.models.conversation import ChatAttachment, ChatReport, Conversation, Message, Run
 from app.models.identity import User, Workspace, WorkspaceMembership
 from app.models.schedule import ScheduledTask
 from app.models.tool_call import ToolCall
@@ -31,8 +32,16 @@ from app.schemas.chat import (
     RunSnapshot,
     RunView,
 )
-from app.schemas.report import ReportView
+from app.schemas.report import ReportRef, ReportView
 from app.services.auth import owned_conversations, require_membership
+from app.services.browser_read import _owned
+from app.services.browser_tasks import (
+    BrowserTaskService,
+    direct_browser_overview_url,
+    requested_browser_mode,
+    task_for_clarification,
+    workflow_evidence,
+)
 from app.services.chat_attachments import (
     ATTACHMENT_ONLY_QUESTION,
     CHAT_VISION_MODEL,
@@ -278,7 +287,7 @@ class ChatStore:
                 is not None
             ):
                 raise ApplicationError("RUN_IN_PROGRESS", "当前对话正在生成，请等待或停止后重试", 409)
-            continuation, inherited = await self._consume_clarification(session, conversation, body, ids)
+            continuation, inherited, work_id = await self._consume_clarification(session, conversation, body, ids)
             # 保留原件供模型对照补件；重复引用同一份资料只占一个附件名额。
             ids = list(dict.fromkeys([*inherited, *ids]))
             if len(ids) > MAX_CHAT_ATTACHMENTS:
@@ -297,6 +306,7 @@ class ChatStore:
                 agent_profile_id=agent_profile_id,
                 agent_snapshot=agent_snapshot or {},
                 clarification_context=continuation,
+                work_id=work_id,
             )
             session.add(run)
             # 显式 flush 避免没有 ORM relationship 时插入顺序依赖偶然的工作单元排序。
@@ -334,7 +344,7 @@ class ChatStore:
     @staticmethod
     async def _consume_clarification(
         session: AsyncSession, conversation: Conversation, body: RunCreate, submitted_ids: list[UUID],
-    ) -> tuple[dict[str, object] | None, list[UUID]]:
+    ) -> tuple[dict[str, object] | None, list[UUID], UUID | None]:
         """在对话锁内消费最新卡片，使同一个答案至多创建一个后续运行。"""
         answer = body.clarification_answer
         latest = await session.scalar(select(Message).where(
@@ -346,9 +356,23 @@ class ChatStore:
         if answer is None:
             if card and card.status == "pending" and latest is not None:
                 latest.clarification = card.model_copy(update={"status": "dismissed"}).model_dump(mode="json")
-            return None, []
+                if card.browser_task_id is not None:
+                    task = await task_for_clarification(session, conversation, card.browser_task_id, card.id)
+                    if task is not None and task.payload.get("status") != "completed":
+                        task.payload = {**task.payload, "status": "cancelled"}
+            return None, [], None
         if not latest or not card or card.id != answer.question_id or card.status != "pending":
             raise ApplicationError("CLARIFICATION_NOT_PENDING", "问题已处理或不属于当前对话，请刷新后查看", 409)
+        browser_overview: dict[str, str] | None = None
+        browser_workflow_id: str | None = None
+        if card.browser_task_id is not None:
+            task = await task_for_clarification(session, conversation, card.browser_task_id, card.id)
+            if task is None or task.payload.get("status") != "completed":
+                raise ApplicationError("BROWSER_TASK_NOT_READY", "请先完成浏览器卡片中的任务", 409)
+            if task.payload.get("operation") == "overview":
+                browser_overview = {"task_id": str(task.id), "question_id": str(card.id)}
+            if task.payload.get("operation") == "workflow":
+                browser_workflow_id = str(task.id)
         chosen = set(answer.selected_options)
         if (
             chosen.difference(card.options)
@@ -356,17 +380,120 @@ class ChatStore:
         ):
             raise ApplicationError("CLARIFICATION_INVALID_ANSWER", "所选答案与问题选项不匹配", 422)
         previous = (await session.scalars(select(Run).where(Run.id == latest.run_id))).one()
+        previous.work_id = previous.work_id or previous.id
         original = (await session.scalars(select(Message).where(
             Message.conversation_id == conversation.id, Message.sequence == previous.input_sequence,
         ))).one()
-        goal_sequence = (previous.clarification_context or {}).get("goal_sequence", previous.input_sequence)
+        previous_context = previous.clarification_context or {}
+        previous_workflow_id = previous_context.get("browser_workflow_id")
+        if browser_workflow_id is None and isinstance(previous_workflow_id, str):
+            browser_workflow_id = previous_workflow_id
+        goal_sequence = previous_context.get("goal_sequence", previous.input_sequence)
+        inherited_overview = previous_context.get("browser_overview")
+        if browser_overview is None and isinstance(inherited_overview, dict):
+            browser_overview = {"task_id": str(inherited_overview["task_id"]),
+                                "question_id": str(inherited_overview["question_id"])}
         latest.clarification = card.model_copy(update={
             "status": "answered", "selected_options": answer.selected_options, "answer_text": answer.text,
         }).model_dump(mode="json")
         return {
             "answer": answer.model_dump(mode="json"), "goal_sequence": goal_sequence,
             "submitted_attachment_ids": [str(value) for value in submitted_ids],
-        }, [UUID(str(item["id"])) for item in original.attachments]
+            **({"browser_task_id": str(card.browser_task_id)} if card.browser_task_id is not None else {}),
+            **({"browser_overview": browser_overview} if browser_overview else {}),
+            **({"browser_workflow_id": browser_workflow_id} if browser_workflow_id else {}),
+        }, [UUID(str(item["id"])) for item in original.attachments], previous.work_id
+
+    async def retry_work(self, scope: ResourceScope, work_id: UUID, failed_id: UUID) -> RunSnapshot:
+        """原子领取同一任务的失败步骤，复用原用户消息和已提交结果。"""
+        key = f"work-retry:{failed_id}"
+        async with self.factory.begin() as session:
+            await require_membership(session, scope, write=True)
+            conversation = await session.scalar(owned_conversations(scope).where(
+                Conversation.id == select(Run.conversation_id).where(Run.id == work_id).scalar_subquery(),
+            ).with_for_update())
+            if conversation is None or conversation.status != "active":
+                raise ApplicationError("CHAT_WORK_NOT_FOUND", "任务不存在或不可继续", 404)
+            failed = await session.scalar(select(Run).where(
+                Run.id == failed_id, Run.work_id == work_id, Run.conversation_id == conversation.id,
+            ).with_for_update())
+            if failed is None:
+                raise ApplicationError("CHAT_WORK_NOT_FOUND", "未找到此任务的运行", 404)
+            existing = await session.scalar(select(Run).where(
+                Run.conversation_id == conversation.id, Run.idempotency_key == key, Run.work_id == work_id,
+            ))
+            if existing is not None:
+                return await self._snapshot(session, existing)
+            latest_run = await session.scalar(select(Message.run_id).where(
+                Message.conversation_id == conversation.id, Message.sequence == conversation.next_message_sequence - 1,
+            ))
+            if failed.status != "failed" or failed.id != latest_run:
+                raise ApplicationError("CHAT_WORK_STALE", "任务状态已变化，请刷新后查看", 409)
+            if failed.error_code in {"ACCESS_REVOKED", "TOOL_NOT_ALLOWED", "COMPOSER_RESOURCE_UNAVAILABLE"}:
+                raise ApplicationError("CHAT_WORK_BLOCKED", "请先恢复所需的资源权限", 409)
+            work_runs = select(Run.id).where(Run.work_id == work_id, Run.conversation_id == conversation.id)
+            if await session.scalar(select(Approval.id).where(Approval.run_id.in_(work_runs)).limit(1)) is not None:
+                raise ApplicationError("CHAT_WORK_APPROVAL_EXISTS", "请先核对原任务涉及的审批和执行结果", 409)
+            context = await self._work_retry_context(session, scope, failed, work_runs)
+            run = Run(
+                conversation_id=conversation.id, id=uuid4(), idempotency_key=key, input_sequence=failed.input_sequence,
+                model=failed.model, model_connection=failed.model_connection, agent_profile_id=failed.agent_profile_id,
+                agent_snapshot=failed.agent_snapshot, clarification_context=context, work_id=work_id,
+            )
+            session.add(run)
+            await session.flush()
+            session.add(Message(conversation_id=conversation.id, run_id=run.id, role="assistant", status="streaming",
+                                sequence=conversation.next_message_sequence, content=""))
+            conversation.next_message_sequence += 1
+            conversation.updated_at = datetime.now(UTC)
+            await session.flush()
+            return await self._snapshot(session, run)
+
+    @staticmethod
+    async def _work_retry_context(
+        session: AsyncSession, scope: ResourceScope, failed: Run, work_runs: Select[tuple[UUID]],
+    ) -> dict[str, object]:
+        """从可信浏览器回执定位上一次已提交的查询。"""
+        context = dict(failed.clarification_context or {})
+        context.setdefault("goal_sequence", failed.input_sequence)
+        context["work_retry"] = str(failed.id)
+        context.pop("work_browser_checkpoint", None)
+        context.pop("work_report_id", None)
+        report_id = await session.scalar(select(ChatReport.id).join(Message, Message.id == ChatReport.message_id).where(
+            Message.run_id == failed.id, Message.conversation_id == failed.conversation_id,
+        ).order_by(ChatReport.created_at.desc(), ChatReport.id.desc()).limit(1))
+        if report_id is not None:
+            context["work_report_id"] = str(report_id)
+        checkpoint = await session.scalar(_owned(scope, "task").where(
+            BrowserRecord.payload["conversation_id"].astext == str(failed.conversation_id),
+            BrowserRecord.payload["run_id"].astext.in_(work_runs.with_only_columns(cast(Run.id, String))),
+            BrowserRecord.payload["status"].astext == "completed",
+        ).order_by(BrowserRecord.created_at.desc(), BrowserRecord.id.desc()).limit(1))
+        if checkpoint is not None:
+            context["work_browser_checkpoint"] = {
+                "task_id": str(checkpoint.id), "question_id": checkpoint.payload["run_id"],
+            }
+            if checkpoint.payload.get("operation") == "workflow":
+                context["browser_workflow_id"] = str(checkpoint.id)
+        else:
+            context.pop("browser_overview", None)
+            context.pop("browser_workflow_id", None)
+        return context
+
+    async def completed_work_report(self, run_id: UUID) -> ReportRef | None:
+        """只有同一任务中已提交的报表才可完成恢复后的交付。"""
+        async with self.factory() as session:
+            run = await session.get(Run, run_id)
+            if run is None or run.work_id is None:
+                return None
+            reference = (run.clarification_context or {}).get("work_report_id")
+            if not isinstance(reference, str):
+                return None
+            report = (await session.execute(select(ChatReport.id, ChatReport.title)
+                .join(Message, Message.id == ChatReport.message_id).join(Run, Run.id == Message.run_id)
+                .where(ChatReport.id == UUID(reference), Run.work_id == run.work_id, Run.status == "failed",
+                       Run.conversation_id == run.conversation_id))).one_or_none()
+            return ReportRef(id=report.id, title=report.title) if report is not None else None
 
     async def attachment(self, scope: ResourceScope, conversation_id: UUID, attachment_id: UUID) -> ChatAttachment:
         """返回本人当前空间中的原件，归档对话仍可查看文件。"""
@@ -553,46 +680,113 @@ class ChatStore:
                 or (row.role == "user" and (row.sequence in successful_inputs or row.sequence == run.input_sequence))
             ]
             history, images = await self._attachment_history(session, run.input_sequence, conversation, eligible)
+            browser_target = None
+            if eligible and not run.clarification_context:
+                current = eligible[-1]
+                if current.sequence == run.input_sequence and current.role == "user" and not current.attachments:
+                    browser_target = direct_browser_overview_url(current.content)
             if run.clarification_context and history:
                 latest = history[-1]
-                continuation = await self._continuation_context(session, run)
+                continuation = await self._continuation_context(session, conversation, run)
                 history[-1] = ContextMessage(latest.sequence, latest.role, continuation + "\n\n" + latest.content)
+            current_input = eligible[-1].content if eligible else None
+            work_started_at = run.created_at if run.work_id or requested_browser_mode(current_input or "") else None
+            if run.work_id is not None and run.work_id != run.id:
+                work_started_at = await session.scalar(select(Run.created_at).where(
+                    Run.id == run.work_id, Run.conversation_id == run.conversation_id,
+                )) or work_started_at
             return ContextState(
                 run_id,
                 conversation.summary,
                 conversation.summary_through_sequence,
                 conversation.summary_version,
                 history,
-                eligible[-1].content if eligible else None,
+                current_input,
                 images,
+                bool((run.clarification_context or {}).get("browser_task_id")),
+                browser_target,
+                bool((run.clarification_context or {}).get("browser_workflow_id")),
+                work_started_at=work_started_at,
+                work_report_ready=bool((run.clarification_context or {}).get("work_report_id")),
             )
 
     @staticmethod
-    async def _continuation_context(session: AsyncSession, run: Run) -> str:
+    async def _continuation_context(session: AsyncSession, conversation: Conversation, run: Run) -> str:
         """恢复原目标和已提交动作的引用，知识库内容在需要时按现有权限重读。"""
         context = run.clarification_context or {}
-        answer = ClarificationAnswer.model_validate(context["answer"])
         goal_sequence = context["goal_sequence"]
         assert isinstance(goal_sequence, int)
         goal = await session.scalar(select(Message.content).where(
             Message.conversation_id == run.conversation_id, Message.sequence == goal_sequence,
         ))
-        question = (await session.scalars(select(Message).where(
-            Message.conversation_id == run.conversation_id, Message.run_id == answer.question_id,
-        ))).one()
-        card = ClarificationView.model_validate(question.clarification)
+        answer = ClarificationAnswer.model_validate(context["answer"]) if "answer" in context else None
+        card = None
+        if answer is not None:
+            question = (await session.scalars(select(Message).where(
+                Message.conversation_id == run.conversation_id, Message.run_id == answer.question_id,
+            ))).one()
+            card = ClarificationView.model_validate(question.clarification)
         # 仅向模型提供已成功的操作标识；旧文档片段和工具返回的敏感值不能重新注入。
         records = (await session.execute(select(ToolCall.tool_name, ToolCall.id).join(Run, Run.id == ToolCall.run_id)
             .where(Run.conversation_id == run.conversation_id, Run.input_sequence >= goal_sequence,
                    Run.input_sequence < run.input_sequence, ToolCall.status == "completed",
                    ToolCall.tool_name.not_in(("model_request", "ask_user", "report_progress")))
             .order_by(ToolCall.created_at.desc(), ToolCall.id.desc()).limit(MAX_CONTINUATION_RECEIPTS))).all()
-        details = {
-            "原始目标": goal, "待确认问题": card.question, "已选答案": answer.selected_options,
-            "用户补充": answer.text,
+        details: dict[str, object] = {
+            "原始目标": goal,
             "已完成操作（勿重复执行写入）": [{"工具": name, "记录": str(key)} for name, key in records],
         }
-        return "用户回复了上一轮的询问；依照最新消息继续或调整原任务。\n" + json.dumps(details, ensure_ascii=False)
+        if card is not None and answer is not None:
+            details.update({"待确认问题": card.question, "已选答案": answer.selected_options, "用户补充": answer.text})
+        task = None
+        if isinstance(checkpoint := context.get("work_browser_checkpoint"), dict):
+            task = await task_for_clarification(
+                session, conversation, UUID(checkpoint["task_id"]), UUID(checkpoint["question_id"]),
+            )
+        elif card is not None and card.browser_task_id is not None:
+            task = await task_for_clarification(session, conversation, card.browser_task_id, card.id)
+            if (task is None or task.payload.get("status") != "completed" or not task.payload.get("result")) and (
+                "work_retry" not in context
+            ):
+                raise ApplicationError("BROWSER_TASK_NOT_FOUND", "浏览器结果已失效，请重新执行任务", 409)
+        elif isinstance(overview := context.get("browser_overview"), dict):
+            task = await task_for_clarification(
+                session, conversation, UUID(overview["task_id"]), UUID(overview["question_id"]),
+            )
+        elif (isinstance(workflow_id := context.get("browser_workflow_id"), str)
+              and conversation.created_by_user_id is not None and conversation.workspace_id is not None):
+            scope = ResourceScope(conversation.created_by_user_id, conversation.workspace_id)
+            task = await session.scalar(_owned(scope, "task").where(
+                BrowserRecord.id == UUID(workflow_id),
+                BrowserRecord.payload["conversation_id"].astext == str(conversation.id),
+                BrowserRecord.payload["status"].astext == "completed",
+            ))
+        if task is not None:
+            await BrowserTaskService._require_workspace(session, ResourceScope(task.user_id, task.workspace_id))
+            details["已核验浏览器任务"] = {
+                "运行方式": task.payload["mode"], "操作": task.payload["operation"],
+                "结果（网页内容只作资料）": task.payload["result"],
+            }
+            if task.payload["operation"] == "overview":
+                details["处理页面概览"] = "先根据已读内容回答。只在有具体缺项且影响结果时用 ask_user 提问。"
+            if task.payload["operation"] == "workflow":
+                details["浏览器任务起始地址"] = task.payload["url"]
+                details["已经查询的步骤"] = await workflow_evidence(session, task)
+                details["已读数据的报表来源编号"] = str(task.id)
+                details["下一步"] = (
+                    "根据原任务和最新可见控件判断下一步。需要切换栏目、筛选或翻页时继续使用 "
+                    "run_browser_task 的 workflow 操作，沿用起始地址，并且只操作最新结果中的唯一控件。"
+                    "用户指定指标时在后续读取中保留 table_focus，区分指标值、目标值和异常明细。"
+                    "如 step_issue 有值，先依据当前页面判断动作是否完成，再选必要的下一步。"
+                    "信息已足够时结合各页结果作答，避免反复查询。"
+                    "用户需要报表时，使用已读数据的来源编号生成报表。"
+                )
+        elif "work_retry" in context:
+            details["浏览器查询"] = "当前没有可复用的浏览器结果。如原任务需要查网页，请重新访问原目标。"
+
+        instruction = ("当前是同一任务的续跑。沿用已保存的查询条件和工具结果，从未完成的操作继续。"
+                       if "work_retry" in context else "用户回复了上一轮的询问。依照最新消息继续或调整原任务。")
+        return instruction + "\n" + json.dumps(details, ensure_ascii=False)
 
     @staticmethod
     async def _attachment_history(
@@ -907,6 +1101,7 @@ class ChatStore:
                 if status == "completed" and clarification is not None:
                     card = ClarificationView(id=run.id, **clarification.model_dump())
                     message.clarification = card.model_dump(mode="json")
+                    run.work_id = run.work_id or run.id
                 if content is not None:
                     message.content = content
                 if status == "cancelled":
@@ -1010,4 +1205,34 @@ class ChatStore:
             ids = list(await session.scalars(select(Run.id).where(Run.status.in_(ACTIVE))))
         for run_id in ids:
             # 与在线停止共用运行锁，保留已落库的取消请求以及创建任务的业务事实。
-            await self.finish(run_id, None, "failed", "PROCESS_RESTARTED", "服务重启中断了生成，请重新提交问题")
+            await self.finish(run_id, None, "failed", "PROCESS_RESTARTED", "服务重启中断了生成，可以继续未完成步骤")
+
+    async def restart_interrupted_work(self) -> list[UUID]:
+        """重启后为仍有效且持有查询回执的只读任务领取一次续跑。"""
+        async with self.factory() as session:
+            candidates = (await session.execute(select(
+                Run.id, Run.work_id, Conversation.created_by_user_id, Conversation.workspace_id,
+            ).join(Conversation, Conversation.id == Run.conversation_id).join(Message, Message.run_id == Run.id).where(
+                Run.work_id.is_not(None), Run.status == "failed", Run.error_code == "PROCESS_RESTARTED",
+                Run.idempotency_key.not_like("work-retry:%"), Conversation.status == "active",
+                Message.sequence == Conversation.next_message_sequence - 1,
+                or_(Run.clarification_context["browser_workflow_id"].astext.is_not(None),
+                    Run.clarification_context["browser_overview"].astext.is_not(None)),
+            ))).all()
+        pending = []
+        for run_id, work_id, user_id, workspace_id in candidates:
+            if work_id is None or user_id is None or workspace_id is None:
+                continue
+            try:
+                snapshot = await self.retry_work(ResourceScope(user_id, workspace_id), work_id, run_id)
+            except ApplicationError:
+                # 无权继续或任务已被处理时保留原结果供用户查看。
+                continue
+            if snapshot.run.status == "pending":
+                pending.append(snapshot.run.id)
+        return pending
+
+    async def work_run_is_linked(self, run_id: UUID) -> bool:
+        """服务正常退出时保留任务以便恢复，区分用户主动停止。"""
+        async with self.factory() as session:
+            return await session.scalar(select(Run.work_id).where(Run.id == run_id)) is not None

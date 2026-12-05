@@ -1,0 +1,30 @@
+services:
+  knowledge-embedding:
+    # 固定 CPU 镜像和模型修订，向量集合可辨认生成它的模型。
+    image: ghcr.io/huggingface/text-embeddings-inference@sha256:8419f533857b503ebf6ec292a95d4f1cf9c0464ac8b8abeef39518cf110e5726
+    command:
+      - --model-id
+      - ${EA_KNOWLEDGE_EMBEDDING_MODEL:?缺少本地模型名称}
+      - --revision
+      - ${EA_KNOWLEDGE_EMBEDDING_REVISION:?缺少本地模型修订}
+      - --port
+      - "8080"
+      - --auto-truncate
+    restart: unless-stopped
+    init: true
+    cpus: 2
+    mem_limit: 1536m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - knowledge_embedding_data:/data
+    networks:
+      knowledge_storage: {}
+      knowledge_embedding_download:
+        gw_priority: 1
+
+volumes:
+  knowledge_embedding_data: {}
+
+networks:
+  knowledge_embedding_download: {}

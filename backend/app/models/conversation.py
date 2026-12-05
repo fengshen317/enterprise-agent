@@ -87,12 +87,14 @@ class Run(Base):
             postgresql_where=text("status IN ('pending', 'running')"),
         ),
         Index("ix_runs_conversation_id_created_at", "conversation_id", "created_at"),
+        Index("ix_runs_work_id_created_at", "work_id", "created_at"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     conversation_id: Mapped[UUID] = mapped_column(ForeignKey("conversations.id"))
     agent_profile_id: Mapped[UUID | None] = mapped_column(ForeignKey("agent_profiles.id", ondelete="SET NULL"))
     agent_snapshot: Mapped[dict[str, object]] = mapped_column(JSONB, default=dict, server_default="{}")
     clarification_context: Mapped[dict[str, object] | None] = mapped_column(JSONB(none_as_null=True))
+    work_id: Mapped[UUID | None] = mapped_column(ForeignKey("runs.id", ondelete="SET NULL"))
     idempotency_key: Mapped[str] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(String(20), default="pending", server_default="pending")
     model: Mapped[str] = mapped_column(String(200))

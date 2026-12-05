@@ -17,12 +17,13 @@ if not exist "%BASH_EXE%" exit /b 1
 mkdir "%TARGET%\deploy.lock" || exit /b 75
 set "SUFFIX=%RANDOM%%RANDOM%"
 set "BASH_ENV="
+set "SCRIPT_DIR=%TARGET:\=/%"
 for %%F in (base-fingerprint receiver) do (
     if exist "%TARGET%\%%F.previous-%SUFFIX%.sh" goto :failed
     if exist "%TARGET%\%%F.staging-%SUFFIX%.sh" goto :failed
     copy /b "%TARGET%\%%F.sh" "%TARGET%\%%F.previous-%SUFFIX%.sh" >nul || goto :failed
     copy /b "%~dp0%%F.sh" "%TARGET%\%%F.staging-%SUFFIX%.sh" >nul || goto :failed
-    "%BASH_EXE%" --noprofile --norc -n "%TARGET%\%%F.staging-%SUFFIX%.sh" || goto :failed
+    "%BASH_EXE%" --noprofile --norc -n "%SCRIPT_DIR%/%%F.staging-%SUFFIX%.sh" || goto :failed
 )
 rem 指纹脚本兼容旧模式，先替换它可避免新版接收器读到旧脚本。
 move /y "%TARGET%\base-fingerprint.staging-%SUFFIX%.sh" "%TARGET%\base-fingerprint.sh" >nul || goto :failed

@@ -52,10 +52,10 @@ async def test_readiness_requires_schema(client: AsyncClient, session: AsyncMock
     assert response.json()["error"]["code"] == "SCHEMA_NOT_READY"
 
 
-async def test_native_only_readiness_requires_retiring_every_legacy_library(
+async def test_native_only_readiness_requires_native_services(
     app: FastAPI, client: AsyncClient, session: AsyncMock,
 ) -> None:
-    """旧库退出检查只在启用纯原生部署时影响就绪。"""
+    """纯原生模式允许保留归档的旧库行，但须启用新服务。"""
     app.state.settings.knowledge_enabled = True
     app.state.settings.knowledge_legacy_enabled = False
     unavailable = await client.get("/api/health/ready")
@@ -63,10 +63,7 @@ async def test_native_only_readiness_requires_retiring_every_legacy_library(
     assert unavailable.json()["error"]["code"] == "KNOWLEDGE_NATIVE_REQUIRED"
 
     app.state.settings.knowledge_native_enabled = True
-    session.scalar.side_effect = [SCHEMA_VERSION, True, SCHEMA_VERSION, False]
-    blocked = await client.get("/api/health/ready")
-    assert blocked.status_code == 503
-    assert blocked.json()["error"]["code"] == "KNOWLEDGE_RETIREMENT_PENDING"
+    session.scalar.return_value = SCHEMA_VERSION
     assert (await client.get("/api/health/ready")).json()["status"] == "ready"
 
 

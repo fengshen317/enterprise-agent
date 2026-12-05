@@ -6,6 +6,7 @@ export const logLevels = ['info', 'warning', 'error'] as const
 export const logDetailKeys = [
   'phase', 'upstream_status', 'upstream_code', 'rule', 'route', 'method',
   'status_code', 'attempt', 'max_attempts', 'channel', 'run_status',
+  'message_state', 'message_type', 'message_count',
 ] as const
 
 export type LogComponent = typeof logComponents[number]

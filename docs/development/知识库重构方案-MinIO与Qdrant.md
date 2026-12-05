@@ -177,7 +177,7 @@ flowchart LR
 
 **生产发布。** 发布包生成 API、Web、知识库 Worker、独立预览转换器四个带提交标签的镜像摘要。部署机启用 `.env.knowledge` 后使用包含该 Compose 覆盖文件的基础指纹。接收器核对四个摘要，停止 Web 和后台写入进程，再停止 API 并备份 PostgreSQL。API 迁移及校验通过后启动后台进程和 Web。数据库仍为原修订时，失败可一起回退四个镜像。数据库已变更时保留恢复材料并阻止重复部署。MinIO、Qdrant 与持久卷在应用发布期间保持运行。首次启用、生产配置和异机恢复另行演练。 [发布工作流](../../.github/workflows/production-release.yml) · [接收器](../../deploy/production/receiver.sh) · [发布演练](../../deploy/tests/release-rehearsal.sh)
 
-**纯原生运行。** 旧库迁完后先通过 `--check-retirement` 检查 PostgreSQL 中有没有仍使用旧引擎或处于试切的库。纯原生配置停止加载旧服务、撤掉旧凭据挂载和管理端口，API 不创建旧引擎客户端，并在就绪检查中复核迁移状态。知识库模型管理页显示当前部署的原生模型、修订和维度。生产接收器通过专用配置指纹确认本次发布模式。 [纯原生部署](../../deploy/README.md#退役-ragflow-后的部署)
+**纯原生运行。** 当前生产切换保留 PostgreSQL 旧库记录及 RAGFlow 原卷，跳过应用内容迁移。纯原生配置撤掉旧凭据、客户端及管理端口，列表、文档、问答和历史引用入口只接受生效的原生库。正式接收器验证新服务后停止旧容器。其他要求逐库迁移的环境可事先运行 `--check-retirement` 检查待处理记录。 [纯原生部署](../../deploy/README.md#首次切换纯原生知识库)
 
 ## 9. 开发顺序与交付物
 
@@ -225,7 +225,7 @@ docker compose --env-file .env --env-file .env.knowledge -f compose.yaml -f comp
 - 仓库基线四份样本均通过原生解析和索引。扫描 PDF 使用真实 Poppler 及 Tesseract 中英语言数据，同一组八题全部首位命中，MRR 1.0。样本为公开固定题集，机房长文档、业务模型和并发仍需单独评测。 [旧基线](知识库检索基线-20261123.json)
 - 复用真实 PostgreSQL、MinIO 和 Qdrant，配合旧引擎及嵌入测试替身，走通影子查询、只读试切、回退和放开写入。独立 LibreOffice 容器走通 DOCX 转 PDF，检查授权后的分段读取、未授权拒绝、原件字节不变。两条链路的机房存量文件仍需专项验收。 [联调测试](../../backend/tests/test_knowledge_integration.py)
 - 本机独立 Compose 项目使用四个发布目标镜像通过启动、Caddy 到 API 就绪检查、MinIO 专用账号初始化、固定向量写入与过滤检索、共享作业卷 Office 转换和 PostgreSQL 备份恢复。恢复库与源库的迁移标记和测试数据一致。真实业务模型、生产接收器切换及 GHCR 匿名拉取由部署环境验收。 [发布演练](../../deploy/tests/release-rehearsal.sh)
-- 同一隔离项目切换到纯原生配置后，成功启动 API、Web、Worker 和预览转换器。退役预检及实际就绪接口均基于 PostgreSQL 库状态。主动插入旧引擎库和试切库时就绪返回 503，标记为迁移完成后恢复就绪，旧后台代理返回 404。四服务启动后再次通过实际 MinIO、Qdrant 传输与 Office 转换探针。 [纯原生编排](../../compose.knowledge-only.yaml)
+- 同一隔离项目切换到纯原生配置后，成功启动 API、Web、Worker 和预览转换器。此次切换启用保留旧记录的就绪策略，普通 API 入口按引擎屏蔽旧库。纯原生编排撤下旧后台端口。 [纯原生编排](../../compose.knowledge-only.yaml)
 - 在纯原生 Compose 上用 Chrome 检查 25 份合成资料。第一页返回 20 条，第二页返回 5 条，按名称搜索会回到第一页，文件类型筛选、文本预览和关闭后还原焦点均正常。桌面浏览器完成受权 PDF 首屏渲染，390 像素视口在全屏面板提供 PDF 阅读入口。桌面核对了版本提交人显示，集成测试验证撤权后版本记录不可访问。
 - 本机 Caddy、API 与 MinIO 使用合成 PDF 做 HTTP 传输抽样。每档串行 20 次，10 并发提交三批共 30 次。验证 `HEAD` 长度、完整 `200`、头尾 `206` 和越界 `416`。P50/P95 如下，单位为毫秒。目标机房仍需用代表性文本和扫描 PDF 实测冷缓存、首屏可见耗时及高峰并发。
 

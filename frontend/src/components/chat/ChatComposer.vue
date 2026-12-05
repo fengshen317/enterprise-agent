@@ -9,6 +9,7 @@ const props = defineProps<{
   contextKey: string
   active: boolean
   loading: boolean
+  sendBlocked?: boolean
   submitting: boolean
   stopping: boolean
   sendMode: SendMode
@@ -147,7 +148,7 @@ function dismissOnEscape(event: KeyboardEvent): void {
 }
 
 function submitDraft(): void {
-  if (!disabled.value && !props.active && !props.stopping && hasDraft.value) emit('send')
+  if (!disabled.value && !props.sendBlocked && !props.active && !props.stopping && hasDraft.value) emit('send')
 }
 
 function keydown(event: KeyboardEvent): void {
@@ -185,7 +186,15 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', positionPanel)
   window.removeEventListener('scroll', positionPanel, true)
 })
-defineExpose({ focus })
+function appendDraft(text: string): boolean {
+  const separator = props.modelValue && !props.modelValue.endsWith('\n') ? '\n' : ''
+  const next = props.modelValue + separator + text
+  if (next.length > LIMIT) return false
+  emit('update:modelValue', next)
+  return true
+}
+
+defineExpose({ focus, appendDraft })
 </script>
 
 <template>
@@ -333,7 +342,7 @@ defineExpose({ focus })
           type="submit"
           class="chat-composer__primary"
           aria-label="发送"
-          :disabled="!hasDraft || disabled || stopping"
+          :disabled="!hasDraft || disabled || stopping || sendBlocked"
         >
           <span v-if="submitting">…</span>
           <span

@@ -1,0 +1,50 @@
+# 明确加入此覆盖文件时启用浏览器试点。执行器的 HTTP 入口只供 API 容器调用。
+services:
+  api:
+    environment:
+      EA_BROWSER_ALLOWED_ORIGIN: ${EA_BROWSER_ALLOWED_ORIGIN:?请填写试点站点的 HTTPS origin}
+      EA_BROWSER_RUNNER_URL: http://browser-runner:8080
+      EA_BROWSER_RUNNER_TOKEN: ${EA_BROWSER_RUNNER_TOKEN:?请配置独立的浏览器运行器令牌}
+      EA_BROWSER_STATE_KEY: ${EA_BROWSER_STATE_KEY:?请配置独立的登录状态加密密钥}
+    networks:
+      - browser_backplane
+
+  browser-runner:
+    build:
+      context: ./browser-runner
+    image: ${EA_BROWSER_RUNNER_IMAGE:-enterprise-agent-browser-runner:local}
+    init: true
+    restart: unless-stopped
+    shm_size: 256m
+    cap_drop:
+      - ALL
+    # 官方 seccomp 按 capability 开启 chroot，Chromium 的用户命名空间沙箱需要该系统调用。
+    cap_add:
+      - SYS_CHROOT
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=${EA_BROWSER_SECCOMP_PROFILE:?请配置匹配 Playwright 版本的 seccomp JSON}
+    environment:
+      BROWSER_ALLOWED_ORIGIN: ${EA_BROWSER_ALLOWED_ORIGIN:?请填写试点站点的 HTTPS origin}
+      BROWSER_RUNNER_TOKEN: ${EA_BROWSER_RUNNER_TOKEN:?请配置独立的浏览器运行器令牌}
+      BROWSER_ACCOUNT_SELECTOR: ${EA_BROWSER_ACCOUNT_SELECTOR:-[data-sequence-account]}
+      BROWSER_LOGIN_PATH: ${EA_BROWSER_LOGIN_PATH:-/api/auth/login}
+      BROWSER_LOGIN_PAGE: ${EA_BROWSER_LOGIN_PAGE:-/login}
+      BROWSER_LOGIN_SUCCESS_PATH: ${EA_BROWSER_LOGIN_SUCCESS_PATH:-}
+      BROWSER_QUERY_POST_PATHS: ${EA_BROWSER_QUERY_POST_PATHS:-}
+      BROWSER_CHROMIUM_SANDBOX: "1"
+      BROWSER_USE_ENABLED: ${EA_BROWSER_USE_ENABLED:-1}
+    networks:
+      browser_backplane: {}
+      browser_egress:
+        gw_priority: 1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+networks:
+  browser_backplane:
+    internal: true
+  browser_egress: {}

@@ -59,6 +59,12 @@ class ClarificationAnswer(BaseModel):
         return self
 
 
+class BrowserTaskClarification(ClarificationRequest):
+    """浏览器连接器创建的询问，任务标识只由服务端绑定。"""
+
+    browser_task_id: UUID
+
+
 class ClarificationView(ClarificationRequest):
     """可从 Run 快照及助手历史消息还原的询问卡片。"""
 
@@ -66,6 +72,7 @@ class ClarificationView(ClarificationRequest):
     status: Literal["pending", "answered", "dismissed"] = "pending"
     selected_options: list[str] = Field(default_factory=list)
     answer_text: str = ""
+    browser_task_id: UUID | None = None
 
 
 class ConversationCreate(BaseModel):

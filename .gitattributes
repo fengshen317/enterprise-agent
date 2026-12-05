@@ -1,1 +1,3 @@
 deploy/ragflow/entrypoint.sh text eol=lf
+deploy/production/*.sh text eol=lf
+deploy/tests/*.sh text eol=lf
