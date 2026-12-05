@@ -18,7 +18,10 @@ services:
     volumes: !override
       - api_home:/home/enterprise-agent
       - postgres_credentials:/run/ea-postgres:ro
+      - knowledge_embedding_config:/run/knowledge-embedding-config
     depends_on: !override
+      knowledge-embedding-config-init:
+        condition: service_completed_successfully
       service-credentials-init:
         condition: service_completed_successfully
         restart: true

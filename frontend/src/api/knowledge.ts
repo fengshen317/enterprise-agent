@@ -1,6 +1,7 @@
 import { ApiError, requestForm, requestJson, scopedApiUrl } from './client'
 
 export type KnowledgeVisibility = 'workspace' | 'private'
+export type DocumentControlKind = 'department' | 'project'
 export const knowledgeBasePageSize = 50
 export interface KnowledgeAccessMember {
   id: string
@@ -24,6 +25,8 @@ export interface KnowledgeBase {
   name: string
   description: string
   visibility: KnowledgeVisibility
+  control_kind?: DocumentControlKind | null
+  control_owner?: string
   can_manage?: boolean
   engine?: 'native' | 'ragflow'
   migration_phase?: 'staging' | 'trial' | 'released' | 'replay' | 'replay_legacy' | null
@@ -32,6 +35,7 @@ export interface KnowledgeBase {
   parser_settings: ParserSettings
   parser_id: string
   embedding_model: string
+  embedding_revision?: string
   document_count: number
   chunk_count: number
   created_at: string
@@ -41,6 +45,8 @@ export interface KnowledgeBaseInput {
   name: string
   description: string
   visibility: KnowledgeVisibility
+  control_kind?: DocumentControlKind
+  control_owner?: string
   parser_settings: ParserSettings
   parser_id: string
   embedding_model: string
@@ -75,12 +81,26 @@ export interface KnowledgeDocument {
 export interface KnowledgeChunkItem {
   content: string
   available: boolean
+  ordinal?: number | null
+  char_count?: number | null
+  positions?: unknown[]
+}
+export interface KnowledgeChunkStrategy {
+  id: string
+  format: string
+  description: string
+  max_chunk_characters: number
+  long_span_overlap_characters: number
+  max_context_characters: number
 }
 export interface KnowledgeChunkPage {
   total: number
   offset: number
   limit: number
   chunks: KnowledgeChunkItem[]
+  version_number?: number | null
+  index_run_id?: string | null
+  strategy?: KnowledgeChunkStrategy | null
 }
 
 export interface DocumentVersionDiff {
@@ -96,6 +116,7 @@ export interface RetrievalTestChunk {
   content: string
   document_id: string
   document_name: string
+  version_number?: number | null
   similarity: number | null
   positions: unknown[]
 }
@@ -125,14 +146,37 @@ function parseDocument(value: unknown): KnowledgeDocument {
   return value as unknown as KnowledgeDocument
 }
 
+function integerAtLeast(value: unknown, minimum: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum
+}
+
+function isChunkStrategy(value: unknown): value is KnowledgeChunkStrategy {
+  return record(value) && typeof value.id === 'string' && typeof value.format === 'string'
+    && typeof value.description === 'string' && integerAtLeast(value.max_chunk_characters, 1)
+    && integerAtLeast(value.long_span_overlap_characters, 0) && integerAtLeast(value.max_context_characters, 0)
+}
+
 function parseChunkPage(value: unknown): KnowledgeChunkPage {
-  if (!record(value) || typeof value.total !== 'number' || typeof value.offset !== 'number' || typeof value.limit !== 'number' || !Array.isArray(value.chunks) || !value.chunks.every(item => record(item) && typeof item.content === 'string' && typeof item.available === 'boolean')) return invalid()
+  if (!record(value) || !integerAtLeast(value.total, 0) || !integerAtLeast(value.offset, 0) || !integerAtLeast(value.limit, 1)
+    || (value.version_number != null && !integerAtLeast(value.version_number, 1))
+    || (value.index_run_id != null && typeof value.index_run_id !== 'string')
+    || (value.strategy != null && !isChunkStrategy(value.strategy))
+    || !Array.isArray(value.chunks) || !value.chunks.every(item => record(item)
+      && typeof item.content === 'string' && typeof item.available === 'boolean'
+      && (item.ordinal == null || integerAtLeast(item.ordinal, 0))
+      && (item.char_count == null || integerAtLeast(item.char_count, 0))
+      && (item.positions === undefined || Array.isArray(item.positions)))) return invalid()
   return value as unknown as KnowledgeChunkPage
 }
 
 function parseRetrieval(value: unknown): RetrievalTestResult {
   if (!record(value) || typeof value.effective_top_k !== 'number' || !Number.isInteger(value.effective_top_k)
-    || value.effective_top_k < 1 || value.effective_top_k > 50 || !Array.isArray(value.chunks) || !value.chunks.every(item => record(item) && typeof item.content === 'string' && typeof item.document_id === 'string' && typeof item.document_name === 'string' && nullableNumber(item.similarity) && Array.isArray(item.positions))) return invalid()
+    || value.effective_top_k < 1 || value.effective_top_k > 50 || !Array.isArray(value.chunks)
+    || !value.chunks.every(item => record(item) && typeof item.content === 'string'
+      && typeof item.document_id === 'string' && typeof item.document_name === 'string'
+      && (item.version_number == null || (typeof item.version_number === 'number'
+        && Number.isSafeInteger(item.version_number) && item.version_number > 0))
+      && nullableNumber(item.similarity) && Array.isArray(item.positions))) return invalid()
   return value as unknown as RetrievalTestResult
 }
 
@@ -328,8 +372,10 @@ export async function readDocumentText(id: string, signal: AbortSignal): Promise
   }
 }
 
-export async function listDocumentChunks(id: string, offset = 0, limit = 20): Promise<KnowledgeChunkPage> {
-  const body = await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/chunks?offset=' + offset + '&limit=' + limit)
+export async function listDocumentChunks(id: string, offset = 0, limit = 20, indexRunId?: string): Promise<KnowledgeChunkPage> {
+  const query = new URLSearchParams({ offset: String(offset), limit: String(limit) })
+  if (indexRunId) query.set('index_run_id', indexRunId)
+  const body = await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/chunks?' + query)
   return parseChunkPage(body)
 }
 

@@ -50,6 +50,18 @@ const router = createRouter({
     { path: '/knowledge', component: KnowledgeListView, meta: { title: '知识库' } },
     { path: '/knowledge/documents/:documentId', name: 'knowledge-document', component: KnowledgeDocumentView, meta: { title: '文档原文' } },
     { path: '/knowledge/:kbId', component: KnowledgeDetailView, meta: { title: '知识库' } },
+    {
+      path: '/document-control', name: 'document-control',
+      component: () => import('./views/documentControl/DocumentControlView.vue'), meta: { title: '文控工作台' },
+    },
+    {
+      path: '/document-control/inbox', name: 'document-control-inbox',
+      component: () => import('./views/documentControl/DocumentControlView.vue'), meta: { title: '我的待办' },
+    },
+    {
+      path: '/document-control/libraries/:kbId', name: 'controlled-library',
+      component: () => import('./views/documentControl/DocumentControlView.vue'), meta: { title: '受控文件库' },
+    },
     { path: '/materials/:materialId?', component: MaterialsView, meta: { title: '我的材料' } },
     { path: '/schedules', component: SchedulesView, meta: { title: '定时任务' } },
     { path: '/channels', component: ChannelDirectoryView, meta: { title: '通讯通道' } },

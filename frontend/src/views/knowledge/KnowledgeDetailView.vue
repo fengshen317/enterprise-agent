@@ -46,7 +46,9 @@ async function loadBase(): Promise<void> {
   loading.value = true; error.value = ''
   try {
     const value = await getKnowledgeBase(kbId.value)
-    if (alive && token === revision) kb.value = value
+    if (!alive || token !== revision) return
+    if (value.control_kind) await router.replace({ name: 'controlled-library', params: { kbId: value.id } })
+    else kb.value = value
   } catch (value) { if (alive && token === revision) error.value = value instanceof Error ? value.message : '无法读取知识库' }
   finally { if (alive && token === revision) loading.value = false }
 }
@@ -55,7 +57,7 @@ async function loadDirectory(): Promise<void> {
   directoryError.value = ''
   try {
     const rows = await listAllKnowledgeBases()
-    if (alive) directory.value = rows
+    if (alive) directory.value = rows.filter(item => !item.control_kind)
   } catch (value) {
     if (alive) directoryError.value = value instanceof Error ? value.message : '无法读取库目录'
   }

@@ -10,6 +10,7 @@ const props = defineProps<{
   initialSection?: 'original' | 'versions'
   openVersionUpload?: boolean
   initialPage?: number
+  embedded?: boolean
 }>()
 const emit = defineEmits<{ close: []; published: [message: string] }>()
 const section = ref(props.initialSection ?? 'original')
@@ -43,6 +44,7 @@ function changeViewport(event: MediaQueryListEvent): void {
 }
 
 async function focusPanel(): Promise<void> {
+  if (props.embedded) return
   await nextTick()
   if (panel.value instanceof HTMLDialogElement && panel.value.showModal && !panel.value.open) panel.value.showModal()
   closeButton.value?.focus({ preventScroll: true })
@@ -50,6 +52,14 @@ async function focusPanel(): Promise<void> {
 
 function goToPage(): void {
   if (Number.isSafeInteger(pageInput.value) && pageInput.value >= 1) page.value = pageInput.value
+}
+
+function closeOnEscape(event: KeyboardEvent): void {
+  // 嵌入在文控对话框中时由外层处理 Escape，以保持关闭与焦点行为一致。
+  if (props.embedded) return
+  event.stopPropagation()
+  event.preventDefault()
+  emit('close')
 }
 
 function viewVersion(version: KnowledgeDocument): void {
@@ -102,9 +112,12 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
     class="document-preview"
     aria-label="原文预览"
     @cancel.prevent="emit('close')"
-    @keydown.esc.stop.prevent="emit('close')"
+    @keydown.esc="closeOnEscape"
   >
-    <header class="document-preview__header">
+    <header
+      v-if="!embedded"
+      class="document-preview__header"
+    >
       <div>
         <h2>{{ section === 'original' ? shown.name : document.name }}</h2>
         <p>
@@ -124,7 +137,10 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
         ×
       </button>
     </header>
-    <div class="document-preview__toolbar">
+    <div
+      v-if="!embedded || (isPdf && !unavailable && !compact)"
+      class="document-preview__toolbar"
+    >
       <nav
         v-if="kb?.engine === 'native'"
         class="document-preview__sections"
@@ -145,7 +161,7 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
           版本记录
         </button>
       </nav>
-      <span v-else>原文</span>
+      <span v-else-if="!embedded">原文</span>
       <form
         v-if="section === 'original' && isPdf && !unavailable && !compact"
         class="document-preview__pages"

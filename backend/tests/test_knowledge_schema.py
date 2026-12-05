@@ -1,5 +1,9 @@
 """知识库解析配置映射的纯单元验证。"""
 
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from app.schemas.knowledge import (
@@ -9,6 +13,21 @@ from app.schemas.knowledge import (
     KnowledgeBaseInput,
     ParserSettings,
 )
+
+
+def test_worker_import_resolves_document_owner_foreign_key() -> None:
+    """独立进程没有加载 API 路由，也必须能解析文档上传者外键。"""
+    script = (
+        "import app.cli.knowledge_worker\n"
+        "from app.models.knowledge import KnowledgeDocument\n"
+        "field = KnowledgeDocument.__table__.c.uploaded_by_user_id\n"
+        "assert next(iter(field.foreign_keys)).column.table.name == 'users'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_default_settings_merge_preserves_other_components() -> None:

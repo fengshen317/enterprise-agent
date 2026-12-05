@@ -18,6 +18,7 @@ const conversationOpen = computed(() => route.name === 'chat' && Boolean(route.p
 const links = [
   { path: '/chat', title: '问答', icon: 'chat' },
   { path: '/knowledge', title: '知识库', icon: 'knowledge' },
+  { path: '/document-control', title: '文控工作台', icon: 'documentControl' },
   { path: '/materials', title: '我的材料', icon: 'materials' },
   { path: '/schedules', title: '定时任务', icon: 'schedules' },
   { path: '/capabilities', title: '能力中心', icon: 'capabilities' },

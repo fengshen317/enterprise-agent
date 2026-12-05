@@ -10,6 +10,7 @@ import httpx
 
 from app.core.config import Settings
 from app.core.errors import ApplicationError
+from app.services.embedding_profiles import EmbeddingConnection
 
 VECTOR_BATCH_SIZE = 32
 
@@ -34,21 +35,22 @@ class KnowledgeVectors:
         """释放向量服务和模型服务连接。"""
         await self.http.aclose()
 
-    def collection(self, model: str, revision: str) -> str:
+    def collection(self, model: str, revision: str, *, dimensions: int | None = None) -> str:
         """隔离不同模型、修订号和维度的向量空间。"""
         fingerprint = hashlib.sha256(
-            f"{model}|{revision}|{self.settings.knowledge_embedding_dimensions}|cosine".encode()
+            f"{model}|{revision}|{dimensions or self.settings.knowledge_embedding_dimensions}|cosine".encode()
         ).hexdigest()[:24]
         return f"sequence_knowledge_{fingerprint}"
 
     async def _request(
-        self, method: str, path: str, *, body: dict[str, Any] | None = None, embedding: bool = False
+        self, method: str, path: str, *, body: dict[str, Any] | None = None,
+        embedding: EmbeddingConnection | None = None,
     ) -> httpx.Response:
         """区分服务故障，并避免上游返回的敏感内容进入业务日志。"""
         settings = self.settings
-        if embedding:
-            url = f"{settings.knowledge_embedding_url.rstrip('/')}/embeddings"
-            key = settings.knowledge_embedding_key.get_secret_value()
+        if embedding is not None:
+            url = f"{embedding.url.rstrip('/')}/embeddings"
+            key = embedding.api_key.get_secret_value()
             headers = {"Authorization": f"Bearer {key}"} if key else {}
             code, label = "KNOWLEDGE_EMBEDDING_UNAVAILABLE", "嵌入模型"
         else:
@@ -65,16 +67,27 @@ class KnowledgeVectors:
         except (httpx.HTTPError, ValueError) as exc:
             raise ApplicationError(code, f"{label}暂时不可用", 502) from exc
 
-    async def embed(self, model: str, texts: list[str]) -> list[list[float]]:
+    async def embed(self, connection: EmbeddingConnection | str, texts: list[str]) -> list[list[float]]:
         """验证嵌入接口的顺序、维度和数值，防止错位写入索引。"""
-        response = await self._request("POST", "", body={"model": model, "input": texts}, embedding=True)
+        if isinstance(connection, str):
+            # 旧部署接收器的启动探针使用部署直连，业务检索传入按库绑定的档案。
+            connection = EmbeddingConnection(
+                self.settings.knowledge_embedding_url,
+                connection,
+                self.settings.knowledge_embedding_revision,
+                self.settings.knowledge_embedding_dimensions,
+                self.settings.knowledge_embedding_key,
+            )
+        response = await self._request(
+            "POST", "", body={"model": connection.model, "input": texts}, embedding=connection,
+        )
         try:
             items = sorted(response.json()["data"], key=lambda item: item["index"])
             if [item["index"] for item in items] != list(range(len(texts))):
                 raise ValueError("embedding indices")
             vectors = [[float(value) for value in item["embedding"]] for item in items]
             if any(
-                len(vector) != self.settings.knowledge_embedding_dimensions
+                len(vector) != connection.dimensions
                 or not all(math.isfinite(value) for value in vector)
                 or not any(vector)
                 for vector in vectors
@@ -84,13 +97,13 @@ class KnowledgeVectors:
         except (ValueError, TypeError, KeyError, OverflowError) as exc:
             raise ApplicationError("KNOWLEDGE_EMBEDDING_INVALID", "嵌入模型返回的向量不符合配置", 502) from exc
 
-    async def ensure_collection(self, collection: str) -> None:
+    async def ensure_collection(self, collection: str, *, dimensions: int | None = None) -> None:
         """按需初始化 Cosine 索引，允许多个处理进程同时启动。"""
         path = f"/collections/{collection}"
         if (await self._request("GET", path)).status_code != 404:
             return
         try:
-            vectors = {"size": self.settings.knowledge_embedding_dimensions, "distance": "Cosine"}
+            vectors = {"size": dimensions or self.settings.knowledge_embedding_dimensions, "distance": "Cosine"}
             await self._request("PUT", path, body={"vectors": vectors})
         except ApplicationError:
             if (await self._request("GET", path)).status_code == 404:

@@ -34,15 +34,16 @@ def model_service(request: Request) -> RagflowModelService | None:
     return result
 
 
-def deployed_models(request: Request, status: EmbeddingStatus) -> EmbeddingStatus:
+async def deployed_models(request: Request, status: EmbeddingStatus) -> EmbeddingStatus:
     """补充管理员可读的原生配置和旧引擎开关。"""
     settings = request.app.state.settings
     status.legacy_enabled = settings.knowledge_legacy_enabled
     if settings.knowledge_enabled and settings.knowledge_native_enabled:
+        active = (await request.app.state.embedding_profiles.view()).active
         status.native_model = NativeEmbedding(
-            name=settings.knowledge_embedding_model,
-            revision=settings.knowledge_embedding_revision,
-            dimensions=settings.knowledge_embedding_dimensions,
+            name=active.model,
+            revision=active.revision,
+            dimensions=active.dimensions,
         )
     return status
 
@@ -55,7 +56,7 @@ async def get_embedding_status(
     response.headers["Cache-Control"] = "no-store"
     service = model_service(request)
     status = await service.status() if service is not None else EmbeddingStatus(state="not_connected")
-    return deployed_models(request, status)
+    return await deployed_models(request, status)
 
 
 @router.post("", response_model=EmbeddingStatus)
@@ -67,7 +68,7 @@ async def configure_embedding(
     service = model_service(request)
     if service is None:
         raise ApplicationError("RAGFLOW_NOT_CONFIGURED", "RAGFlow 服务账号尚未就绪", 503)
-    return deployed_models(request, await service.configure(body))
+    return await deployed_models(request, await service.configure(body))
 
 
 @router.get("/text", response_model=TextModelStatus)

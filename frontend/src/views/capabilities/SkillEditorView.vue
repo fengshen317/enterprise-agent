@@ -60,7 +60,7 @@ async function load(): Promise<void> {
       listTools(),
       listKnowledgeBases().catch(() => [] as KnowledgeBase[]),
     ])
-    tools.value = toolList; knowledgeBases.value = kbList
+    tools.value = toolList; knowledgeBases.value = kbList.filter(item => !item.control_kind)
     if (skillId.value) {
       populate(await getSkill(skillId.value))
       versions.value = await listSkillVersions(skillId.value)

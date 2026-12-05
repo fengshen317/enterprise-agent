@@ -1,0 +1,155 @@
+import { ApiError, requestJson } from './client'
+
+export const revisionLabels = {
+  draft: '草稿',
+  review: '待审批',
+  returned: '已退回',
+  approved: '待发布',
+  released: '现行',
+  superseded: '历史版',
+} as const
+
+export type RevisionStatus = keyof typeof revisionLabels
+
+export interface ControlledRevision {
+  document_id: string
+  status: RevisionStatus
+  reviewer_id: string | null
+  reviewer_name: string | null
+  comment: string | null
+  expected_current_id: string | null
+}
+
+export interface ControlMember {
+  user_id: string
+  display_name: string
+}
+
+export interface ControlIssue {
+  id: string
+  document_id: string
+  recipients: (ControlMember & { acknowledged_at: string | null })[]
+}
+
+export interface LibraryWorkflow {
+  revisions: ControlledRevision[]
+  members: ControlMember[]
+  issues: ControlIssue[]
+}
+
+interface InboxDocument {
+  document_id: string
+  kb_id: string
+  name: string
+  version_number: number
+}
+
+export interface ReviewTask extends InboxDocument {
+  expected_current_id: string | null
+}
+
+export interface ReceiptTask extends InboxDocument {
+  issue_id: string
+  acknowledged_at: string | null
+}
+
+export interface ControlInbox {
+  reviews: ReviewTask[]
+  receipts: ReceiptTask[]
+}
+
+export interface ControlledAnswer {
+  answer: string
+  mode: 'generated' | 'extractive' | 'no_evidence'
+  sources: {
+    document_id: string
+    document_name: string
+    version_number: number
+    positions: unknown[]
+    content: string
+  }[]
+}
+
+const basePath = '/api/document-control'
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+function nullableText(value: unknown): boolean {
+  return value == null || typeof value === 'string'
+}
+
+function isMember(value: unknown): value is ControlMember {
+  return record(value) && typeof value.user_id === 'string' && typeof value.display_name === 'string'
+}
+
+function isRevision(value: unknown): value is ControlledRevision {
+  return record(value) && typeof value.document_id === 'string' && typeof value.status === 'string'
+    && Object.hasOwn(revisionLabels, value.status) && nullableText(value.reviewer_id)
+    && nullableText(value.reviewer_name) && nullableText(value.comment) && nullableText(value.expected_current_id)
+}
+
+function isIssue(value: unknown): value is ControlIssue {
+  return record(value) && typeof value.id === 'string' && typeof value.document_id === 'string'
+    && Array.isArray(value.recipients) && value.recipients.every((entry: unknown) =>
+      record(entry) && nullableText(entry.acknowledged_at) && isMember(entry))
+}
+
+function isInboxDocument(value: Record<string, unknown>): boolean {
+  return typeof value.document_id === 'string' && typeof value.kb_id === 'string'
+    && typeof value.name === 'string' && typeof value.version_number === 'number'
+}
+
+function invalid(): never {
+  throw new ApiError('文控接口返回格式不正确', 502)
+}
+
+export async function getLibraryWorkflow(id: string): Promise<LibraryWorkflow> {
+  const body = await requestJson(`${basePath}/libraries/${encodeURIComponent(id)}/workflow`)
+  if (!record(body) || !Array.isArray(body.revisions) || !body.revisions.every(isRevision)
+    || !Array.isArray(body.members) || !body.members.every(isMember)
+    || !Array.isArray(body.issues) || !body.issues.every(isIssue)) return invalid()
+  return { revisions: body.revisions, members: body.members, issues: body.issues }
+}
+
+export async function getControlInbox(): Promise<ControlInbox> {
+  const body = await requestJson(`${basePath}/inbox`)
+  if (!record(body) || !Array.isArray(body.reviews) || !Array.isArray(body.receipts)
+    || !body.reviews.every((entry: unknown) => record(entry) && isInboxDocument(entry) && nullableText(entry.expected_current_id))
+    || !body.receipts.every((entry: unknown) => record(entry) && isInboxDocument(entry)
+      && typeof entry.issue_id === 'string' && nullableText(entry.acknowledged_at))) return invalid()
+  return { reviews: body.reviews, receipts: body.receipts }
+}
+
+export async function askControlledLibrary(id: string, question: string): Promise<ControlledAnswer> {
+  const body = await requestJson(`${basePath}/libraries/${encodeURIComponent(id)}/ask`, {
+    method: 'POST', body: JSON.stringify({ question }),
+  }, 90_000)
+  if (!record(body) || typeof body.answer !== 'string' || !Array.isArray(body.sources)
+    || (body.mode !== 'generated' && body.mode !== 'extractive' && body.mode !== 'no_evidence')
+    || !body.sources.every((entry: unknown) => record(entry) && typeof entry.document_id === 'string'
+      && typeof entry.document_name === 'string' && typeof entry.version_number === 'number'
+      && Array.isArray(entry.positions) && typeof entry.content === 'string')) return invalid()
+  return { answer: body.answer, mode: body.mode, sources: body.sources }
+}
+
+async function write(path: string, body: object): Promise<void> {
+  await requestJson(basePath + path, { method: 'POST', body: JSON.stringify(body) })
+}
+
+export function submitControlledVersion(id: string, reviewerId: string): Promise<void> {
+  return write(`/documents/${encodeURIComponent(id)}/submit`, { reviewer_id: reviewerId })
+}
+
+export function decideControlledVersion(id: string, decision: 'approve' | 'return', comment: string): Promise<void> {
+  return write(`/documents/${encodeURIComponent(id)}/decide`, { decision, comment })
+}
+
+export function releaseControlledVersion(id: string, recipientIds: string[]): Promise<void> {
+  return write(`/documents/${encodeURIComponent(id)}/release`, { recipient_ids: recipientIds })
+}
+
+export function acknowledgeControlIssue(id: string): Promise<void> {
+  return write(`/issues/${encodeURIComponent(id)}/acknowledge`, {})
+}

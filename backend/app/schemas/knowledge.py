@@ -196,6 +196,8 @@ class KnowledgeBaseInput(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     description: str = Field(default="", max_length=2000)
     visibility: Literal["workspace", "private"] = "workspace"
+    control_kind: Literal["department", "project"] | None = None
+    control_owner: str = Field(default="", max_length=100)
     parser_settings: ParserSettings = Field(default_factory=ParserSettings)
     parser_id: str = Field(default="", max_length=64)
     embedding_model: str = Field(default="", max_length=200)
@@ -243,12 +245,15 @@ class KnowledgeBaseView(BaseModel):
     migration_phase: str | None = None
     description: str
     visibility: str
+    control_kind: str | None = None
+    control_owner: str = ""
     status: str
     error_code: str | None
     can_manage: bool = False
     parser_settings: ParserSettings
     parser_id: str
     embedding_model: str
+    embedding_revision: str = ""
     document_count: int = 0
     chunk_count: int = 0
     created_at: datetime
@@ -375,6 +380,20 @@ class KnowledgeChunkItem(BaseModel):
 
     content: str
     available: bool = True
+    ordinal: int | None = None
+    char_count: int | None = None
+    positions: list[object] = Field(default_factory=list)
+
+
+class KnowledgeChunkStrategy(BaseModel):
+    """供文件详情展示当前原生解析器的分块规则。"""
+
+    id: str
+    format: str
+    description: str
+    max_chunk_characters: int
+    long_span_overlap_characters: int
+    max_context_characters: int
 
 
 class KnowledgeChunkPage(BaseModel):
@@ -384,6 +403,9 @@ class KnowledgeChunkPage(BaseModel):
     offset: int
     limit: int
     chunks: list[KnowledgeChunkItem]
+    version_number: int | None = None
+    index_run_id: UUID | None = None
+    strategy: KnowledgeChunkStrategy | None = None
 
 
 class RetrievalTestInput(BaseModel):
@@ -401,6 +423,7 @@ class RetrievalTestChunk(BaseModel):
     content: str
     document_id: UUID
     document_name: str
+    version_number: int | None = None
     similarity: float | None = None
     positions: list[Any] = Field(default_factory=list)
 

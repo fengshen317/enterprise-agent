@@ -120,6 +120,22 @@ describe('知识库接口', () => {
     expect(String(fetcher.mock.calls[2]?.[0])).toContain('/knowledge-bases/kb-1/reparse-documents')
   })
 
+  it('分块分页保留索引批次和版本元数据，允许旧数据缺少块位置与字符数', async () => {
+    const page = {
+      total: 21, offset: 20, limit: 20, version_number: 3, index_run_id: 'run-1',
+      strategy: {
+        id: 'paragraph-v1', format: 'markdown', description: '按段落分块',
+        max_chunk_characters: 1500, long_span_overlap_characters: 120, max_context_characters: 300,
+      },
+      chunks: [{ content: '旧块', available: true, ordinal: null, char_count: null }],
+    }
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(page), { status: 200 }))
+    vi.stubGlobal('fetch', fetcher)
+
+    await expect(listDocumentChunks('doc-1', 20, 20, 'run-1')).resolves.toEqual(page)
+    expect(String(fetcher.mock.calls[0]?.[0])).toContain('/knowledge-documents/doc-1/chunks?offset=20&limit=20&index_run_id=run-1')
+  })
+
   it('原文件 URL 携带当前空间参数', () => {
     setSecurityContext('csrf', 'w1')
     expect(documentFileUrl('doc-1')).toContain('/knowledge-documents/doc-1/file?workspace_id=w1')

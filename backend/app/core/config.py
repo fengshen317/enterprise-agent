@@ -110,6 +110,9 @@ class Settings(BaseSettings):
     knowledge_max_calls_per_run: int = Field(default=8, ge=1, le=100)
     knowledge_max_file_bytes: int = Field(default=20_000_000, ge=1_000_000, le=100_000_000)
     knowledge_native_enabled: bool = False
+    document_control_model_url: str = ""
+    document_control_model: str = ""
+    document_control_model_key: SecretStr = SecretStr("")
     knowledge_worker_enabled: bool = False
     knowledge_preview_spool: Path | None = None
     knowledge_s3_url: str = ""
@@ -121,6 +124,7 @@ class Settings(BaseSettings):
     knowledge_qdrant_key: SecretStr = SecretStr("")
     knowledge_embedding_url: str = ""
     knowledge_embedding_key: SecretStr = SecretStr("")
+    knowledge_embedding_config_key_file: Path = Path.home() / ".enterprise-agent" / "knowledge-embedding.key"
     knowledge_embedding_model: str = ""
     knowledge_embedding_revision: str = "1"
     knowledge_embedding_dimensions: int = Field(default=1024, ge=1, le=65536)

@@ -543,12 +543,97 @@ async def test_native_document_lifecycle(knowledge_app: tuple[FastAPI, AsyncClie
             assert restricted_id not in {chunk["document_id"] for chunk in hidden.json()["chunks"]}
             if spool := os.getenv("KNOWLEDGE_TEST_PREVIEW_SPOOL"):
                 await verify_office_preview(client, reader, native, str(kb["id"]), owner.user_id, Path(spool))
+        await verify_controlled_lifecycle(app, client, native, slug)
         if real_embedding:
             await evaluate_native_baseline(client, native)
     finally:
         await qdrant.aclose()
         await native.aclose()
         admin.close()
+
+
+async def verify_controlled_lifecycle(app: FastAPI, admin: AsyncClient, native: NativeKnowledge, slug: str) -> None:
+    """覆盖受控初版发布、换版及拒绝旧路由绕过审批。"""
+    base = await admin.post("/api/knowledge-bases", json={
+        "name": "质量试点", "visibility": "workspace", "control_kind": "department", "control_owner": "质量部",
+    })
+    assert base.status_code == 201, base.text
+    base_id = base.json()["id"]
+    prefix = "/api/document-control"
+    ask_url = f"{prefix}/libraries/{base_id}/ask"
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as reviewer,
+        AsyncClient(transport=transport, base_url="http://test") as reader,
+    ):
+        approver = await add_identity(app, reviewer, workspace=slug)
+        employee = await add_identity(app, reader, workspace=slug)
+        recipients = {"recipient_ids": [str(employee.user_id)]}
+        first = await upload_document(admin, base_id, "control.txt", b"QC-LEASE-018 retain 24 hours")
+        first_file = f"/api/knowledge-documents/{first['id']}"
+        first_flow = f"{prefix}/documents/{first['id']}"
+        assert first["is_current"] is False
+        assert (await reader.get(f"{first_file}/file")).status_code == 404
+        assert (await reader.get(f"{first_file}/chunks")).status_code == 404
+        ready_to_build = (await admin.get(f"{first_file}/chunks")).json()
+        assert ready_to_build["chunks"] == [] and ready_to_build["index_run_id"] is None
+        assert ready_to_build["strategy"]["format"] == "txt"
+        assert await native.process_next()
+        inspected = (await admin.get(f"{first_file}/chunks", params={"limit": 1})).json()
+        assert inspected["version_number"] == 1 and inspected["index_run_id"]
+        chunk = inspected["chunks"][0]
+        assert chunk["content"] == "QC-LEASE-018 retain 24 hours" and chunk["char_count"] == len(chunk["content"])
+        assert chunk["ordinal"] == 0 and chunk["positions"][0]["line_start"] == 1
+        assert inspected["strategy"]["max_chunk_characters"] == 512
+        assert inspected["strategy"]["long_span_overlap_characters"] == 64
+        assert (await admin.get(f"{first_file}/chunks", params={"index_run_id": uuid4()})).status_code == 409
+        assert (await admin.get(first_file)).json()["published_at"] is None
+        assert (await reader.post(ask_url, json={"question": "QC-LEASE-018"})).json()["mode"] == "no_evidence"
+        assert (await admin.post(
+            f"{first_file}/activate-version", json={"expected_current_id": first["id"]},
+        )).status_code == 409
+        assert (await admin.post(f"{first_flow}/release", json=recipients)).status_code == 409
+        assigned = await admin.post(f"{first_flow}/submit", json={"reviewer_id": str(approver.user_id)})
+        assert assigned.status_code == 204, assigned.text
+        assert (await reviewer.get(f"{first_file}/file")).content == b"QC-LEASE-018 retain 24 hours"
+        assert (await reader.post(f"{first_flow}/decide", json={"decision": "approve"})).status_code == 404
+        approved = await reviewer.post(f"{first_flow}/decide", json={"decision": "approve"})
+        assert approved.status_code == 204, approved.text
+        assert (await reader.get(f"{first_file}/file")).status_code == 404
+        released = await admin.post(f"{first_flow}/release", json=recipients)
+        assert released.status_code == 204, released.text
+        result = (await reader.post(ask_url, json={"question": "QC-LEASE-018"})).json()
+        assert result["sources"][0]["document_id"] == first["id"]
+
+        uploaded = await admin.post(
+            f"{first_file}/versions", data={"change_summary": "延长留样时间"},
+            files={"file": ("control.txt", b"QC-LEASE-018 retain 48 hours", "text/plain")},
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        second_id = uploaded.json()["id"]
+        second_file = f"/api/knowledge-documents/{second_id}"
+        second_flow = f"{prefix}/documents/{second_id}"
+        assert await native.process_next()
+        assert (await admin.post(
+            f"{second_flow}/submit", json={"reviewer_id": str(approver.user_id)},
+        )).status_code == 204
+        diff = await reviewer.get(f"{second_file}/version-diff", params={"against": first["id"]})
+        assert diff.status_code == 200 and "+QC-LEASE-018 retain 48 hours" in diff.json()["lines"]
+        assert (await reviewer.post(f"{second_flow}/decide", json={"decision": "approve"})).status_code == 204
+        old = (await reader.post(ask_url, json={"question": "QC-LEASE-018"})).json()
+        assert old["sources"][0]["document_id"] == first["id"]
+        assert (await admin.post(f"{second_flow}/release", json=recipients)).status_code == 204
+        assert (await reader.get(f"{first_file}/file", headers={"Range": "bytes=0-9"})).status_code == 404
+        assert (await reader.get(f"{first_file}/chunks")).status_code == 404
+        latest = (await reader.post(ask_url, json={"question": "QC-LEASE-018"})).json()
+        assert [source["document_id"] for source in latest["sources"]] == [second_id]
+        receipts = (await reader.get(f"{prefix}/inbox")).json()["receipts"]
+        issue = next(item["issue_id"] for item in receipts if item["document_id"] == second_id)
+        ack_url = f"{prefix}/issues/{issue}/acknowledge"
+        assert (await reader.post(ack_url, json={})).status_code == 204
+        assert (await reader.post(ack_url, json={})).status_code == 204
+        receipts = (await reader.get(f"{prefix}/inbox")).json()["receipts"]
+        assert next(item for item in receipts if item["issue_id"] == issue)["acknowledged_at"]
 
 
 async def verify_office_preview(

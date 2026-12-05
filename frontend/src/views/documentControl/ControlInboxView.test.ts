@@ -1,0 +1,173 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, expect, it, vi } from 'vitest'
+import { ApiError } from '../../api/client'
+import * as control from '../../api/documentControl'
+import * as knowledge from '../../api/knowledge'
+import ControlInboxView from './ControlInboxView.vue'
+import ControlVersion from './ControlVersion.vue'
+
+vi.mock('../../api/documentControl', async importOriginal => ({
+  ...await importOriginal<typeof control>(),
+  getControlInbox: vi.fn(),
+  decideControlledVersion: vi.fn(),
+  acknowledgeControlIssue: vi.fn(),
+}))
+vi.mock('../../api/knowledge', async importOriginal => ({
+  ...await importOriginal<typeof knowledge>(),
+  getKnowledgeDocument: vi.fn(),
+  listDocumentVersions: vi.fn(),
+  getDocumentVersionDiff: vi.fn(),
+  listDocumentChunks: vi.fn(),
+}))
+
+const revision: knowledge.KnowledgeDocument = {
+  id: 'v3', kb_id: 'quality', version_number: 3, name: '来料验收.md', mime: 'text/markdown', size: 512,
+  sha256: '', status: 'ready', error_code: null, error_message: null, progress: 1, chunk_count: 2, token_count: 180,
+  created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z', change_summary: '更改留存时限',
+}
+const strategy: knowledge.KnowledgeChunkStrategy = {
+  id: 'paragraph-v1', format: 'markdown', description: '按段落分块。',
+  max_chunk_characters: 1500, long_span_overlap_characters: 120, max_context_characters: 300,
+}
+
+beforeEach(() => {
+  vi.resetAllMocks()
+  vi.mocked(knowledge.getKnowledgeDocument).mockResolvedValue(revision)
+  vi.mocked(knowledge.listDocumentVersions).mockResolvedValue([revision, { ...revision, id: 'v2', version_number: 2, is_current: true }])
+  vi.mocked(knowledge.getDocumentVersionDiff).mockResolvedValue({ lines: ['-待复核', '+当天复核'], truncated: false })
+})
+
+it('审核对比使用送审时冻结的基线，批准不触发发布', async () => {
+  vi.mocked(control.getControlInbox).mockResolvedValueOnce({
+    reviews: [{ document_id: 'v3', kb_id: 'quality', version_number: 3, name: revision.name, expected_current_id: 'v1' }], receipts: [],
+  }).mockResolvedValueOnce({ reviews: [], receipts: [] })
+  const view = mount(ControlInboxView)
+  await flushPromises()
+  await view.findAll('button').find(button => button.text() === '打开审批')!.trigger('click')
+  await flushPromises()
+  expect(knowledge.getDocumentVersionDiff).toHaveBeenCalledWith('v3', 'v1')
+  expect(view.text()).toContain('+当天复核')
+  expect(view.text()).not.toContain('发布并发放')
+  await view.findAll('button').find(button => button.text() === '批准待发布')!.trigger('click')
+  await flushPromises()
+  expect(control.decideControlledVersion).toHaveBeenCalledWith('v3', 'approve', '')
+  expect(view.text()).toContain('等待文控管理员发布')
+  view.unmount()
+})
+
+it('打开收文只读原文，确认操作才写入签收', async () => {
+  const receipt = { issue_id: 'issue-3', document_id: 'v3', kb_id: 'quality', version_number: 3, name: revision.name }
+  vi.mocked(control.getControlInbox).mockResolvedValueOnce({ reviews: [], receipts: [{ ...receipt, acknowledged_at: null }] })
+    .mockResolvedValueOnce({ reviews: [], receipts: [{ ...receipt, acknowledged_at: '2026-12-01T00:00:00Z' }] })
+  vi.mocked(knowledge.getKnowledgeDocument).mockResolvedValue({ ...revision, is_current: true })
+  const view = mount(ControlInboxView, { global: { stubs: { DocumentPreview: true } } })
+  await flushPromises()
+  await view.findAll('button').find(button => button.text() === '查看并签收')!.trigger('click')
+  await flushPromises()
+  expect(knowledge.getKnowledgeDocument).toHaveBeenCalledWith('v3')
+  expect(control.acknowledgeControlIssue).not.toHaveBeenCalled()
+  await view.findAll('button').find(button => button.text() === '确认签收')!.trigger('click')
+  await flushPromises()
+  expect(control.acknowledgeControlIssue).toHaveBeenCalledExactlyOnceWith('issue-3')
+  expect(view.text()).toContain('签收于')
+  view.unmount()
+})
+
+it('详情中的草稿解析完毕后可直接送审', async () => {
+  vi.useFakeTimers()
+  vi.mocked(knowledge.getKnowledgeDocument).mockResolvedValueOnce({ ...revision, status: 'parsing' }).mockResolvedValueOnce(revision)
+  const view = mount(ControlVersion, {
+    props: {
+      documentId: 'v3', canManage: true,
+      workflow: {
+        revisions: [{ document_id: 'v3', status: 'draft', reviewer_id: null, reviewer_name: null, comment: '', expected_current_id: null }],
+        members: [{ user_id: 'owner', display_name: '文控员' }, { user_id: 'reviewer', display_name: '审核人' }],
+        issues: [],
+      },
+    },
+    global: { stubs: { DocumentPreview: true } },
+  })
+  try {
+    await flushPromises()
+    expect(view.text()).not.toContain('指定审批人')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(view.text()).toContain('指定审批人')
+    expect(knowledge.getKnowledgeDocument).toHaveBeenCalledTimes(2)
+  } finally {
+    view.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('分块用选中版本读取，并在切换版本时忽略仍在加载的旧批次', async () => {
+  let resolveOldPage!: (page: knowledge.KnowledgeChunkPage) => void
+  vi.mocked(knowledge.listDocumentChunks)
+    .mockReturnValueOnce(new Promise(resolve => { resolveOldPage = resolve }))
+    .mockResolvedValueOnce({ total: 0, offset: 0, limit: 20, version_number: 2, index_run_id: null, strategy, chunks: [] })
+
+  const view = mount(ControlVersion, {
+    props: { documentId: 'v3', canManage: true },
+    global: { stubs: { DocumentPreview: true } },
+  })
+  await flushPromises()
+  expect(knowledge.listDocumentChunks).not.toHaveBeenCalled()
+  const openChunks = () => view.findAll('button').find(button => button.text() === '查看分块明细')!.trigger('click')
+  await openChunks()
+  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(1, 'v3', 0, 20, undefined)
+  await view.get('select').setValue('v2')
+  expect(view.find('[aria-label="分块明细"]').exists()).toBe(false)
+  await openChunks()
+  resolveOldPage({ total: 1, offset: 0, limit: 20, chunks: [{ content: '旧版块正文', available: true }] })
+  await flushPromises()
+
+  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(2, 'v2', 0, 20, undefined)
+  const panel = view.get('[aria-label="分块明细"]')
+  expect(panel.text()).toContain('V2')
+  expect(panel.text()).toContain('此版本暂无已索引的分块')
+  expect(panel.text()).toContain('单块上限1500 字符')
+  expect(panel.text()).not.toContain('旧版块正文')
+  view.unmount()
+})
+
+it('分块展示原文、位置和字符数，翻页遇到索引更新后可刷新回第一页', async () => {
+  vi.mocked(knowledge.listDocumentChunks)
+    .mockResolvedValueOnce({
+      total: 21, offset: 0, limit: 20, version_number: 3, index_run_id: 'batch-1', strategy,
+      chunks: [{
+        content: '验收记录', available: true, ordinal: 0, char_count: 4,
+        positions: [{ kind: 'pdf', page: 2 }, { paragraph_start: 5, paragraph_end: 6 }],
+      }],
+    })
+    .mockResolvedValueOnce({ total: 21, offset: 20, limit: 20, index_run_id: 'batch-1', chunks: [] })
+    .mockRejectedValueOnce(new ApiError('批次冲突', 409))
+    .mockResolvedValueOnce({
+      total: 1, offset: 0, limit: 20, index_run_id: 'batch-2',
+      chunks: [{ content: '新批次正文', available: true }],
+    })
+
+  const view = mount(ControlVersion, {
+    props: { documentId: 'v3', canManage: true },
+    global: { stubs: { DocumentPreview: true } },
+  })
+  const click = (label: string) => view.findAll('button').find(button => button.text() === label)!.trigger('click')
+  await flushPromises()
+  await click('查看分块明细')
+  await flushPromises()
+  const panel = view.get('[aria-label="分块明细"]')
+  expect(panel.text()).toContain('第 1 块')
+  expect(panel.text()).toContain('第 2 页 · 第 5–6 段')
+  expect(panel.text()).toContain('4 字符')
+  expect(panel.text()).toContain('验收记录')
+  await click('下一页')
+  await flushPromises()
+  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(2, 'v3', 20, 20, 'batch-1')
+  await click('上一页')
+  await flushPromises()
+  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(3, 'v3', 0, 20, 'batch-1')
+  expect(panel.get('[role="alert"]').text()).toContain('分块索引批次已变化')
+  await click('刷新并返回第一页')
+  await flushPromises()
+  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(4, 'v3', 0, 20, undefined)
+  expect(panel.text()).toContain('新批次正文')
+  view.unmount()
+})

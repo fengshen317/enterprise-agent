@@ -21,10 +21,13 @@ from app.api.browser import router as browser_router
 from app.api.channels import router as channel_router
 from app.api.chat import router as chat_router
 from app.api.connectors import router as connector_router
+from app.api.document_control import router as document_control_router
+from app.api.document_control_qa import router as document_control_qa_router
 from app.api.enterprise_channels import router as enterprise_channel_router
 from app.api.health import router
 from app.api.initial_setup import router as initial_setup_router
 from app.api.knowledge import router as knowledge_router
+from app.api.knowledge_embeddings import router as knowledge_embeddings_router
 from app.api.materials import router as material_router
 from app.api.personal_models import router as personal_models_router
 from app.api.ragflow_admin import router as ragflow_admin_router
@@ -57,6 +60,7 @@ from app.services.auth import AuthService
 from app.services.browser_read import BrowserReadService
 from app.services.chat_runtime import ChatRuntime
 from app.services.config_service import ConfigService
+from app.services.embedding_profiles import EmbeddingProfiles
 from app.services.initial_setup import InitialSetupService
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_native import NativeKnowledge
@@ -122,6 +126,7 @@ def create_app(
         except Exception:
             logger.warning("config_load_failed", extra={"reason": "DB 不可用或表未创建"})
         app.state.config_service = config_service
+        app.state.embedding_profiles = EmbeddingProfiles(database.session_factory, config)
         ragflow_settings = config
         use_generated_key = (
             ragflow_client is None
@@ -234,8 +239,6 @@ def create_app(
                 await ilink.aclose()
                 if ragflow is not None:
                     await ragflow.aclose()
-                elif knowledge_service is not None:
-                    await knowledge_service.client.aclose()
                 if knowledge_worker is not None:
                     knowledge_worker.cancel()
                     await asyncio.gather(knowledge_worker, return_exceptions=True)
@@ -325,6 +328,9 @@ def create_app(
     app.include_router(channel_router)
     app.include_router(enterprise_channel_router)
     app.include_router(knowledge_router)
+    app.include_router(knowledge_embeddings_router)
+    app.include_router(document_control_router)
+    app.include_router(document_control_qa_router)
     app.include_router(ragflow_models_router)
     if config.knowledge_legacy_enabled:
         app.include_router(ragflow_admin_router)

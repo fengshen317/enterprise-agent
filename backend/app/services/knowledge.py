@@ -10,11 +10,13 @@ from itertools import zip_longest
 from uuid import UUID
 
 from sqlalchemy import and_, delete, func, or_, select, true, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.config import Settings
 from app.core.errors import ApplicationError
+from app.models.document_control import DocumentControlRevision
 from app.models.identity import User, WorkspaceMembership
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentGrant, KnowledgeIndexedChunk
 from app.schemas.auth import ResourceScope
@@ -54,6 +56,7 @@ from app.services.knowledge_objects import (
     KnowledgeObjectRangeError,
     KnowledgeObjectRead,
 )
+from app.services.knowledge_parsing import native_chunk_strategy
 from app.services.ragflow import (
     DatasetInfo,
     DocumentFile,
@@ -157,12 +160,15 @@ class KnowledgeService:
             migration_phase=kb.migration_phase,
             description=kb.description,
             visibility=kb.visibility,
+            control_kind=kb.control_kind,
+            control_owner=kb.control_owner,
             can_manage=can_manage,
             status=kb.status,
             error_code=kb.error_code,
             parser_settings=ParserSettings.from_config(kb.parser_config),
             parser_id=kb.parser_id,
             embedding_model=kb.embedding_model,
+            embedding_revision=kb.embedding_revision,
             document_count=document_count,
             chunk_count=chunk_count,
             created_at=kb.created_at,
@@ -269,8 +275,10 @@ class KnowledgeService:
         return or_(KnowledgeDocument.restricted.is_(False), grant)
 
     @staticmethod
-    def _require_content_write(kb: KnowledgeBase) -> None:
+    def _require_content_write(kb: KnowledgeBase, *, controlled_draft: bool = False) -> None:
         """试切期间保留读取和撤权，冻结可能令旧库无法接管的内容写入。"""
+        if kb.control_kind and not controlled_draft:
+            raise ApplicationError("DOCUMENT_CONTROL_REQUIRED", "请从文控中心办理此操作", 409)
         if kb.migration_phase in READ_ONLY_MIGRATION_PHASES:
             raise ApplicationError("KNOWLEDGE_MIGRATION_READ_ONLY", "知识库正在核对切换数据，内容暂时只读", 409)
 
@@ -281,7 +289,19 @@ class KnowledgeService:
         self._require_read(kb, scope)
         if kb.backend == "native" and (kb.status == "deleting" or doc.status == "deleting"):
             raise ApplicationError("DOCUMENT_NOT_FOUND", "文档不存在", 404)
-        if doc.version_root_id and doc.published_at is None and not self._can_manage(
+        if kb.control_kind and not (doc.is_current and doc.published_at is not None):
+            manager = self._can_manage(kb, scope, await self._role(session, scope))
+            reviewer = not manager and await session.scalar(
+                select(DocumentControlRevision.document_id).where(
+                    DocumentControlRevision.document_id == doc.id,
+                    DocumentControlRevision.workspace_id == scope.workspace_id,
+                    DocumentControlRevision.reviewer_id == scope.user_id,
+                    DocumentControlRevision.status == "review",
+                )
+            )
+            if not manager and not reviewer:
+                raise ApplicationError("DOCUMENT_NOT_FOUND", "文档不存在", 404)
+        elif not kb.control_kind and doc.version_root_id and doc.published_at is None and not self._can_manage(
             kb, scope, await self._role(session, scope),
         ):
             raise ApplicationError("DOCUMENT_NOT_FOUND", "文档不存在", 404)
@@ -402,9 +422,16 @@ class KnowledgeService:
         if not self.settings.knowledge_enabled:
             raise ApplicationError("KNOWLEDGE_DISABLED", "知识库功能未启用", 503)
         use_native = self.settings.knowledge_native_enabled
-        if use_native:
-            self._native_service()
-            if body.embedding_model and body.embedding_model != self.settings.knowledge_embedding_model:
+        control_owner = body.control_owner.strip()
+        if bool(body.control_kind) != bool(control_owner):
+            raise ApplicationError("DOCUMENT_CONTROL_OWNER_REQUIRED", "请同时填写受控库分类和负责部门", 422)
+        if body.control_kind and (not use_native or body.visibility != "workspace"):
+            raise ApplicationError("DOCUMENT_CONTROL_NATIVE_REQUIRED", "受控库需要启用原生共享知识库", 422)
+        embedding = await self._native_service().embedding_profiles.active() if use_native else None
+        if embedding is not None:
+            if not embedding.url or not embedding.model:
+                raise ApplicationError("KNOWLEDGE_EMBEDDING_NOT_CONFIGURED", "请先在后台配置知识库向量模型", 503)
+            if body.embedding_model and body.embedding_model != embedding.model:
                 raise ApplicationError("KNOWLEDGE_EMBEDDING_INVALID", "请使用当前配置的原生嵌入模型", 422)
         parser_id = body.parser_id or self.settings.ragflow_parser_id
         async with self.factory.begin() as session:
@@ -417,19 +444,26 @@ class KnowledgeService:
                 name=body.name,
                 description=body.description,
                 visibility=body.visibility,
+                control_kind=body.control_kind,
+                control_owner=control_owner,
                 status="ready" if use_native else "creating",
                 backend="native" if use_native else "ragflow",
-                embedding_revision=self.settings.knowledge_embedding_revision if use_native else "",
+                embedding_revision=embedding.revision if embedding is not None else "",
                 parser_id=parser_id,
                 parse_type=self.settings.ragflow_parse_type,
                 parser_config=body.parser_settings.component_config(),
                 embedding_model=(
-                    self.settings.knowledge_embedding_model
-                    if use_native else body.embedding_model or self.settings.ragflow_embedding_model
+                    embedding.model if embedding is not None
+                    else body.embedding_model or self.settings.ragflow_embedding_model
                 ),
             )
             session.add(kb)
-            await session.flush()
+            try:
+                await session.flush()
+            except IntegrityError as exc:
+                if "uq_knowledge_bases_control_name" not in str(exc.orig):
+                    raise
+                raise ApplicationError("DOCUMENT_CONTROL_LIBRARY_DUPLICATE", "同类受控库已有该名称", 409) from exc
             if use_native:
                 return self._kb_view(kb, can_manage=True)
             kb_id = kb.id
@@ -669,6 +703,8 @@ class KnowledgeService:
                 KnowledgeDocumentGrant.document_id == root_id
             )))
             if new_readers is not None:
+                if kb.control_kind:
+                    self._require_content_write(kb)
                 await require_membership(session, scope, write=True)
                 users = set(new_readers.user_ids)
                 await self._validate_readers(session, scope, users)
@@ -742,7 +778,7 @@ class KnowledgeService:
             role = await self._role(session, scope)
             kb = await self._kb(session, scope, kb_id, lock=True)
             self._require_manage(kb, scope, role)
-            self._require_content_write(kb)
+            self._require_content_write(kb, controlled_draft=True)
             is_native = kb.backend == "native"
             if kb.status != "ready" or not (is_native or kb.ragflow_dataset_id):
                 raise ApplicationError("KNOWLEDGE_NOT_READY", "知识库尚未就绪", 409)
@@ -822,7 +858,7 @@ class KnowledgeService:
                     parse_config=config,
                     version_root_id=root_id,
                     version_number=version_number,
-                    is_current=root_id is None,
+                    is_current=root_id is None and not kb.control_kind,
                     change_summary=change_summary,
                     upload_idempotency_key=idempotency_key if is_native else None,
                 )
@@ -1010,7 +1046,12 @@ class KnowledgeService:
                 )
             )
             if not self._can_manage(kb, scope, role):
-                query = query.where(or_(KnowledgeDocument.id == root_id, KnowledgeDocument.published_at.is_not(None)))
+                if kb.control_kind:
+                    query = query.where(or_(KnowledgeDocument.is_current.is_(True), KnowledgeDocument.id == doc.id))
+                else:
+                    query = query.where(
+                        or_(KnowledgeDocument.id == root_id, KnowledgeDocument.published_at.is_not(None)),
+                    )
             docs = await session.execute(query.order_by(KnowledgeDocument.version_number.desc()))
             return [
                 KnowledgeDocumentVersionView(**self._document_view(item).model_dump(), uploaded_by_name=author)
@@ -1116,13 +1157,17 @@ class KnowledgeService:
             doc = await self._document(session, scope, document_id)
             kb = await self._kb(session, scope, doc.kb_id, lock=True)
             self._require_manage(kb, scope, role)
-            self._require_content_write(kb)
+            self._require_content_write(kb, controlled_draft=parser_settings is None)
             await self._require_document_read(session, scope, kb, doc)
             if kb.backend == "native":
                 self._native_service()
                 queued = await session.get(KnowledgeDocument, document_id, with_for_update=True, populate_existing=True)
                 if queued is None or queued.object_key is None or queued.status in {"uploading", "deleting"}:
                     raise ApplicationError("DOCUMENT_NOT_READY", "文档尚未上传完成", 409)
+                if kb.control_kind and queued.status not in {"failed", "ready", "uploaded", "parsing"}:
+                    raise ApplicationError("DOCUMENT_CONTROL_RETRY_NOT_NEEDED", "当前文档无需重新解析", 409)
+                if kb.control_kind and queued.error_code == "KNOWLEDGE_OBJECT_WRITE_FAILED":
+                    raise ApplicationError("DOCUMENT_CONTROL_UPLOAD_RETRY", "原件保存失败，请重试上传", 409)
                 if queued.status not in {"uploaded", "parsing"}:
                     queued.status = "uploaded"
                     queued.index_attempt = 0
@@ -1257,7 +1302,7 @@ class KnowledgeService:
         return DocumentDownload(view=view, file=file)
 
     async def list_document_chunks(
-        self, scope: ResourceScope, document_id: UUID, offset: int, limit: int
+        self, scope: ResourceScope, document_id: UUID, offset: int, limit: int, *, index_run_id: UUID | None = None,
     ) -> KnowledgeChunkPage:
         """读取文档分块只读列表。
 
@@ -1266,6 +1311,7 @@ class KnowledgeService:
             document_id: 文档标识。
             offset: 起始偏移。
             limit: 每页条数。
+            index_run_id: 分页时客户端已读的索引批次。
 
         Returns:
             分块分页结果。
@@ -1278,6 +1324,8 @@ class KnowledgeService:
             kb = await self._kb(session, scope, doc.kb_id)
             await self._require_document_read(session, scope, kb, doc)
             if kb.backend == "native":
+                if index_run_id is not None and index_run_id != doc.active_run_id:
+                    raise ApplicationError("KNOWLEDGE_CHUNK_RUN_CHANGED", "分块索引已更新，请从第一页查看", 409)
                 query = select(KnowledgeIndexedChunk).where(
                     KnowledgeIndexedChunk.document_id == doc.id,
                     KnowledgeIndexedChunk.workspace_id == scope.workspace_id,
@@ -1287,8 +1335,18 @@ class KnowledgeService:
                     query.order_by(KnowledgeIndexedChunk.ordinal).offset(offset).limit(limit)
                 )
                 return KnowledgeChunkPage(
-                    total=doc.chunk_count, offset=offset, limit=limit,
-                    chunks=[KnowledgeChunkItem(content=chunk.content, available=True) for chunk in chunks],
+                    total=doc.chunk_count if doc.active_run_id else 0,
+                    offset=offset,
+                    limit=limit,
+                    version_number=doc.version_number,
+                    index_run_id=doc.active_run_id,
+                    strategy=native_chunk_strategy(doc.name),
+                    chunks=[KnowledgeChunkItem(
+                        content=chunk.content,
+                        ordinal=chunk.ordinal,
+                        char_count=len(chunk.content),
+                        positions=chunk.positions,
+                    ) for chunk in chunks],
                 )
             dataset_id = self._dataset_for(kb, doc)
             if not dataset_id or not doc.ragflow_document_id:
@@ -1308,9 +1366,11 @@ class KnowledgeService:
     ) -> RetrievalTestResult:
         """手工检索和题集评测使用与问答相同的授权检索流程。"""
         async with self.factory() as session:
-            await self._role(session, scope)
+            role = await self._role(session, scope)
             kb = await self._kb(session, scope, kb_id)
             self._require_read(kb, scope)
+            if kb.control_kind:
+                self._require_manage(kb, scope, role)
             if kb.status != "ready" or not (kb.backend == "native" or kb.ragflow_dataset_id):
                 raise ApplicationError("KNOWLEDGE_NOT_READY", "知识库尚未就绪", 409)
             if shadow and (kb.backend != "ragflow" or kb.migration_phase != "staging"):
@@ -1329,6 +1389,7 @@ class KnowledgeService:
                 content=chunk.content[:RETRIEVAL_TEST_CHUNK_CHARACTERS],
                 document_id=chunk.document_id, document_name=chunk.document_name,
                 similarity=chunk.similarity, positions=chunk.positions,
+                version_number=chunk.version_number,
             )
             for chunk in chunks
         ]
@@ -1603,13 +1664,18 @@ class KnowledgeService:
                 break
         return result
 
-    async def retrieve(self, scope: ResourceScope, args: KnowledgeSearchArgs) -> KnowledgeSearchResult:
+    async def retrieve(
+        self, scope: ResourceScope, args: KnowledgeSearchArgs, *, controlled: bool = False,
+    ) -> KnowledgeSearchResult:
         """在用户与 Agent 共同允许的库中搜索，不截断整库候选范围。"""
+        if controlled and len(args.kb_ids) != 1:
+            raise ApplicationError("DOCUMENT_CONTROL_SCOPE_REQUIRED", "请指定一个受控知识库", 422)
         async with self.factory() as session:
             await self._role(session, scope)
             statement = select(KnowledgeBase).where(
                 KnowledgeBase.workspace_id == scope.workspace_id,
                 KnowledgeBase.status == "ready",
+                KnowledgeBase.control_kind.is_not(None) if controlled else KnowledgeBase.control_kind.is_(None),
                 self.library_enabled(self.settings.knowledge_legacy_enabled),
                 or_(KnowledgeBase.backend == "native", KnowledgeBase.ragflow_dataset_id.is_not(None)),
                 or_(KnowledgeBase.visibility == "workspace", KnowledgeBase.owner_user_id == scope.user_id),

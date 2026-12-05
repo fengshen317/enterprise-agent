@@ -64,7 +64,7 @@ async function load(): Promise<void> {
     ])
     tools.value = toolList
     skills.value = skillList.filter(item => item.status !== 'archived')
-    knowledgeBases.value = kbList
+    knowledgeBases.value = kbList.filter(item => !item.control_kind)
     if (agentId.value) populate(await getAgent(agentId.value))
   } catch (value) { showError(value) }
   finally { loading.value = false }

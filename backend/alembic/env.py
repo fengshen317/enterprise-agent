@@ -25,6 +25,12 @@ from app.models.channel import (
 from app.models.config import IntegrationConfig
 from app.models.connector import Connector
 from app.models.conversation import ChatAttachment, ChatReport, Conversation, Message, Run
+from app.models.document_control import (
+    DocumentControlEvent,
+    DocumentControlIssue,
+    DocumentControlReceipt,
+    DocumentControlRevision,
+)
 from app.models.identity import AuthSession, LoginLimit, User, Workspace, WorkspaceMembership
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.models.schedule import ScheduledTask
@@ -56,6 +62,10 @@ assert all(
         ScheduledTask,
         KnowledgeBase,
         KnowledgeDocument,
+        DocumentControlRevision,
+        DocumentControlIssue,
+        DocumentControlReceipt,
+        DocumentControlEvent,
         AgentProfile,
         AgentCapability,
         WorkspaceToolPolicy,

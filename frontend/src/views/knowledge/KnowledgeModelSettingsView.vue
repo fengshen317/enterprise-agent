@@ -1,14 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
   getEmbeddingStatus,
+  getNativeEmbeddingSettings,
   getTextModelStatus,
   saveEmbedding,
+  saveNativeEmbeddingSettings,
   syncTextModel,
+  testNativeEmbeddingSettings,
   type EmbeddingPreset,
   type EmbeddingSetup,
   type EmbeddingStatus,
+  type NativeEmbeddingProbe,
+  type NativeEmbeddingProfile,
+  type NativeEmbeddingSettings,
+  type NativeEmbeddingSetup,
   type TextModelStatus,
 } from '../../api/knowledgeModel'
 
@@ -39,6 +46,116 @@ const custom = computed(() => preset.value === 'compatible')
 const legacyEnabled = computed(() => status.value?.legacy_enabled !== false)
 const canConfigure = computed(() => legacyEnabled.value && !!status.value && status.value.state !== 'not_connected'
   && !status.value.environment_override)
+
+const nativeSettings = ref<NativeEmbeddingSettings | null>(null)
+const nativeLoading = ref(true)
+const nativeLoadError = ref('')
+const nativeAction = ref<'test' | 'save' | null>(null)
+const nativeActionError = ref('')
+const nativeNotice = ref('')
+const nativeProbe = ref<NativeEmbeddingProbe | null>(null)
+const nativeFormElement = ref<HTMLFormElement | null>(null)
+const nativeDraft = ref({ url: '', model: '', revision: '', dimensions: 1, apiKey: '', clearKey: false })
+const nativeActive = computed(() => nativeSettings.value?.active)
+const nativeVisible = computed(() => !!(status.value?.native_model || nativeActive.value?.url || nativeActive.value?.model))
+
+type NativeEmbeddingTarget = Pick<NativeEmbeddingSetup, 'url' | 'model' | 'revision'>
+
+function sameNativeTarget(first: NativeEmbeddingTarget, second: NativeEmbeddingTarget): boolean {
+  return first.url.trim().replace(/\/+$/, '') === second.url.trim().replace(/\/+$/, '')
+    && first.model.trim() === second.model.trim() && first.revision.trim() === second.revision.trim()
+}
+
+const nativeProfiles = computed(() => {
+  const settings = nativeSettings.value
+  if (!settings) return []
+  const { active, profiles } = settings
+  return active.url && active.model && !profiles.some(profile => sameNativeTarget(profile, active))
+    ? [active, ...profiles]
+    : profiles
+})
+const nativeSelectedProfile = computed(() => nativeProfiles.value.findIndex(profile =>
+  sameNativeTarget(profile, nativeDraft.value) && profile.dimensions === nativeDraft.value.dimensions))
+const nativeStoredKey = computed(() => nativeProfiles.value.some(profile =>
+  profile.has_key && sameNativeTarget(profile, nativeDraft.value)))
+
+watch(nativeStoredKey, (stored) => {
+  if (!stored) nativeDraft.value.clearKey = false
+}, { flush: 'sync' })
+watch(nativeDraft, () => {
+  nativeActionError.value = ''
+  nativeNotice.value = ''
+  nativeProbe.value = null
+}, { deep: true, flush: 'sync' })
+
+function editNativeProfile(profile: NativeEmbeddingProfile): void {
+  const { url, model, revision, dimensions } = profile
+  nativeDraft.value = { url, model, revision, dimensions, apiKey: '', clearKey: false }
+}
+
+function selectNativeProfile(event: Event): void {
+  if (!(event.target instanceof HTMLSelectElement) || event.target.value === '') return
+  const profile = nativeProfiles.value[Number(event.target.value)]
+  if (profile) editNativeProfile(profile)
+}
+
+async function refreshNative(): Promise<void> {
+  nativeLoading.value = true
+  nativeLoadError.value = ''
+  try {
+    nativeSettings.value = await getNativeEmbeddingSettings()
+    editNativeProfile(nativeSettings.value.active)
+  } catch (error) {
+    nativeLoadError.value = error instanceof Error ? error.message : '加载原生向量模型失败'
+  } finally {
+    nativeLoading.value = false
+  }
+}
+
+function isNativeBaseUrl(value: string): boolean {
+  if (!/^https?:\/\//i.test(value) || /[\s?#\\]/.test(value)) return false
+  try {
+    const url = new URL(value)
+    return !url.username && !url.password && !url.pathname.toLowerCase().endsWith('/embeddings')
+  } catch {
+    return false
+  }
+}
+
+async function runNativeAction(action: 'test' | 'save'): Promise<void> {
+  if (nativeAction.value || !nativeFormElement.value?.reportValidity()) return
+  nativeActionError.value = ''
+  nativeNotice.value = ''
+  nativeProbe.value = null
+  const { model, revision, dimensions, apiKey, clearKey } = nativeDraft.value
+  const url = nativeDraft.value.url.trim().replace(/\/+$/, '')
+  if (!isNativeBaseUrl(url)) {
+    nativeActionError.value = '请输入 HTTP(S) API 基础地址，省略账号信息、查询参数、片段和 /embeddings 路径。'
+    return
+  }
+  if ([model, revision].some(value => !value.trim() || value.includes('|'))) {
+    nativeActionError.value = '请填写模型 ID 和修订号，避免使用竖线（|）。'
+    return
+  }
+  const payload: NativeEmbeddingSetup = { url, model: model.trim(), revision: revision.trim(), dimensions }
+  if (clearKey) payload.clear_key = true
+  else if (apiKey.trim()) payload.api_key = apiKey.trim()
+
+  nativeAction.value = action
+  try {
+    if (action === 'test') {
+      nativeProbe.value = await testNativeEmbeddingSettings(payload)
+    } else {
+      nativeSettings.value = await saveNativeEmbeddingSettings(payload)
+      editNativeProfile(nativeSettings.value.active)
+      nativeNotice.value = '模型已验证并保存为新知识库的默认模型。'
+    }
+  } catch (error) {
+    nativeActionError.value = error instanceof Error ? error.message : '原生向量模型配置请求失败'
+  } finally {
+    nativeAction.value = null
+  }
+}
 
 async function refresh(): Promise<void> {
   loading.value = true
@@ -95,7 +212,10 @@ async function configureText(): Promise<void> {
   finally { textSaving.value = false }
 }
 
-onMounted(refresh)
+onMounted(() => {
+  void refresh()
+  void refreshNative()
+})
 </script>
 
 <template>
@@ -116,19 +236,229 @@ onMounted(refresh)
     </header>
 
     <section
-      v-if="status?.native_model"
-      class="knowledge-model__current knowledge-model__native"
+      v-if="nativeVisible"
+      class="knowledge-model__layout knowledge-model__native"
       aria-labelledby="native-model-title"
     >
-      <h2 id="native-model-title">
-        原生知识库向量模型
-      </h2>
-      <dl>
-        <div><dt>模型</dt><dd>{{ status.native_model.name }}</dd></div>
-        <div><dt>修订</dt><dd>{{ status.native_model.revision }}</dd></div>
-        <div><dt>向量维度</dt><dd>{{ status.native_model.dimensions }}</dd></div>
-      </dl>
-      <p>由部署配置提供，用于新建原生知识库。</p>
+      <aside class="knowledge-model__current">
+        <div class="knowledge-model__current-header">
+          <h2 id="native-model-title">
+            原生知识库向量模型
+          </h2>
+          <span
+            v-if="nativeActive?.model && nativeActive.url"
+            class="knowledge-model__badge"
+            data-state="ready"
+          >{{ nativeActive.source === 'saved' ? '已保存' : '部署配置' }}</span>
+        </div>
+        <p
+          v-if="nativeLoading"
+          role="status"
+        >
+          正在读取原生向量模型…
+        </p>
+        <div v-else-if="nativeLoadError">
+          <p role="alert">
+            {{ nativeLoadError }}
+          </p>
+          <button
+            type="button"
+            class="knowledge-model__refresh"
+            @click="refreshNative"
+          >
+            重新加载
+          </button>
+        </div>
+        <dl v-else-if="nativeActive?.model && nativeActive.url">
+          <div><dt>当前默认模型</dt><dd>{{ nativeActive.model }}</dd></div>
+          <div><dt>模型修订</dt><dd>{{ nativeActive.revision }}</dd></div>
+          <div><dt>向量维度</dt><dd>{{ nativeActive.dimensions }}</dd></div>
+          <div><dt>服务地址</dt><dd>{{ nativeActive.url }}</dd></div>
+          <div><dt>API 密钥</dt><dd>{{ nativeActive.has_key ? '已配置' : '未配置' }}</dd></div>
+        </dl>
+        <p v-else>
+          尚未配置原生向量模型。
+        </p>
+      </aside>
+
+      <form
+        v-if="nativeActive && !nativeLoading && !nativeLoadError"
+        ref="nativeFormElement"
+        class="knowledge-model__form"
+        aria-labelledby="native-edit-title"
+        @submit.prevent="runNativeAction('save')"
+      >
+        <h2 id="native-edit-title">
+          设置新库默认模型
+        </h2>
+        <p class="knowledge-model__hint">
+          已有知识库继续使用创建时绑定的模型档案。建议先测试连接，保存时会再次校验。
+        </p>
+
+        <fieldset :disabled="nativeAction !== null">
+          <label v-if="nativeProfiles.length">
+            载入已有档案
+            <select
+              id="native-profile"
+              :value="nativeSelectedProfile < 0 ? '' : String(nativeSelectedProfile)"
+              @change="selectNativeProfile"
+            >
+              <option
+                value=""
+                disabled
+              >当前为自定义配置</option>
+              <option
+                v-for="(profile, index) in nativeProfiles"
+                :key="JSON.stringify([profile.model, profile.revision, profile.url])"
+                :value="index"
+              >{{ profile.model }} · 修订 {{ profile.revision }} · {{ profile.dimensions }} 维</option>
+            </select>
+          </label>
+          <div>
+            <label for="native-base-url">服务地址</label>
+            <input
+              id="native-base-url"
+              v-model="nativeDraft.url"
+              type="url"
+              placeholder="https://api.example.com/v1"
+              maxlength="500"
+              aria-describedby="native-base-url-help"
+              required
+            />
+            <p
+              id="native-base-url-help"
+              class="knowledge-model__hint"
+            >
+              OpenAI 兼容 API 基础地址，例如以 /v1 结尾的地址。
+            </p>
+          </div>
+          <label>
+            模型 ID
+            <input
+              id="native-model-id"
+              v-model.trim="nativeDraft.model"
+              maxlength="200"
+              required
+            />
+          </label>
+          <div class="knowledge-model__native-parameters">
+            <label>
+              模型修订
+              <input
+                id="native-revision"
+                v-model.trim="nativeDraft.revision"
+                maxlength="100"
+                aria-describedby="native-revision-help"
+                required
+              />
+            </label>
+            <label>
+              向量维度
+              <input
+                id="native-dimensions"
+                v-model.number="nativeDraft.dimensions"
+                type="number"
+                min="1"
+                max="65536"
+                step="1"
+                required
+              />
+            </label>
+          </div>
+          <p
+            id="native-revision-help"
+            class="knowledge-model__field-help"
+          >
+            更换模型版本、服务地址或向量维度时，请填写新的修订号。
+          </p>
+          <label>
+            API 密钥
+            <input
+              id="native-api-key"
+              v-model="nativeDraft.apiKey"
+              type="password"
+              autocomplete="new-password"
+              maxlength="10000"
+              :disabled="nativeDraft.clearKey"
+              aria-describedby="native-key-help"
+            />
+          </label>
+          <p
+            id="native-key-help"
+            class="knowledge-model__field-help"
+          >
+            <template v-if="nativeDraft.clearKey">
+              测试将使用免鉴权连接，保存验证通过后清除密钥。
+            </template>
+            <template v-else-if="nativeStoredKey">
+              留空沿用该档案的密钥，填写新密钥可替换。
+            </template>
+            <template v-else>
+              服务需要鉴权时填写密钥，免鉴权服务可留空。
+            </template>
+          </p>
+          <label
+            v-if="nativeStoredKey"
+            class="knowledge-model__key-option"
+          >
+            <input
+              id="native-clear-key"
+              v-model="nativeDraft.clearKey"
+              type="checkbox"
+              @change="nativeDraft.apiKey = ''"
+            />
+            清除该档案的密钥，使用免鉴权连接
+          </label>
+        </fieldset>
+
+        <p
+          v-if="nativeActionError"
+          class="knowledge-model__error"
+          role="alert"
+        >
+          {{ nativeActionError }}
+        </p>
+        <p
+          v-else-if="nativeNotice"
+          class="knowledge-model__success"
+          role="status"
+        >
+          {{ nativeNotice }}
+        </p>
+        <p
+          v-else-if="nativeProbe"
+          :class="nativeProbe.ok ? 'knowledge-model__success' : 'knowledge-model__error'"
+          :role="nativeProbe.ok ? 'status' : 'alert'"
+        >
+          {{ nativeProbe.message }}
+          <span v-if="nativeProbe.actual_dimensions !== null">实测 {{ nativeProbe.actual_dimensions }} 维，</span>
+          <span>耗时 {{ nativeProbe.latency_ms }} ms。</span>
+        </p>
+        <p
+          v-else
+          class="knowledge-model__test-status"
+          role="status"
+        >
+          {{ nativeAction ? '正在验证当前配置…' : '当前配置尚未测试。' }}
+        </p>
+        <div class="knowledge-model__actions">
+          <button
+            type="button"
+            class="knowledge-model__submit knowledge-model__submit--secondary"
+            :disabled="nativeAction !== null"
+            @click="runNativeAction('test')"
+          >
+            {{ nativeAction === 'test' ? '正在测试连接…' : '测试连接' }}
+          </button>
+          <button
+            type="submit"
+            class="knowledge-model__submit"
+            :disabled="nativeAction !== null"
+          >
+            {{ nativeAction === 'save' ? '正在验证并保存…' : '验证并设为默认' }}
+          </button>
+        </div>
+      </form>
     </section>
     <div
       v-if="legacyEnabled"
@@ -140,7 +470,7 @@ onMounted(refresh)
       >
         <div class="knowledge-model__current-header">
           <h2 id="embedding-current-title">
-            {{ status?.native_model ? '旧知识库向量模型' : '当前默认模型' }}
+            {{ nativeVisible ? '旧知识库向量模型' : '当前默认模型' }}
           </h2>
           <span
             v-if="status"
@@ -369,8 +699,6 @@ onMounted(refresh)
     align-items: start;
   }
   &__native {
-    display: grid;
-    gap: .85rem;
     margin-bottom: 1rem;
   }
   &__text {
@@ -415,7 +743,7 @@ onMounted(refresh)
   &__refresh { margin-top: .65rem; background: transparent; color: $green; border: 0; padding: 0; text-decoration: underline; }
   &__form {
     background: $surface;
-    fieldset { display: grid; gap: .9rem; padding: 0; margin: 1.25rem 0; border: 0; }
+    fieldset { display: grid; gap: .9rem; min-width: 0; padding: 0; margin: 1.25rem 0; border: 0; }
     label { display: grid; gap: .4rem; font-size: .88rem; font-weight: 600; min-width: 0; }
     label span { color: $log-muted; font-size: .8rem; font-weight: 400; }
     input, select {
@@ -433,6 +761,18 @@ onMounted(refresh)
   }
   &__hint { margin-top: .45rem !important; color: $log-muted; font-size: .88rem; }
   &__parameters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; }
+  &__native-parameters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+  &__field-help { margin-top: -.45rem !important; color: $log-muted; font-size: .8rem; }
+  &__form label.knowledge-model__key-option {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    font-weight: 400;
+
+    input { width: auto; accent-color: $green; }
+  }
+  &__actions { display: flex; flex-wrap: wrap; gap: .65rem; }
+  &__test-status { margin-bottom: .8rem !important; color: $log-muted; font-size: .88rem; }
   &__error, &__success { margin-bottom: .8rem !important; font-size: .88rem; }
   &__error { color: $log-error; }
   &__success { color: $log-success; }
@@ -444,12 +784,17 @@ onMounted(refresh)
     color: $on-green;
     font-weight: 600;
     &:disabled { opacity: .62; }
+    &--secondary {
+      border: 1px solid $line;
+      background: $surface;
+      color: $green;
+    }
   }
   @media (max-width: 760px) {
     &__layout { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 420px) {
-    &__parameters { grid-template-columns: minmax(0, 1fr); }
+    &__parameters, &__native-parameters { grid-template-columns: minmax(0, 1fr); }
   }
 }
 </style>

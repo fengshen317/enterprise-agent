@@ -63,7 +63,7 @@ async function load(): Promise<void> {
   loading.value = true; error.value = ''
   try {
     const rows = await listAllKnowledgeBases()
-    if (alive && token === revision) bases.value = rows
+    if (alive && token === revision) bases.value = rows.filter(item => !item.control_kind)
   } catch (value) { if (alive && token === revision) handleError(value) }
   finally { if (alive && token === revision) loading.value = false }
 }

@@ -28,6 +28,8 @@ from openpyxl.utils.exceptions import InvalidFileException  # type: ignore[impor
 from pypdf import PdfReader, apply_configuration
 from pypdf.errors import PyPdfError
 
+from app.schemas.knowledge import KnowledgeChunkStrategy
+
 _MIB = 1024 * 1024
 _MAX_INPUT_BYTES = 64 * _MIB
 _MAX_OFFICE_BYTES = 64 * _MIB
@@ -48,6 +50,18 @@ _MAX_CHUNKS = 10_000
 _CHUNK_CHARS = 512
 _OVERLAP_CHARS = 64
 _MAX_CONTEXT_CHARS = 128
+_CHUNK_STRATEGY_ID = "native-structure-v1"
+_CHUNK_RULES = {
+    "pdf": "按原件物理页切分，在页内合并相邻正文段落。超长段落在页内继续切分。",
+    "docx": "按章节、正文段落和表格行切分。表格行独立于正文段落，定位使用原件段落及表格行号。",
+    "xlsx": "按工作表切分，在同一工作表内合并相邻有效行，并保留工作表名称和实际行列范围。",
+    "csv": "按实际行切分并合并相邻有效行，保留行列范围。",
+    "pptx": "按单张幻灯片切分，在同一张幻灯片内合并邻近文本或表格内容。",
+    "markdown": "按 Markdown 标题组织章节，在章节内合并相邻正文单元并保留原件行号。",
+    "txt": "按段落合并相邻正文单元，保留原件行号。",
+    "html": "提取可读正文，在正文内合并相邻段落。",
+    "eml": "保留邮件主题和主正文，在正文内合并相邻段落。",
+}
 _WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _PRESENTATION_NS = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
@@ -94,6 +108,20 @@ class _OcrCommands:
     rasterizer: str
     recognizer: str
     language: str
+
+
+def native_chunk_strategy(filename: str) -> KnowledgeChunkStrategy:
+    """从文件格式和解析器常量生成当前策略说明。"""
+    suffix = PurePath(filename).suffix.removeprefix(".").lower()
+    format_name = {"md": "markdown", "htm": "html"}.get(suffix, suffix or "unknown")
+    return KnowledgeChunkStrategy(
+        id=_CHUNK_STRATEGY_ID,
+        format=format_name,
+        description=_CHUNK_RULES.get(format_name, "当前原生解析器暂未为此格式定义分块规则。"),
+        max_chunk_characters=_CHUNK_CHARS,
+        long_span_overlap_characters=_OVERLAP_CHARS,
+        max_context_characters=_MAX_CONTEXT_CHARS,
+    )
 
 
 def _decode_text(content: bytes) -> str:

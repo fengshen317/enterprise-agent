@@ -1,0 +1,235 @@
+"""验证嵌入档案与当前默认的独立生命周期。"""
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+from pydantic import SecretStr, ValidationError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from app.core.config import Settings
+from app.core.errors import ApplicationError
+from app.models.base import Base
+from app.models.config import IntegrationConfig
+from app.schemas.knowledge_embeddings import EmbeddingProfileDraft
+from app.services.embedding_profiles import PROBE_TEXT, EmbeddingProfiles
+
+
+@pytest.fixture
+async def embedding_factory(tmp_path: Path) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """为默认指针和档案提供可跨连接读取的测试存储。"""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'profiles.db').as_posix()}")
+    async with engine.begin() as connection:
+        table = Base.metadata.tables[IntegrationConfig.__tablename__]
+        await connection.run_sync(Base.metadata.create_all, tables=[table])
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+def embedding_settings(tmp_path: Path) -> Settings:
+    """模拟已有知识库引用的部署基线。"""
+    return Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        knowledge_embedding_url="https://deployment.test/v1",
+        knowledge_embedding_model="base-model",
+        knowledge_embedding_revision="base-revision",
+        knowledge_embedding_dimensions=2,
+        knowledge_embedding_key=SecretStr("deployment-token"),
+        knowledge_embedding_config_key_file=tmp_path / "embedding.key",
+    )
+
+
+def draft(
+    url: str = "https://saved.test/v1", model: str = "base-model", revision: str = "saved-revision",
+    dimensions: int = 2, api_key: str | None = None, *, clear_key: bool = False,
+) -> EmbeddingProfileDraft:
+    """构建管理面提交的表单。"""
+    return EmbeddingProfileDraft(
+        url=url, model=model, revision=revision, dimensions=dimensions,
+        api_key=SecretStr(api_key) if api_key is not None else None, clear_key=clear_key,
+    )
+
+
+def valid_response(dimensions: int) -> httpx.Response:
+    """返回 OpenAI 兼容格式的非零单条向量。"""
+    return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0] * dimensions}]})
+
+
+async def test_model_selection_preserves_existing_connections(
+    embedding_factory: async_sessionmaker[AsyncSession], embedding_settings: Settings,
+) -> None:
+    """验证默认切换后，已有库仍按原修订解析端点与维度。"""
+    calls: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """记录探针收到的凭据与合成输入。"""
+        calls.append(request)
+        assert json.loads(request.content) == {"model": "base-model", "input": [PROBE_TEXT]}
+        return valid_response(3 if request.url.host == "saved.test" else 2)
+
+    transport = httpx.MockTransport(respond)
+    profiles = EmbeddingProfiles(embedding_factory, embedding_settings, transport=transport)
+    before = await profiles.view()
+    assert before.active.source == "deployment"
+    assert before.active.has_key
+    user_id = uuid4()
+    wrong_baseline = draft(revision="base-revision", url="https://other.test/v1")
+    with pytest.raises(ApplicationError, match="新的修订号"):
+        await profiles.save(wrong_baseline, user_id)
+    assert calls == []
+    saved = await profiles.save(draft(dimensions=3, api_key="new-private-token"), user_id)
+    assert saved.active.model_dump() == {
+        "url": "https://saved.test/v1", "model": "base-model", "revision": "saved-revision",
+        "dimensions": 3, "has_key": True, "source": "saved",
+    }
+    assert len(saved.profiles) == 2
+    assert "new-private-token" not in saved.model_dump_json()
+    assert calls[-1].headers["Authorization"] == "Bearer new-private-token"
+    async with embedding_factory() as session:
+        values = (await session.scalars(select(IntegrationConfig.value))).all()
+        assert all("new-private-token" not in value and "deployment-token" not in value for value in values)
+
+    worker = EmbeddingProfiles(embedding_factory, embedding_settings)
+    old = await worker.resolve("base-model", "base-revision")
+    current = await worker.active()
+    assert (old.url, old.dimensions, old.api_key.get_secret_value()) == (
+        "https://deployment.test/v1", 2, "deployment-token",
+    )
+    assert (current.url, current.dimensions, current.api_key.get_secret_value()) == (
+        "https://saved.test/v1", 3, "new-private-token",
+    )
+    with pytest.raises(ApplicationError, match="绑定的嵌入模型配置不可用"):
+        await worker.resolve("base-model", "unregistered-revision")
+
+    await profiles.save(draft(url=old.url, revision=old.revision), user_id)
+    assert calls[-1].headers["Authorization"] == "Bearer deployment-token"
+    assert (await worker.active()).revision == "base-revision"
+    assert await worker.resolve("base-model", "saved-revision") == current
+
+    await profiles.save(draft(dimensions=3), user_id)
+    assert calls[-1].headers["Authorization"] == "Bearer new-private-token"
+    await profiles.save(draft(dimensions=3, clear_key=True), user_id)
+    assert "Authorization" not in calls[-1].headers
+    assert not (await worker.view()).active.has_key
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "actual"),
+    [
+        (200, {"data": [{"index": 0, "embedding": [1, 2, 3]}]}, 3),
+        (200, {"data": [{"index": 0, "embedding": [0, 0]}]}, 2),
+        (200, {"data": [{"index": 0, "embedding": [1, "2"]}]}, 2),
+        (200, {"data": [{"index": 1, "embedding": [1, 2]}]}, None),
+        (307, {"secret": "upstream-private-message"}, None),
+        (401, {"secret": "upstream-private-message"}, None),
+    ],
+)
+async def test_failed_probe_never_saves_or_exposes_response(
+    embedding_factory: async_sessionmaker[AsyncSession], embedding_settings: Settings,
+    status: int, payload: dict[str, object], actual: int | None,
+) -> None:
+    """拒绝无效向量与跳转，隐藏嵌入服务原始报错。"""
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """重定向目标不应收到探针或凭据。"""
+        calls.append(str(request.url))
+        return httpx.Response(status, json=payload, headers={"Location": "https://redirect.test/embeddings"})
+
+    profiles = EmbeddingProfiles(embedding_factory, embedding_settings, transport=httpx.MockTransport(respond))
+    candidate = draft(api_key="submitted-token")
+    failure = await profiles.test(candidate)
+    assert not failure.ok
+    assert failure.actual_dimensions == actual
+    assert failure.latency_ms >= 0
+    assert "upstream-private-message" not in failure.message
+    assert "submitted-token" not in failure.message
+    with pytest.raises(ApplicationError) as error:
+        await profiles.save(candidate, uuid4())
+    assert error.value.code == "KNOWLEDGE_EMBEDDING_TEST_FAILED"
+    assert calls == ["https://saved.test/v1/embeddings"] * 2
+    assert (await profiles.active()).revision == "base-revision"
+    assert not embedding_settings.knowledge_embedding_config_key_file.exists()
+
+
+async def test_lost_key_does_not_replace_ciphertext(
+    embedding_factory: async_sessionmaker[AsyncSession], embedding_settings: Settings,
+) -> None:
+    """缺少专用加密密钥时，已有密文仍可识别且禁止重新建密钥。"""
+    profiles = EmbeddingProfiles(
+        embedding_factory, embedding_settings, transport=httpx.MockTransport(lambda request: valid_response(2))
+    )
+    user_id = uuid4()
+    await profiles.save(draft(api_key="first-token"), user_id)
+    embedding_settings.knowledge_embedding_config_key_file.unlink()
+    assert (await profiles.view()).active.has_key
+    with pytest.raises(ApplicationError) as error:
+        await profiles.save(draft(revision="next-revision", api_key="next-token"), user_id)
+    assert error.value.code == "KNOWLEDGE_EMBEDDING_KEY_UNAVAILABLE"
+    assert not embedding_settings.knowledge_embedding_config_key_file.exists()
+    assert (await profiles.view()).active.revision == "saved-revision"
+
+
+async def test_admin_view_omits_credentials_in_existing_deployment_url(
+    embedding_factory: async_sessionmaker[AsyncSession], embedding_settings: Settings,
+) -> None:
+    """管理页不回显旧部署地址中可能存在的 URL 凭据。"""
+    embedding_settings.knowledge_embedding_url = "https://account:private-password@deployment.test/v1"
+    profiles = EmbeddingProfiles(embedding_factory, embedding_settings)
+    view = await profiles.view()
+    assert view.active.url == ""
+    assert "private-password" not in view.model_dump_json()
+
+
+async def test_concurrent_first_write_cannot_replace_embedding_space(
+    embedding_factory: async_sessionmaker[AsyncSession], embedding_settings: Settings,
+) -> None:
+    """两个管理员同时提交相同修订时，只保留其中一个向量空间。"""
+    both_waiting = asyncio.Event()
+    probes = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        """等两个提交都进入探针后再允许它们竞争保存。"""
+        nonlocal probes
+        probes += 1
+        if probes == 2:
+            both_waiting.set()
+        await both_waiting.wait()
+        return valid_response(3 if request.url.host == "different.test" else 2)
+
+    transport = httpx.MockTransport(respond)
+    first = EmbeddingProfiles(embedding_factory, embedding_settings, transport=transport)
+    second = EmbeddingProfiles(embedding_factory, embedding_settings, transport=transport)
+    results = await asyncio.gather(
+        first.save(draft(), uuid4()),
+        second.save(draft(url="https://different.test/v1", dimensions=3), uuid4()),
+        return_exceptions=True,
+    )
+    failures = [item for item in results if isinstance(item, ApplicationError)]
+    assert len(failures) == 1
+    assert failures[0].code == "KNOWLEDGE_EMBEDDING_PROFILE_IMMUTABLE"
+    assert len((await first.view()).profiles) == 2
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:private@provider.test/v1",
+        "https://provider.test/v1?token=private",
+        "https://provider.test/v1#fragment",
+        "https://provider.test\\@other.test/v1",
+        "https://provider.test/v1/embeddings/",
+    ],
+)
+def test_url_rejects_credentials_and_ambiguous_endpoints(url: str) -> None:
+    """拒绝在地址中携带凭据或使用完成后的请求路径。"""
+    with pytest.raises(ValidationError):
+        draft(url=url)

@@ -2,6 +2,7 @@
 const paths = {
   chat: 'M4 4h16v12H9l-5 4z M8 9h8',
   knowledge: 'M3 5q5-2 9 1 4-3 9-1v14q-5-2-9 1-4-3-9-1z M12 6v14',
+  documentControl: 'M3 7h7l2 2h9v11H3z M3 7V4h7l2 3h7v2 M9 14l2 2 4-4',
   materials: 'M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6 M9 16h5',
   schedules: 'M4 5h16v15H4z M8 3v4 M16 3v4 M4 10h16 M9 14h4',
   capabilities: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',

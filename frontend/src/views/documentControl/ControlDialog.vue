@@ -1,0 +1,60 @@
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, ref, useId } from 'vue'
+
+defineProps<{ title: string; busy?: boolean }>()
+const emit = defineEmits<{ close: [] }>()
+const headingId = useId()
+const dialog = ref<HTMLDialogElement>()
+
+onMounted(() => dialog.value?.showModal?.())
+onBeforeUnmount(() => dialog.value?.close?.())
+</script>
+
+<template>
+  <dialog
+    ref="dialog"
+    class="control-dialog"
+    :aria-labelledby="headingId"
+    @cancel.prevent="!busy && emit('close')"
+  >
+    <header class="control-dialog__header">
+      <h2 :id="headingId">
+        {{ title }}
+      </h2>
+      <button
+        type="button"
+        class="control-dialog__close"
+        aria-label="关闭"
+        :disabled="busy"
+        @click="emit('close')"
+      >
+        ×
+      </button>
+    </header>
+    <div class="control-dialog__body">
+      <slot />
+    </div>
+  </dialog>
+</template>
+
+<style scoped lang="scss">
+@use '../../styles/variables' as *;
+@use '../../styles/knowledge';
+
+.control-dialog {
+  width: min(calc(100% - 28px), 850px);
+  max-height: calc(100dvh - 32px);
+  border: 1px solid $line;
+  border-radius: $panel-radius;
+  padding: 0;
+  background: $surface;
+  color: $ink;
+  overscroll-behavior: contain;
+
+  &::backdrop { background: rgb(21 37 29 / 55%); }
+  &__header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px clamp(15px, 3vw, 26px); border-bottom: 1px solid $line; background: $surface; }
+  &__header h2 { margin: 0; font-size: 18px; }
+  &__close { @include knowledge.row-action; justify-content: center; width: 42px; font-size: 22px; }
+  &__body { padding: clamp(15px, 3vw, 26px); }
+}
+</style>

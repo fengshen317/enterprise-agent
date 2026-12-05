@@ -247,6 +247,8 @@ class AgentAssembler:
                 ))
                 if kb is None or kb.visibility != "workspace" and kb.owner_user_id != scope.user_id:
                     raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "知识库不可用或无权读取", 403)
+                if kb.control_kind:
+                    raise ApplicationError("DOCUMENT_CONTROL_REQUIRED", "请从文控库内发起问答", 409)
                 if not any(tool.key == "search_knowledge_base" for tool in assembly.tools):
                     raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "当前 Agent 未启用知识库检索", 403)
                 snapshot = {**snapshot, "knowledge_scope": {"mode": "selected", "kb_ids": [str(kb_id)]}}

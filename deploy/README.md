@@ -1,6 +1,6 @@
 # Docker Compose 服务器部署
 
-在 Linux 服务器上运行 Caddy、FastAPI 和 PostgreSQL 16。Caddy 对外提供 Vue 页面和同源 `/api`。默认编排包含 RAGFlow 及其 MySQL、Elasticsearch 等依赖。完成迁移后可使用[纯原生编排](#退役-ragflow-后的部署)，由 MinIO 和 Qdrant 提供知识库能力。
+在 Linux 服务器上运行 Caddy、FastAPI 和 PostgreSQL 16。Caddy 对外提供 Vue 页面和同源 `/api`。仓库的基础编排保留 RAGFlow 兼容部署。现有生产实例按[首次切换纯原生知识库](#首次切换纯原生知识库)启用 MinIO 和 Qdrant，保存旧服务的持久化数据供恢复。
 
 ## 首次部署
 
@@ -102,6 +102,12 @@ tailscale funnel status
 - 模型发现通过后端访问所选厂商的固定 HTTPS 目录地址，部署机需要允许出站访问。查询不发起推理，不保存查询使用的 API Key。固定地址拒绝重定向，错误消息不返回厂商原始响应。厂商目录不可达时可以在表单中手动填模型 ID。
 - 同页可配置 Tavily 联网搜索及进入知识库 Embedding 设置。个人连接器凭据在「能力中心」由各成员绑定。
 - 页面保存的值优先于同名环境变量，后续调用直接生效。密钥加密写入 PostgreSQL，页面只显示配置状态。留空会保留已有密钥，选择清除并保存会覆盖环境变量的旧值。旧部署保留已配置的环境变量，直到在页面保存替代值。兼容 LLM 地址变更时需重新提交或清除该接口的密钥。
+
+### 原生知识库的向量模型
+
+系统管理员在「后台 → 知识库模型」填写嵌入服务的基础地址、模型、修订号、维度和可选密钥，通过连接测试后保存。部署中已有的嵌入配置作为初始档案。模型和修订是既有库的索引识别信息。新默认供新建库使用，既有库继续使用创建时绑定的档案。换服务地址、模型权重或维度时使用新修订，再单独安排存量索引重建。
+
+Compose 的 API 和知识库 Worker 共享专用 `knowledge_embedding_config` 卷，Worker 只读。请和 PostgreSQL 一并保留该卷中的密钥文件，恢复时须使用原密钥解密已存档案。直接运行 API 和 Worker 时，两者的 `EA_KNOWLEDGE_EMBEDDING_CONFIG_KEY_FILE` 应指向同一持久化文件。
 
 ## 初始化 RAGFlow 知识库
 
@@ -232,6 +238,8 @@ deploy\production\setup-knowledge-release.cmd
 
 ### 发布、备份与回退
 
+文控的向量模型管理加入了专用密钥卷。已运行旧版 Compose 的生产节点，先从相同提交的已验收发布包运行 `deploy\production\setup-knowledge-release.cmd` 暂存新基础配置与接收器，随后重跑该提交的发布。接收器会在进入维护窗口前初始化专用卷。数据库与密钥卷需要配对备份。
+
 每次更新前，部署机核对 `main` 当前提交、基础 Compose 指纹、五个应用镜像摘要及构建标签。公开 GHCR 镜像使用独立的 Docker 客户端配置匿名拉取，仍连接现有 Docker Desktop Linux 引擎。仅文档提交不会触发应用发布。
 
 GitHub 串行运行发布，部署机另持有更新锁。新版失败时，数据库仍在旧迁移版本则恢复旧镜像和入口。数据库版本变化或回退失败时，入口保持维护状态，保留旧镜像、备份及本地日志，等待恢复检查。`current-compose-override` 记录当前应用镜像覆盖文件。手动重建时按接收器的 `native_compose` 顺序加载覆盖文件，并使用接收器保护目录的 `browser.env`、`knowledge.env` 和项目 `.env`。
@@ -251,7 +259,8 @@ GitHub 串行运行发布，部署机另持有更新锁。新版失败时，数�
 | RAGFlow 未就绪 | 检查 `docker compose ps`、`docker compose logs ragflow ragflow-search ragflow-db`、内存和 `vm.max_map_count` |
 | Windows 上 RAGFlow 日志出现 `set: pipefail: invalid option name` | 将 `deploy/ragflow/entrypoint.sh` 的行尾保存为 LF，再用原来的 Compose 配置执行 `up -d`。该脚本由 Linux 容器中的 Bash 直接读取，仓库的 `.gitattributes` 会在 Git 检出时保留 LF |
 | 服务账号初始化失败 | 检查 `docker compose logs ragflow-init ragflow`。已有内置实例可提供原 API Key，或核对原超级管理员密码 |
-| 工作台知识库无法创建或检索 | 先在「知识库模型」查看默认 Embedding 和验证结果，再检查 RAGFlow 日志 |
+| 原生知识库无法创建或检索 | 在「知识库模型」核对内网 Embedding 状态，再检查 `api`、`knowledge-worker`、`knowledge-objects` 和 `knowledge-vectors` 的日志 |
+| 兼容部署的旧库无法创建或检索 | 在「知识库模型」核对默认 Embedding 验证结果，再检查 RAGFlow 日志 |
 | 硅基流动验证失败 | 检查供应商 API Key、`BAAI/bge-m3` 模型权限和 RAGFlow 容器的外网连接。若页面提示域名解析成非公网地址，在部署机运行 `docker compose exec -T ragflow getent ahostsv4 api.siliconflow.cn`。若返回 `198.18.*` 等 Fake-IP，给 `api.siliconflow.cn` 添加代理 Fake-IP 排除规则，或为容器使用能返回公网地址的 DNS，然后重新验证 |
 | 微信绑定提示未配置密钥 | 查看 `docker compose logs api`。迁移已绑定实例后出现此提示时，恢复原 `api_home` 卷或设置原 `EA_CHANNEL_TOKEN_KEY` |
 | 登录报请求来源不受信任 | 检查浏览器实际地址是否为 `https://` 加 `EA_DEPLOY_DOMAIN` |

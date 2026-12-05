@@ -44,13 +44,18 @@ function setup() {
   return { pinia, router }
 }
 
-it('按共享范围分组并保留详情链接', async () => {
-  vi.mocked(api.listAllKnowledgeBases).mockResolvedValue([base, { ...base, id: 'kb-2', name: '个人库', visibility: 'private' }])
+it('仅对普通知识库按共享范围分组并保留详情链接', async () => {
+  vi.mocked(api.listAllKnowledgeBases).mockResolvedValue([
+    base,
+    { ...base, id: 'kb-2', name: '个人库', visibility: 'private' },
+    { ...base, id: 'kb-3', name: '质量部受控库', control_kind: 'department', control_owner: '质量部' },
+  ])
   const { pinia, router } = setup()
   await router.push('/knowledge')
   const wrapper = mount(KnowledgeListView, { global: { plugins: [pinia, router] } })
   await flushPromises()
   expect(wrapper.text()).toContain('制度库')
+  expect(wrapper.text()).not.toContain('质量部受控库')
   const groups = wrapper.findAll('.knowledge-list__group')
   expect(groups[0]!.text()).toContain('空间共享')
   expect(groups[0]!.text()).toContain('2 份文档')

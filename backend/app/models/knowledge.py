@@ -24,6 +24,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
+from app.models.identity import User
 
 
 class KnowledgeBase(Base):
@@ -41,6 +42,12 @@ class KnowledgeBase(Base):
         ),
         CheckConstraint("length(trim(name)) > 0", name="name_nonempty"),
         CheckConstraint("config_version > 0", name="config_version_positive"),
+        CheckConstraint(
+            "(control_kind IS NULL AND control_owner = '') OR "
+            "(control_kind IS NOT NULL AND control_kind IN ('department', 'project') AND backend = 'native' "
+            "AND length(trim(control_owner)) > 0)",
+            name="controlled_library",
+        ),
         ForeignKeyConstraint(
             ["workspace_id", "owner_user_id"],
             ["workspace_memberships.workspace_id", "workspace_memberships.user_id"],
@@ -49,6 +56,10 @@ class KnowledgeBase(Base):
         UniqueConstraint("id", "workspace_id", name="uq_knowledge_bases_id_workspace"),
         Index("ix_knowledge_bases_owner_updated", "workspace_id", "owner_user_id", "updated_at", "id"),
         Index("ix_knowledge_bases_workspace_visibility", "workspace_id", "visibility", "updated_at", "id"),
+        Index(
+            "uq_knowledge_bases_control_name", "workspace_id", "control_kind", text("lower(name)"),
+            unique=True, postgresql_where=text("control_kind IS NOT NULL"),
+        ),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     workspace_id: Mapped[UUID] = mapped_column()
@@ -56,6 +67,8 @@ class KnowledgeBase(Base):
     name: Mapped[str] = mapped_column(String(100))
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     visibility: Mapped[str] = mapped_column(String(16), default="workspace", server_default="workspace")
+    control_kind: Mapped[str | None] = mapped_column(String(16))
+    control_owner: Mapped[str] = mapped_column(String(100), default="", server_default="")
     status: Mapped[str] = mapped_column(String(20), default="creating", server_default="creating")
     ragflow_dataset_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     restricted_dataset_id: Mapped[str | None] = mapped_column(String(64), unique=True)
@@ -128,7 +141,8 @@ class KnowledgeDocument(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     kb_id: Mapped[UUID] = mapped_column()
     workspace_id: Mapped[UUID] = mapped_column()
-    uploaded_by_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
+    # 独立索引进程也会更新文档，声明外键时确保上传者表已注册。
+    uploaded_by_user_id: Mapped[UUID] = mapped_column(ForeignKey(User.__table__.c.id))
     restricted: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     ragflow_document_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     name: Mapped[str] = mapped_column(String(255))

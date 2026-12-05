@@ -9,11 +9,12 @@ x-knowledge-client: &knowledge-client
   EA_KNOWLEDGE_S3_REGION: us-east-1
   EA_KNOWLEDGE_QDRANT_URL: http://knowledge-vectors:6333
   EA_KNOWLEDGE_QDRANT_KEY: ${EA_KNOWLEDGE_QDRANT_KEY:?请设置 Qdrant API Key}
-  EA_KNOWLEDGE_EMBEDDING_URL: ${EA_KNOWLEDGE_EMBEDDING_URL:?请设置内网嵌入模型接口}
+  EA_KNOWLEDGE_EMBEDDING_URL: ${EA_KNOWLEDGE_EMBEDDING_URL:-}
   EA_KNOWLEDGE_EMBEDDING_KEY: ${EA_KNOWLEDGE_EMBEDDING_KEY:-}
-  EA_KNOWLEDGE_EMBEDDING_MODEL: ${EA_KNOWLEDGE_EMBEDDING_MODEL:?请设置嵌入模型名称}
+  EA_KNOWLEDGE_EMBEDDING_MODEL: ${EA_KNOWLEDGE_EMBEDDING_MODEL:-}
   EA_KNOWLEDGE_EMBEDDING_REVISION: ${EA_KNOWLEDGE_EMBEDDING_REVISION:-1}
   EA_KNOWLEDGE_EMBEDDING_DIMENSIONS: ${EA_KNOWLEDGE_EMBEDDING_DIMENSIONS:-1024}
+  EA_KNOWLEDGE_EMBEDDING_CONFIG_KEY_FILE: /run/knowledge-embedding-config/key
   EA_KNOWLEDGE_NATIVE_SIMILARITY_THRESHOLD: ${EA_KNOWLEDGE_NATIVE_SIMILARITY_THRESHOLD:-0.35}
 
 x-knowledge-logging: &knowledge-logging
@@ -27,11 +28,24 @@ services:
       EA_KNOWLEDGE_WORKER_ENABLED: "false"
     networks:
       - knowledge_storage
+    volumes:
+      - knowledge_embedding_config:/run/knowledge-embedding-config
     depends_on:
+      knowledge-embedding-config-init:
+        condition: service_completed_successfully
       knowledge-objects-init:
         condition: service_completed_successfully
       knowledge-vectors:
         condition: service_healthy
+
+  knowledge-embedding-config-init:
+    image: python:3.13-slim-bookworm
+    # 后台进程仅挂加密密钥的专用卷，无需共享 API 的账号及渠道凭据。
+    command: ["sh", "-ec", "chown 10001:10001 /run/knowledge-embedding-config && chmod 0700 /run/knowledge-embedding-config"]
+    network_mode: none
+    volumes:
+      - knowledge_embedding_config:/run/knowledge-embedding-config
+    logging: *knowledge-logging
 
   knowledge-objects:
     image: ${EA_KNOWLEDGE_MINIO_IMAGE:-pgsty/minio:RELEASE.2026-03-25T00-00-00Z}
@@ -142,6 +156,7 @@ services:
     volumes:
       - postgres_credentials:/run/ea-postgres:ro
       - knowledge_preview_spool:/run/knowledge-preview
+      - knowledge_embedding_config:/run/knowledge-embedding-config:ro
     networks:
       - default
       - knowledge_storage
@@ -178,3 +193,4 @@ volumes:
   knowledge_objects:
   knowledge_vectors:
   knowledge_preview_spool:
+  knowledge_embedding_config:

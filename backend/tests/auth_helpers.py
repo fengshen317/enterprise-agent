@@ -9,6 +9,7 @@ from sqlalchemy import delete, select
 from app.core.security import COOKIE_NAME
 from app.models.agent import AgentProfile, WorkspaceToolPolicy
 from app.models.conversation import Conversation, Message, Run
+from app.models.document_control import DocumentControlRevision
 from app.models.identity import AuthSession, User, Workspace, WorkspaceMembership
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.models.schedule import ScheduledTask
@@ -72,6 +73,8 @@ async def cleanup_identities(app: FastAPI) -> None:
     """
     users, spaces = app.state.test_users, app.state.test_spaces
     async with app.state.database.session_factory.begin() as session:
+        # 审批记录引用原现行版，先清理审批及其级联的审计、发行和签收。
+        await session.execute(delete(DocumentControlRevision).where(DocumentControlRevision.workspace_id.in_(spaces)))
         await session.execute(delete(KnowledgeDocument).where(KnowledgeDocument.workspace_id.in_(spaces)))
         await session.execute(delete(KnowledgeBase).where(KnowledgeBase.workspace_id.in_(spaces)))
         await session.execute(delete(ScheduledTask).where(ScheduledTask.workspace_id.in_(spaces)))

@@ -1,7 +1,78 @@
 import { ApiError, requestJson } from './client'
 
 const settingsPath = '/api/admin/knowledge-model'
+const nativeSettingsPath = '/api/admin/knowledge-embedding'
 const modelSetupTimeout = 90_000
+
+export interface NativeEmbeddingSetup {
+  url: string
+  model: string
+  revision: string
+  dimensions: number
+  api_key?: string
+  clear_key?: boolean
+}
+
+export interface NativeEmbeddingProfile extends Omit<NativeEmbeddingSetup, 'api_key' | 'clear_key'> {
+  has_key: boolean
+  source: 'deployment' | 'saved'
+}
+
+export interface NativeEmbeddingSettings {
+  active: NativeEmbeddingProfile
+  profiles: NativeEmbeddingProfile[]
+}
+
+export interface NativeEmbeddingProbe {
+  ok: boolean
+  actual_dimensions: number | null
+  latency_ms: number
+  message: string
+}
+
+function isNativeEmbeddingProfile(value: unknown): value is NativeEmbeddingProfile {
+  if (typeof value !== 'object' || value === null) return false
+  const profile = value as Partial<NativeEmbeddingProfile>
+  return typeof profile.url === 'string' && typeof profile.model === 'string' && typeof profile.revision === 'string'
+    && typeof profile.dimensions === 'number' && Number.isInteger(profile.dimensions) && profile.dimensions > 0
+    && typeof profile.has_key === 'boolean' && (profile.source === 'deployment' || profile.source === 'saved')
+}
+
+function parseNativeEmbeddingSettings(value: unknown): NativeEmbeddingSettings {
+  if (typeof value === 'object' && value !== null && 'active' in value && 'profiles' in value
+    && isNativeEmbeddingProfile(value.active) && Array.isArray(value.profiles)
+    && value.profiles.every(isNativeEmbeddingProfile)) {
+    return { active: value.active, profiles: value.profiles }
+  }
+  throw new ApiError('原生向量模型配置响应格式不正确', 502)
+}
+
+export async function getNativeEmbeddingSettings(): Promise<NativeEmbeddingSettings> {
+  return parseNativeEmbeddingSettings(await requestJson(nativeSettingsPath))
+}
+
+export async function saveNativeEmbeddingSettings(setup: NativeEmbeddingSetup): Promise<NativeEmbeddingSettings> {
+  return parseNativeEmbeddingSettings(await requestJson(
+    nativeSettingsPath, { method: 'PUT', body: JSON.stringify(setup) }, modelSetupTimeout,
+  ))
+}
+
+export async function testNativeEmbeddingSettings(setup: NativeEmbeddingSetup): Promise<NativeEmbeddingProbe> {
+  const value = await requestJson(
+    `${nativeSettingsPath}/test`, { method: 'POST', body: JSON.stringify(setup) }, modelSetupTimeout,
+  )
+  if (typeof value === 'object' && value !== null && 'ok' in value && typeof value.ok === 'boolean'
+    && 'actual_dimensions' in value && (value.actual_dimensions === null || (
+      typeof value.actual_dimensions === 'number' && Number.isInteger(value.actual_dimensions)
+    ))
+    && 'latency_ms' in value && typeof value.latency_ms === 'number' && Number.isFinite(value.latency_ms)
+    && 'message' in value && typeof value.message === 'string') {
+    return {
+      ok: value.ok, actual_dimensions: value.actual_dimensions, latency_ms: value.latency_ms, message: value.message,
+    }
+  }
+  throw new ApiError('原生向量模型测试响应格式不正确', 502)
+}
 
 export type EmbeddingPreset = 'siliconflow_bge_m3' | 'openai_small' | 'compatible'
 

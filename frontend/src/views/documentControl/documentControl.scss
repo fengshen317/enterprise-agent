@@ -1,0 +1,178 @@
+@use '../../styles/variables' as *;
+@use '../../styles/knowledge';
+
+.document-control {
+  @include page-frame;
+  max-width: 1260px;
+  color: $ink;
+
+  p { line-height: 1.65; }
+  h1 { @include page-title; margin: 0; }
+  h2 { font-size: 19px; }
+  h3 { font-size: 16px; }
+  button:not(.document-control__primary) { @include knowledge.row-action; }
+  button:disabled { cursor: not-allowed; opacity: .58; }
+  a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid $green;
+    outline-offset: 2px;
+  }
+  input:not([type='checkbox']), select, textarea {
+    min-width: 0;
+    min-height: 36px;
+    padding: 7px 10px;
+    border: 1px solid $line;
+    border-radius: $control-radius;
+    background: $surface;
+    color: $ink;
+    font: inherit;
+  }
+  textarea { resize: vertical; }
+  label { color: $ink; }
+  progress { width: 100%; accent-color: $green; }
+
+  &__nav { display: flex; gap: 22px; margin-bottom: 22px; border-bottom: 1px solid $line; }
+  &__nav a {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 2px 11px;
+    border-bottom: 2px solid transparent;
+    color: $muted;
+    text-decoration: none;
+    &[aria-current='page'] { border-color: $green; color: $green; font-weight: 700; }
+  }
+  &__heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    margin-bottom: 20px;
+    overflow-wrap: anywhere;
+    p { margin: 5px 0 0; color: $muted; }
+  }
+  &__heading--catalog { @include knowledge.desktop-header; }
+  &__heading &__eyebrow { margin: 0 0 6px; color: $green; font-size: 13px; font-weight: 650; }
+  &__back { display: inline-block; margin: 0 0 12px; color: $green; font-size: 13px; }
+  &__toolbar, &__actions, &__segments { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  &__toolbar { justify-content: space-between; gap: 10px; margin: 0 0 16px; }
+  &__toolbar input[type='search'] { width: min(100%, 260px); }
+  &__actions { justify-content: flex-end; }
+  &__actions--footer { margin-top: 14px; }
+  &__segments button[aria-pressed='true'] { border-color: $green; background: $selection; color: $green; font-weight: 650; }
+  &__segments button span { margin-left: 6px; font-variant-numeric: tabular-nums; }
+
+  &__primary {
+    @include knowledge.row-action;
+    border-color: $green;
+    background: $green;
+    color: $on-green;
+    font-weight: 650;
+    &:hover { background: $green-hover; color: $on-green; }
+  }
+  &__catalog-section { margin: 22px 0 28px; }
+  &__catalog-section h2 { margin: 0 0 12px; }
+  &__catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 12px; }
+  &__catalog-card {
+    @include knowledge.desktop-surface;
+    display: grid;
+    grid-template-columns: 38px minmax(0, 1fr) auto;
+    align-items: start;
+    min-height: 100px;
+    gap: 12px;
+    padding: 16px;
+    color: $ink;
+    text-decoration: none;
+    overflow-wrap: anywhere;
+    &:hover { border-color: $green; background: $paper; }
+    strong { display: block; font-size: 16px; }
+    small, p { color: $muted; font-size: 12px; }
+    p { margin: 5px 0 0; }
+  }
+  &__catalog-icon { display: grid; width: 38px; height: 38px; place-items: center; border-radius: $control-radius; background: $knowledge-tint; color: $green; }
+  &__chevron { color: $green; font-size: 22px; line-height: 1; }
+  &__panel { @include knowledge.desktop-surface; }
+  &__table-wrap { overflow-x: auto; }
+  &__table {
+    @include knowledge.table(12px 14px);
+    @include knowledge.desktop-table;
+    min-width: 550px;
+    td { vertical-align: middle; }
+    th:first-child { width: 34%; }
+    th:nth-child(2) { width: 10%; }
+    th:nth-child(4) { width: 22%; }
+    th:last-child { width: 125px; }
+  }
+  &__badge {
+    @include knowledge.state;
+    &[data-status='released'] { background: $log-success-bg; color: $log-success; }
+    &[data-status='review'], &[data-status='approved'] { background: $log-warning-bg; color: $log-warning; }
+    &[data-status='returned'] { background: $log-error-bg; color: $log-error; }
+  }
+  &__empty, &__notice, &__error { padding: 12px 15px; border-radius: $control-radius; }
+  &__empty { margin: 0; color: $muted; background: $surface; }
+  &__notice { margin: 12px 0; color: $log-success; background: $log-success-bg; }
+  &__error { margin: 12px 0; color: $log-error; background: $log-error-bg; overflow-wrap: anywhere; }
+  &__muted { margin: 0; color: $muted; font-size: 13px; }
+
+  &__form { display: grid; gap: 14px; }
+  &__form > label, &__form-grid > label { display: grid; gap: 5px; font-size: 13px; font-weight: 650; }
+  &__form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  &__form--workflow { margin: 16px 0 0; padding: 14px; border: 1px solid $line; border-radius: $control-radius; background: $paper; }
+  &__members { margin: 0; padding: 10px; min-width: 0; border: 1px solid $line; border-radius: $control-radius; }
+  &__members legend { padding-inline: 4px; color: $green; font-weight: 650; }
+  &__member-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 7px 14px; margin-top: 9px; max-height: 12rem; overflow: auto; }
+  &__member-grid label { display: flex; align-items: center; gap: 6px; min-height: 28px; overflow-wrap: anywhere; }
+  &__member-grid input { accent-color: $green; }
+  &__answer h3 { margin: 19px 0 8px; }
+  &__source-list { display: grid; gap: 10px; margin: 0; padding-left: 24px; }
+  &__source-list li { padding: 9px 12px; border: 1px solid $line; border-radius: $control-radius; overflow-wrap: anywhere; }
+  &__source-list a { color: $green; font-weight: 650; }
+  &__source-list p { margin: 7px 0 0; white-space: pre-wrap; color: $muted; font-size: 13px; }
+  &__retrieval { padding: clamp(14px, 3vw, 24px); }
+  &__retrieval h2 { margin: 0 0 6px; }
+  &__retrieval-params, &__retrieval-source { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+  &__retrieval-params > label { display: grid; gap: 5px; width: 148px; max-width: 100%; font-size: 13px; font-weight: 650; }
+  &__retrieval-results { margin-top: 22px; padding-top: 14px; border-top: 1px solid $line; }
+  &__retrieval-results h3 { margin: 0 0 4px; color: $ink; }
+  &__retrieval-source { justify-content: space-between; align-items: center; }
+  &__retrieval-source strong { display: block; margin-bottom: 4px; }
+  &__retrieval-source button { flex-shrink: 0; }
+
+  &__inbox-list, &__receipt-list { margin: 0; padding: 0; list-style: none; }
+  &__inbox-list li, &__receipt-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; }
+  &__inbox-list li + li, &__receipt-list li + li, &__issue + &__issue { border-top: 1px solid $line; }
+  &__inbox-list p { margin: 3px 0 0; color: $muted; font-size: 13px; }
+  &__issue summary { padding: 13px 16px; color: $green; cursor: pointer; }
+  &__issue summary span + span { margin-left: 14px; font-size: 13px; }
+  &__receipt-list { padding-inline: 12px; background: $paper; }
+  &__receipt-list li { font-size: 13px; }
+  &__version-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
+  &__version-head h3 { margin: 0 0 5px; overflow-wrap: anywhere; }
+  &__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; color: $muted; font-size: 12px; }
+  &__parsing { display: grid; gap: 8px; margin-top: 12px; padding: 12px 14px; border: 1px solid $line; border-radius: $control-radius; background: $paper; }
+  &__parsing-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  &__parsing-head h3 { margin: 0 0 4px; }
+  &__parsing progress { height: 7px; }
+  &__parsing .document-control__error { margin: 0; }
+  &__parse-stage { font-weight: 650; font-size: 13px; }
+  &__parse-stage[data-status='ready'] { color: $log-success; }
+  &__parse-stage[data-status='failed'] { color: $log-error; }
+  &__parse-error { padding: 8px 10px; border-radius: $control-radius; background: $log-error-bg; color: $log-error; font-size: 13px; overflow-wrap: anywhere; }
+  &__parse-error p { margin: 0; }
+  &__comment { margin: 7px 0; padding: 8px 10px; border-left: 2px solid $green; background: $paper; overflow-wrap: anywhere; }
+  &__toolbar--version { margin-block: 14px 10px; }
+  &__version-select { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 13px; }
+  &__diff { padding: 12px; border: 1px solid $line; border-radius: $control-radius; }
+  &__diff h3 { margin: 0 0 7px; }
+  &__diff pre { max-height: 50dvh; overflow: auto; margin-bottom: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.6 $log-mono; }
+  &__diff pre span { display: block; padding-inline: 5px; }
+  &__diff [data-kind='added'] { color: $log-success; background: $log-success-bg; }
+  &__diff [data-kind='removed'] { color: $log-error; background: $log-error-bg; }
+  &__diff [data-kind='heading'] { color: $muted; }
+  .document-preview__reader { height: clamp(180px, 43dvh, 570px); }
+
+  @media (max-width: 600px) {
+    &__heading { flex-wrap: wrap; }
+    &__form-grid { grid-template-columns: 1fr; }
+    &__heading &__actions { justify-content: flex-start; }
+  }
+}

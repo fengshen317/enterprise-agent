@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4, uuid5
 
-from sqlalchemy import ColumnElement, or_, select
+from sqlalchemy import ColumnElement, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
@@ -18,6 +18,7 @@ from app.core.errors import ApplicationError
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentGrant, KnowledgeIndexedChunk
 from app.schemas.auth import ResourceScope
 from app.schemas.knowledge import KnowledgeChunk
+from app.services.embedding_profiles import EmbeddingProfiles
 from app.services.knowledge_migration import (
     READ_ONLY_MIGRATION_PHASES,
     REPLAY_LEGACY_PHASE,
@@ -39,6 +40,10 @@ RUN_QUERY_BATCH_SIZE = 500
 UPLOAD_RECONCILIATION_SECONDS = 120
 RRF_OFFSET = 60
 MIGRATION_CHECK_CONCURRENCY = 8
+CLAIMED_PROGRESS = 0.03
+ORIGINAL_READ_PROGRESS = 0.10
+TEXT_EXTRACTED_PROGRESS = 0.30
+VECTORS_WRITTEN_PROGRESS = 0.95
 IDENTIFIER_PATTERN = re.compile(r"[A-Z0-9]+(?:[-_./][A-Z0-9]+)*", re.ASCII)
 
 
@@ -90,17 +95,17 @@ class NativeKnowledge:
         self.settings = settings
         self.objects = objects
         self.vectors = vectors
+        self.embedding_profiles = EmbeddingProfiles(factory, settings)
 
     @classmethod
     def configured(cls, factory: async_sessionmaker[AsyncSession], settings: Settings) -> "NativeKnowledge":
         """从同一配置构造 API 与后台进程使用的服务。"""
         required = (
-            settings.knowledge_s3_url, settings.knowledge_qdrant_url, settings.knowledge_embedding_url,
-            settings.knowledge_embedding_model, settings.knowledge_s3_bucket,
+            settings.knowledge_s3_url, settings.knowledge_qdrant_url, settings.knowledge_s3_bucket,
             settings.knowledge_s3_access_key.get_secret_value(), settings.knowledge_s3_secret_key.get_secret_value(),
         )
         if not all(value.strip() for value in required):
-            raise ValueError("原生知识库需要配置 MinIO、Qdrant 和嵌入模型")
+            raise ValueError("原生知识库需要配置 MinIO 和 Qdrant")
         return cls(
             factory, settings,
             S3KnowledgeObjectStore(
@@ -331,6 +336,8 @@ class NativeKnowledge:
             doc.index_lease_until = now + timedelta(seconds=LEASE_SECONDS)
             doc.index_attempt += 1
             doc.status = "parsing"
+            doc.progress = CLAIMED_PROGRESS
+            doc.error_code = doc.error_message = None
             doc.updated_at = now
             return KnowledgeBuild(
                 run_id, doc.id, kb.id, kb.workspace_id, doc.name, doc.object_key, doc.sha256,
@@ -360,11 +367,27 @@ class NativeKnowledge:
         async with asyncio.timeout(BUILD_TIMEOUT_SECONDS):
             return "indexed" if await self._build(work) else "source_changed"
 
+    async def _record_progress(self, work: KnowledgeBuild, progress: float) -> bool:
+        """记录原件提取和批次索引进度，仅允许当前租约更新。"""
+        if work.shadow:
+            return True
+        now = datetime.now(UTC)
+        async with self.factory.begin() as session:
+            updated = await session.scalar(update(KnowledgeDocument).where(
+                KnowledgeDocument.id == work.document_id,
+                KnowledgeDocument.pending_run_id == work.id,
+                KnowledgeDocument.status == "parsing",
+                KnowledgeDocument.index_lease_until > now,
+            ).values(progress=progress).returning(KnowledgeDocument.id))
+        return updated is not None
+
     async def _build(self, work: KnowledgeBuild) -> bool:
         """预备本次片段和向量，通过条件更新激活完整运行。"""
         data = await self.objects.read(work.object_key, max_bytes=self.settings.knowledge_max_file_bytes)
         if hashlib.sha256(data).hexdigest() != work.digest:
             raise ApplicationError("KNOWLEDGE_FILE_CORRUPT", "文件校验失败", 502)
+        if not await self._record_progress(work, ORIGINAL_READ_PROGRESS):
+            return False
         chunks = await asyncio.to_thread(
             parse_knowledge_document, work.filename, data,
             tesseract_command=self.settings.knowledge_tesseract_command or None,
@@ -373,11 +396,14 @@ class NativeKnowledge:
         )
         if not chunks:
             raise ApplicationError("KNOWLEDGE_NO_TEXT", "文件中没有可检索正文", 422)
-        collection = self.vectors.collection(work.model, work.revision)
-        await self.vectors.ensure_collection(collection)
+        if not await self._record_progress(work, TEXT_EXTRACTED_PROGRESS):
+            return False
+        embedding = await self.embedding_profiles.resolve(work.model, work.revision)
+        collection = self.vectors.collection(work.model, work.revision, dimensions=embedding.dimensions)
+        await self.vectors.ensure_collection(collection, dimensions=embedding.dimensions)
         for start in range(0, len(chunks), VECTOR_BATCH_SIZE):
             batch = chunks[start : start + VECTOR_BATCH_SIZE]
-            vectors = await self.vectors.embed(work.model, [chunk.text for chunk in batch])
+            vectors = await self.vectors.embed(embedding, [chunk.text for chunk in batch])
             ids = [uuid5(work.id, str(i)) for i in range(start, start + len(batch))]
             async with self.factory.begin() as session:
                 doc = await session.get(KnowledgeDocument, work.document_id, with_for_update=True)
@@ -403,6 +429,10 @@ class NativeKnowledge:
                 }
                 for chunk_id, vector in zip(ids, vectors, strict=True)
             ])
+            fraction = (start + len(batch)) / len(chunks)
+            progress = TEXT_EXTRACTED_PROGRESS + (VECTORS_WRITTEN_PROGRESS - TEXT_EXTRACTED_PROGRESS) * fraction
+            if not await self._record_progress(work, progress):
+                return False
         async with self.factory.begin() as session:
             if work.shadow:
                 kb = await session.get(KnowledgeBase, work.kb_id, with_for_update=True)
@@ -426,7 +456,7 @@ class NativeKnowledge:
             doc.pending_run_id = None
             doc.index_lease_until = None
             doc.status = "ready"
-            if doc.version_root_id is None and doc.published_at is None:
+            if doc.is_current and doc.version_root_id is None and doc.published_at is None:
                 doc.published_at = now
             doc.progress = 1
             doc.chunk_count = len(chunks)
@@ -533,6 +563,7 @@ class NativeKnowledge:
             or_(KnowledgeBase.visibility == "workspace", KnowledgeBase.owner_user_id == scope.user_id),
             KnowledgeDocument.status.not_in(("deleting", "delete_failed")), readable,
             KnowledgeDocument.is_current.is_(True),
+            or_(KnowledgeBase.control_kind.is_(None), KnowledgeDocument.published_at.is_not(None)),
             KnowledgeBase.backend == ("ragflow" if shadow else "native"),
         )
         if shadow:
@@ -554,8 +585,9 @@ class NativeKnowledge:
                 groups.setdefault((model, revision), []).append(run)
         candidates: dict[UUID, tuple[float, float | None]] = {}
         for (model, revision), runs in groups.items():
-            vector = (await self.vectors.embed(model, [query]))[0]
-            collection = self.vectors.collection(model, revision)
+            embedding = await self.embedding_profiles.resolve(model, revision)
+            vector = (await self.vectors.embed(embedding, [query]))[0]
+            collection = self.vectors.collection(model, revision, dimensions=embedding.dimensions)
             hits = []
             for offset in range(0, len(runs), RUN_QUERY_BATCH_SIZE):
                 hits.extend(await self.vectors.query(

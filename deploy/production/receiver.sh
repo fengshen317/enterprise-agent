@@ -397,7 +397,7 @@ fi
 if (( native_mode )); then
   phase=prepare_native_dependencies
   native_compose -f "$next_file" up -d --no-build --wait --wait-timeout 180 \
-    knowledge-objects-init knowledge-vectors knowledge-embedding
+    knowledge-objects-init knowledge-vectors knowledge-embedding knowledge-embedding-config-init
   native_compose -f "$next_file" run --rm --no-deps -T --entrypoint python api - <<'PY'
 import asyncio
 

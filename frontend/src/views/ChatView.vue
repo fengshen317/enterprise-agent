@@ -623,7 +623,8 @@ watch(knowledgeId, async (id, _previous, onCleanup) => {
     const base = await getKnowledgeBase(id)
     if (!current) return
     knowledge.value = base
-    if (base.status !== 'ready') knowledgeError.value = '这个知识库暂不可用，移除后可以继续提问。'
+    if (base.control_kind) knowledgeError.value = '请在文控工作台发起此库的问答。'
+    else if (base.status !== 'ready') knowledgeError.value = '这个知识库暂不可用，移除后可以继续提问。'
   } catch {
     if (current) knowledgeError.value = '无法读取所选知识库。请确认访问权限，或移除后继续提问。'
   }
@@ -971,6 +972,10 @@ onBeforeUnmount(() => {
                 role="alert"
               >
                 {{ knowledgeError }}
+                <RouterLink
+                  v-if="knowledge?.control_kind"
+                  :to="{ name: 'controlled-library', params: { kbId: knowledge.id } }"
+                >打开受控库</RouterLink>
               </p>
             </div>
             <div

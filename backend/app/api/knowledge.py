@@ -373,9 +373,10 @@ async def list_document_chunks(
     scope: ScopeDependency,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    index_run_id: Annotated[UUID | None, Query()] = None,
 ) -> KnowledgeChunkPage:
     """读取文档只读分块列表。"""
-    return await service(request).list_document_chunks(scope, document_id, offset, limit)
+    return await service(request).list_document_chunks(scope, document_id, offset, limit, index_run_id=index_run_id)
 
 
 @router.post("/knowledge-documents/{document_id}/parse", response_model=KnowledgeDocumentView)
