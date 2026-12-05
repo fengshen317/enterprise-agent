@@ -281,10 +281,19 @@ restore_release() {
     compose -f "$rollback_file" up -d --no-deps --no-build --pull never --wait --wait-timeout 150 api web
   fi
 }
+prepare_native_dependencies() {
+  local override="$1"
+  local service
+  # Compose --wait 等待长驻服务。一次性初始化单独执行，以进程退出码判断是否完成。
+  native_compose -f "$override" up -d --no-build --wait --wait-timeout 180 \
+    knowledge-objects knowledge-vectors knowledge-embedding || return
+  for service in knowledge-objects-init knowledge-embedding-config-init; do
+    native_compose -f "$override" run --rm --no-deps -T "$service" </dev/null || return
+  done
+}
 restore_native_dependencies() {
   local compose_profile="$previous_profile"
-  native_compose -f "$rollback_file" up -d --no-build --wait --wait-timeout 180 \
-    knowledge-objects-init knowledge-vectors knowledge-embedding knowledge-embedding-config-init
+  prepare_native_dependencies "$rollback_file"
 }
 finish() {
   local result=$? revision
@@ -433,8 +442,7 @@ release_compose -f "$next_file" config --quiet
 if (( native_mode )); then
   phase=prepare_native_dependencies
   native_dependencies_started=1
-  native_compose -f "$next_file" up -d --no-build --wait --wait-timeout 180 \
-    knowledge-objects-init knowledge-vectors knowledge-embedding knowledge-embedding-config-init
+  prepare_native_dependencies "$next_file"
   native_compose -f "$next_file" run --rm --no-deps -T --entrypoint python api - <<'PY'
 import asyncio
 

@@ -95,14 +95,20 @@ case "$1" in
     shift 2
     for service; do
       case "$service" in
-        knowledge-objects-init) echo initialized > "$MOCK_STATE/knowledge-objects" ;;
-        knowledge-vectors|knowledge-embedding) echo running > "$MOCK_STATE/$service" ;;
+        knowledge-objects|knowledge-vectors|knowledge-embedding) echo running > "$MOCK_STATE/$service" ;;
+        knowledge-objects-init|knowledge-embedding-config-init) exit 70 ;;
         *) awk -v service="$service" '$1 == service ":" {matched=1; next}
           matched && $1 == "image:" {gsub(/"/, "", $2); print $2; exit}' "$override" > "$MOCK_STATE/$service" ;;
       esac
     done
     ;;
-  run) cat >/dev/null; [[ "${MOCK_EMBED_FAIL:-0}" == 0 ]] ;;
+  run)
+    if [[ "${*: -1}" == knowledge-objects-init || "${*: -1}" == knowledge-embedding-config-init ]]; then
+      [[ -s "$MOCK_STATE/knowledge-objects" ]]
+    else
+      cat >/dev/null; [[ "${MOCK_EMBED_FAIL:-0}" == 0 ]]
+    fi
+    ;;
   exec)
     case "$3:$4" in
       api:python) cat >/dev/null ;;
