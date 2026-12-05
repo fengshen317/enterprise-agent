@@ -20,7 +20,6 @@ import CapabilityCenterView from './views/capabilities/CapabilityCenterView.vue'
 import SkillEditorView from './views/capabilities/SkillEditorView.vue'
 import KnowledgeDetailView from './views/knowledge/KnowledgeDetailView.vue'
 import KnowledgeDocumentView from './views/knowledge/KnowledgeDocumentView.vue'
-import KnowledgeListView from './views/knowledge/KnowledgeListView.vue'
 import MaterialsView from './views/MaterialsView.vue'
 import SchedulesView from './views/SchedulesView.vue'
 import { legacyConnectorsRoute, legacyPluginsRoute } from './views/capabilities/capabilityRoutes'
@@ -47,12 +46,12 @@ const router = createRouter({
     { path: '/capabilities/skills/:skillId', component: SkillEditorView, meta: { title: '能力中心' } },
     legacyConnectorsRoute,
     { path: '/system', component: SystemStatusView, meta: { title: '系统概览' } },
-    { path: '/knowledge', component: KnowledgeListView, meta: { title: '知识库' } },
+    { path: '/knowledge', redirect: { name: 'document-control' } },
     { path: '/knowledge/documents/:documentId', name: 'knowledge-document', component: KnowledgeDocumentView, meta: { title: '文档原文' } },
-    { path: '/knowledge/:kbId', component: KnowledgeDetailView, meta: { title: '知识库' } },
+    { path: '/knowledge/:kbId', component: KnowledgeDetailView, meta: { title: '知识库详情' } },
     {
       path: '/document-control', name: 'document-control',
-      component: () => import('./views/documentControl/DocumentControlView.vue'), meta: { title: '文控工作台' },
+      component: () => import('./views/documentControl/DocumentControlView.vue'), meta: { title: '知识库' },
     },
     {
       path: '/document-control/inbox', name: 'document-control-inbox',

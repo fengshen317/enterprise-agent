@@ -56,6 +56,8 @@
   &__toolbar { justify-content: space-between; gap: 10px; margin: 0 0 16px; }
   &__toolbar input[type='search'] { width: min(100%, 260px); }
   &__actions { justify-content: flex-end; }
+  &__row-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  &__row-actions button { white-space: nowrap; }
   &__actions--footer { margin-top: 14px; }
   &__segments button[aria-pressed='true'] { border-color: $green; background: $selection; color: $green; font-weight: 650; }
   &__segments button span { margin-left: 6px; font-variant-numeric: tabular-nums; }
@@ -100,10 +102,12 @@
     th:nth-child(2) { width: 10%; }
     th:nth-child(4) { width: 22%; }
     th:last-child { width: 125px; }
+    &--working th:last-child { width: 192px; }
   }
   &__badge {
     @include knowledge.state;
     &[data-status='released'] { background: $log-success-bg; color: $log-success; }
+    &[data-status='ready-for-review'] { background: $selection; color: $green; }
     &[data-status='review'], &[data-status='approved'] { background: $log-warning-bg; color: $log-warning; }
     &[data-status='returned'] { background: $log-error-bg; color: $log-error; }
   }
@@ -117,6 +121,8 @@
   &__form > label, &__form-grid > label { display: grid; gap: 5px; font-size: 13px; font-weight: 650; }
   &__form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   &__form--workflow { margin: 16px 0 0; padding: 14px; border: 1px solid $line; border-radius: $control-radius; background: $paper; }
+  &__review-target { display: flex; align-items: baseline; gap: 8px; margin: 0 0 16px; overflow-wrap: anywhere; }
+  &__review-target > span { flex-shrink: 0; }
   &__members { margin: 0; padding: 10px; min-width: 0; border: 1px solid $line; border-radius: $control-radius; }
   &__members legend { padding-inline: 4px; color: $green; font-weight: 650; }
   &__member-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 7px 14px; margin-top: 9px; max-height: 12rem; overflow: auto; }

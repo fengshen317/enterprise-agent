@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
-import { type LibraryWorkflow, getLibraryWorkflow } from '../../api/documentControl'
+import { type LibraryWorkflow, getLibraryWorkflow, submitControlledVersion } from '../../api/documentControl'
 import * as knowledge from '../../api/knowledge'
 import { settingsFromForm, defaultParserForm } from '../knowledge/knowledgeUi'
 import ControlledLibrary from './ControlledLibrary.vue'
@@ -8,6 +8,7 @@ import ControlledLibrary from './ControlledLibrary.vue'
 vi.mock('../../api/documentControl', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/documentControl')>(),
   getLibraryWorkflow: vi.fn(),
+  submitControlledVersion: vi.fn(),
 }))
 vi.mock('../../api/knowledge', async importOriginal => ({
   ...await importOriginal<typeof knowledge>(),
@@ -68,7 +69,7 @@ it('对解析完成的草稿发起重解析后留在详情中查看待处理状�
   try {
     await flushPromises()
     await view.findAll('button').find(button => button.text().startsWith('待处理版本'))!.trigger('click')
-    await view.get('tbody button').trigger('click')
+    await view.findAll('tbody button').find(button => button.text() === '版本详情')!.trigger('click')
     await flushPromises()
     expect(view.get('dialog').text()).toContain('提交审批')
     await view.findAll('dialog button').find(button => button.text() === '重新解析')!.trigger('click')
@@ -83,6 +84,44 @@ it('对解析完成的草稿发起重解析后留在详情中查看待处理状�
     await vi.advanceTimersByTimeAsync(5000)
     expect(view.get('dialog progress').attributes('value')).toBe('1')
     expect(view.get('dialog').text()).toContain('提交审批')
+  } finally {
+    view.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('解析完成后从待处理列表直接选择审批人并送审', async () => {
+  vi.useFakeTimers()
+  let latest = { ...draft, status: 'parsing' }
+  vi.mocked(knowledge.getKnowledgeDocument).mockImplementation(async id => id === draft.id ? latest : published)
+  vi.mocked(submitControlledVersion).mockImplementation(async (_, reviewerId) => {
+    vi.mocked(getLibraryWorkflow).mockResolvedValue({
+      ...workflow,
+      revisions: [{ ...workflow.revisions[0]!, status: 'review', reviewer_id: reviewerId }],
+    })
+  })
+  const view = openLibrary()
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text().startsWith('待处理版本'))!.trigger('click')
+    const row = view.get('tbody tr')
+    expect(row.text()).not.toContain('待送审')
+    expect(row.text()).not.toContain('提交审批')
+
+    latest = draft
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(row.text()).toContain('待送审')
+    await row.findAll('button').find(button => button.text() === '提交审批')!.trigger('click')
+    const dialog = view.get('dialog')
+    expect(dialog.text()).toContain(draft.name)
+    expect(dialog.get('button[type="submit"]').attributes('disabled')).toBeDefined()
+    await dialog.get('select').setValue('reviewer')
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(submitControlledVersion).toHaveBeenCalledExactlyOnceWith(draft.id, 'reviewer')
+    expect(view.find('dialog').exists()).toBe(false)
+    expect(view.get('tbody tr').text()).toContain('待审批')
+    expect(view.get('tbody tr').text()).not.toContain('提交审批')
   } finally {
     view.unmount()
     vi.useRealTimers()

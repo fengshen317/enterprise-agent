@@ -623,7 +623,7 @@ watch(knowledgeId, async (id, _previous, onCleanup) => {
     const base = await getKnowledgeBase(id)
     if (!current) return
     knowledge.value = base
-    if (base.control_kind) knowledgeError.value = '请在文控工作台发起此库的问答。'
+    if (base.control_kind) knowledgeError.value = '请进入「知识库」，打开对应的受控库后提问。'
     else if (base.status !== 'ready') knowledgeError.value = '这个知识库暂不可用，移除后可以继续提问。'
   } catch {
     if (current) knowledgeError.value = '无法读取所选知识库。请确认访问权限，或移除后继续提问。'

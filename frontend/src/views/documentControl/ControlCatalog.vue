@@ -89,7 +89,7 @@ onBeforeUnmount(() => { alive = false })
 <template>
   <header class="document-control__heading document-control__heading--catalog">
     <div>
-      <h1>受控文件库</h1>
+      <h1>知识库</h1>
       <p>按部门或项目查阅现行文件。</p>
     </div>
     <button

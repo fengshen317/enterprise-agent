@@ -11,6 +11,10 @@ export const revisionLabels = {
 
 export type RevisionStatus = keyof typeof revisionLabels
 
+export function canSubmitControlRevision(documentStatus?: string, revisionStatus?: RevisionStatus): boolean {
+  return documentStatus === 'ready' && (revisionStatus === 'draft' || revisionStatus === 'returned')
+}
+
 export interface ControlledRevision {
   document_id: string
   status: RevisionStatus

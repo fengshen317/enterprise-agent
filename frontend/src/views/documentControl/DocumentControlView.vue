@@ -14,7 +14,7 @@ const inInbox = computed(() => route.name === 'document-control-inbox')
   <section class="document-control">
     <nav
       class="document-control__nav"
-      aria-label="文控工作台导航"
+      aria-label="知识库导航"
     >
       <RouterLink
         :to="{ name: 'document-control' }"

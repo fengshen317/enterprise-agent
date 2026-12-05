@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import {
-  acknowledgeControlIssue, decideControlledVersion, releaseControlledVersion, revisionLabels, submitControlledVersion,
+  acknowledgeControlIssue, canSubmitControlRevision, decideControlledVersion, releaseControlledVersion, revisionLabels, submitControlledVersion,
   type LibraryWorkflow, type ReceiptTask, type ReviewTask, type RevisionStatus,
 } from '../../api/documentControl'
 import {
@@ -12,6 +12,7 @@ import DocumentPreview from '../knowledge/DocumentPreview.vue'
 import { progressLabel, timeLabel } from '../knowledge/knowledgeUi'
 import ControlChunks from './ControlChunks.vue'
 import ControlDialog from './ControlDialog.vue'
+import ControlReviewForm from './ControlReviewForm.vue'
 import { documentProcessing, originalSaveFailed, parseStage } from './controlParsing'
 
 const props = defineProps<{
@@ -51,14 +52,12 @@ const parseError = ref('')
 const parseNotice = ref('')
 const busy = ref(false)
 const retryDiff = ref(0)
-const reviewerId = ref('')
 const comment = ref('')
 const recipientIds = ref<string[]>([])
 const recipientSearch = ref('')
 const members = computed(() => props.workflow?.members ?? [])
 const filteredMembers = computed(() => members.value.filter(item => item.display_name.toLowerCase().includes(recipientSearch.value.trim().toLowerCase())))
-const canSubmit = computed(() => props.canManage && selected.value?.status === 'ready'
-  && ['draft', 'returned'].includes(activeStatus.value))
+const canSubmit = computed(() => props.canManage && canSubmitControlRevision(selected.value?.status, activeStatus.value))
 const canCompare = computed(() => !!selected.value && !!baseline.value && selected.value.id !== baseline.value)
 const canReview = computed(() => props.review && selected.value?.id === props.review.document_id && selected.value.status === 'ready')
 const canRevise = computed(() => props.canManage && (selected.value?.is_current || ['draft', 'returned'].includes(activeStatus.value)))
@@ -100,7 +99,6 @@ function selectVersion(event: Event): void {
   actionError.value = ''
   parseError.value = ''
   parseNotice.value = ''
-  reviewerId.value = ''
   recipientIds.value = []
   recipientSearch.value = ''
 }
@@ -126,10 +124,10 @@ async function perform(action: () => Promise<void>, notice: string): Promise<voi
   }
 }
 
-function submit(): void {
+function submit(reviewerId: string): void {
   const doc = selected.value
-  if (doc && reviewerId.value && canSubmit.value) {
-    void perform(() => submitControlledVersion(doc.id, reviewerId.value), '已提交审批。')
+  if (doc && canSubmit.value) {
+    void perform(() => submitControlledVersion(doc.id, reviewerId), '已提交审批。')
   }
 }
 
@@ -530,50 +528,14 @@ v-for="(line, index) in content.lines"
           </button>
         </div>
       </div>
-      <form
+      <ControlReviewForm
         v-else-if="canSubmit"
-        class="document-control__form document-control__form--workflow"
-        @submit.prevent="submit"
-      >
-        <label>指定审批人
-          <select
-            v-model="reviewerId"
-            required
-            :disabled="busy || members.length < 2"
-          >
-            <option
-              disabled
-              value=""
-            >请选择审批人</option>
-            <option
-              v-for="member in members"
-              :key="member.user_id"
-              :value="member.user_id"
-            >{{ member.display_name }}</option>
-          </select>
-        </label>
-        <p
-          v-if="members.length < 2"
-          class="document-control__muted"
-        >
-          当前空间暂无其他可用审批人。
-        </p>
-        <p
-          v-else
-          class="document-control__muted"
-        >
-          请选择一位未上传此版本的成员。
-        </p>
-        <div class="document-control__actions">
-          <button
-            type="submit"
-            class="document-control__primary"
-            :disabled="busy || !reviewerId"
-          >
-            提交审批
-          </button>
-        </div>
-      </form>
+        :key="selected.id"
+        class="document-control__form--workflow"
+        :members="members"
+        :busy="busy"
+        @submit="submit"
+      />
       <form
         v-else-if="canManage && activeStatus === 'approved'"
         class="document-control__form document-control__form--workflow"

@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { getLibraryWorkflow, revisionLabels, type LibraryWorkflow } from '../../api/documentControl'
+import { canSubmitControlRevision, getLibraryWorkflow, revisionLabels, submitControlledVersion, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
 import { getKnowledgeBase, getKnowledgeDocument, listKnowledgeDocuments, type KnowledgeBase, type KnowledgeDocument } from '../../api/knowledge'
 import { progressLabel, statusLabel, timeLabel } from '../knowledge/knowledgeUi'
 import { documentProcessing, parseStage } from './controlParsing'
+import ControlDialog from './ControlDialog.vue'
 import ControlQuestion from './ControlQuestion.vue'
 import ControlRetrievalTest from './ControlRetrievalTest.vue'
+import ControlReviewForm from './ControlReviewForm.vue'
 import ControlUpload from './ControlUpload.vue'
 import ControlVersion from './ControlVersion.vue'
 
@@ -23,6 +25,10 @@ const notice = ref('')
 const questionOpen = ref(false)
 const selection = ref<{ id: string; page?: number }>()
 const upload = ref<{ parent?: KnowledgeDocument }>()
+const reviewDocumentId = ref<string>()
+const reviewBusy = ref(false)
+const reviewError = ref('')
+const listRevisionLabels = { ...revisionLabels, 'ready-for-review': '待送审' }
 const revisions = computed(() => new Map(workflow.value?.revisions.map(item => [item.document_id, item])))
 const allDocuments = computed(() => new Map([...documents.value, ...working.value].map(item => [item.id, item])))
 const publishedVersionByRoot = computed(() => new Map(documents.value.map(item => [item.version_root_id ?? item.id, item.version_number ?? 1])))
@@ -37,6 +43,7 @@ const filtered = computed(() => {
   const rows = workflowTab.value === 'working' ? pendingDocuments.value : documents.value
   return rows.filter(item => item.name.toLowerCase().includes(search))
 })
+const reviewTarget = computed(() => pendingDocuments.value.find(file => file.id === reviewDocumentId.value && canSubmitReview(file)))
 const pollDelay = 5000
 const detailBatchSize = 12
 let alive = true
@@ -112,6 +119,38 @@ function workflowChanged(message: string): void {
 
 function openVersion(id: string, page?: number): void {
   selection.value = { id, page }
+}
+
+function canSubmitReview(file: KnowledgeDocument): boolean {
+  return !!kb.value?.can_manage && canSubmitControlRevision(file.status, revisions.value.get(file.id)?.status)
+}
+
+function listRevisionStatus(file: KnowledgeDocument): RevisionStatus | 'ready-for-review' {
+  const status = revisions.value.get(file.id)?.status ?? 'released'
+  return status === 'draft' && canSubmitReview(file) ? 'ready-for-review' : status
+}
+
+function openReview(file: KnowledgeDocument): void {
+  reviewError.value = ''
+  reviewDocumentId.value = file.id
+}
+
+async function submitReview(reviewerId: string): Promise<void> {
+  const file = reviewTarget.value
+  if (!file || reviewBusy.value) return
+  reviewBusy.value = true
+  reviewError.value = ''
+  try {
+    await submitControlledVersion(file.id, reviewerId)
+    if (!alive) return
+    reviewDocumentId.value = undefined
+    notice.value = '已提交审批。'
+    await load()
+  } catch (value) {
+    if (alive) reviewError.value = value instanceof Error ? value.message : '提交审批失败，请重试。'
+  } finally {
+    reviewBusy.value = false
+  }
 }
 
 function startVersion(parent: KnowledgeDocument): void {
@@ -301,6 +340,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       <table
         v-if="filtered.length"
         class="document-control__table"
+        :class="{ 'document-control__table--working': workflowTab === 'working' }"
       >
         <thead>
           <tr>
@@ -337,8 +377,8 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             <td>
               <span
                 class="document-control__badge"
-                :data-status="revisions.get(file.id)?.status ?? 'released'"
-              >{{ revisionLabels[revisions.get(file.id)?.status ?? 'released'] }}</span>
+                :data-status="listRevisionStatus(file)"
+              >{{ listRevisionLabels[listRevisionStatus(file)] }}</span>
             </td>
             <td v-if="kb.can_manage">
               <span
@@ -352,12 +392,23 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             </td>
             <td>{{ timeLabel(file.published_at || file.updated_at) }}</td>
             <td>
-              <button
-                type="button"
-                @click="openVersion(file.id)"
-              >
-                {{ workflowTab === 'working' ? '版本详情' : '查看原文' }}
-              </button>
+              <div class="document-control__row-actions">
+                <button
+                  type="button"
+                  @click="openVersion(file.id)"
+                >
+                  {{ workflowTab === 'working' ? '版本详情' : '查看原文' }}
+                </button>
+                <button
+                  v-if="workflowTab === 'working' && canSubmitReview(file)"
+                  type="button"
+                  class="document-control__primary"
+                  :disabled="reviewBusy || loading"
+                  @click="openReview(file)"
+                >
+                  提交审批
+                </button>
+              </div>
             </td>
           </tr>
         </tbody>
@@ -384,6 +435,31 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     @close="upload = undefined"
     @uploaded="uploaded"
   />
+  <ControlDialog
+    v-if="reviewTarget"
+    title="提交审批"
+    compact
+    :busy="reviewBusy"
+    @close="reviewDocumentId = undefined"
+  >
+    <p class="document-control__review-target">
+      <strong>{{ reviewTarget.name }}</strong>
+      <span class="document-control__badge">V{{ reviewTarget.version_number ?? 1 }}</span>
+    </p>
+    <p
+      v-if="reviewError"
+      class="document-control__error"
+      role="alert"
+    >
+      {{ reviewError }}
+    </p>
+    <ControlReviewForm
+      :key="reviewTarget.id"
+      :members="workflow?.members ?? []"
+      :busy="reviewBusy"
+      @submit="submitReview"
+    />
+  </ControlDialog>
   <ControlVersion
     v-if="selection"
     :key="selection.id"

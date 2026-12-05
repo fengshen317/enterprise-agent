@@ -123,7 +123,7 @@ flowchart LR
 - **维护与发布。** 上传通过按钮或拖入打开队列，在提交前选择继承库权限或指定读者。每个文件有自己的进度、失败原因和重试。文档行提供“上传新版”，版本页显示提交人、说明、正文增删以及提取不完整的提示。发布与回退都可先核对变更。普通成员只见获准查看的版本和操作。
 - **用库提问。** 将选中的库带入聊天输入框，显示可移除的库名。引用可定位到当时的版本和页码、段落或表格范围。库失效、文档撤权或旧引用只有摘录时，给出与实际可用内容一致的反馈。
 
-前端已接入[库列表](../../frontend/src/views/knowledge/KnowledgeListView.vue)、[库详情](../../frontend/src/views/knowledge/KnowledgeDetailView.vue)、[文档管理](../../frontend/src/views/knowledge/DocumentsTab.vue)和[API 封装](../../frontend/src/api/knowledge.ts)。文档页每次请求 20 条，由服务端按文件名搜索、按类型和状态筛选，并按更新时间、文件名和文档 ID 排序。页数、筛选选项和轮询状态均从有权读取的生效文档计算。迁移期旧文档列表继续返回数组。
+前端使用[受控库目录](../../frontend/src/views/documentControl/ControlCatalog.vue)作为统一知识库入口，旧 `/knowledge` 列表地址跳转至该目录。既有的[库详情](../../frontend/src/views/knowledge/KnowledgeDetailView.vue)、[文档管理](../../frontend/src/views/knowledge/DocumentsTab.vue)及[API 封装](../../frontend/src/api/knowledge.ts)继续支持兼容访问。既有详情的文档页每次请求 20 条，由服务端按文件名搜索、按类型和状态筛选，并按更新时间、文件名和文档 ID 排序。页数、筛选选项和轮询状态均从有权读取的生效文档计算。迁移期旧文档列表继续返回数组。
 
 ### 预览传输契约
 
