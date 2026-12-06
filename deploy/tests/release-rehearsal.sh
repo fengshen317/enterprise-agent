@@ -85,6 +85,55 @@ check_message() {
   [[ "$(sql "$1" -c "SELECT content FROM messages WHERE id = '$fixture_message_id'")" == "$fixture_message" ]]
 }
 
+document_control_snapshot() {
+  sql "$1" <<'SQL'
+SELECT jsonb_build_object(
+  'libraries', (SELECT jsonb_agg(to_jsonb(b) - '{access_scope,permissions_revision,control_group_id,online_editing_enabled}'::text[] ORDER BY b.id) FROM knowledge_bases b),
+  'versions', (SELECT jsonb_agg(to_jsonb(d) - '{edit_baseline_id,enforce_edit_baseline,editor_user_ids}'::text[] ORDER BY d.id) FROM knowledge_documents d),
+  'grants', (SELECT jsonb_agg(g ORDER BY g.document_id, g.user_id) FROM knowledge_document_grants g),
+  'reviews', (SELECT jsonb_agg(to_jsonb(r) - 'candidate_sha256' ORDER BY r.document_id) FROM document_control_revisions r),
+  'issues', (SELECT jsonb_agg(i ORDER BY i.id) FROM document_control_issues i),
+  'receipts', (SELECT jsonb_agg(s ORDER BY s.issue_id, s.user_id) FROM document_control_receipts s),
+  'events', (SELECT jsonb_agg(to_jsonb(e) - 'candidate_sha256' ORDER BY e.id) FROM document_control_events e)
+);
+SQL
+}
+
+check_document_control_upgrade() {
+  local old_revision=0041_document_control database=enterprise_agent_control_upgrade restored=enterprise_agent_control_restored
+  local fixture backup snapshot
+  fixture="$(dirname -- "$0")/document-control-upgrade-fixture.sql"
+  backup="$rehearsal_dir/document-control-0041.dump"
+  snapshot="$rehearsal_dir/document-control-0041.json"
+
+  compose exec -T db createdb -U "$EA_DATABASE_USER" "$database"
+  EA_DATABASE_NAME="$database" compose run -T --rm --no-deps api alembic upgrade "$old_revision"
+  [[ "$(sql "$database" -c 'SELECT version_num FROM alembic_version')" == "$old_revision" ]]
+  sql "$database" < "$fixture"
+  document_control_snapshot "$database" > "$snapshot"
+  compose exec -T db pg_dump -U "$EA_DATABASE_USER" -d "$database" -Fc > "$backup"
+
+  EA_DATABASE_NAME="$database" compose run -T --rm --no-deps api alembic upgrade head
+  [[ "$(sql "$database" -c 'SELECT version_num FROM alembic_version')" == "$candidate_revision" ]]
+  document_control_snapshot "$database" | cmp "$snapshot" -
+  [[ "$(sql "$database" <<'SQL'
+SELECT
+  (SELECT count(*) = 2 AND bool_and(r.candidate_sha256 = d.sha256)
+   FROM document_control_revisions r JOIN knowledge_documents d ON d.id = r.document_id)
+  AND (SELECT count(*) = 2 AND bool_and(candidate_sha256 IS NULL) FROM document_control_events)
+  AND (SELECT count(*) = 1 AND bool_and(access_scope = 'workspace' AND permissions_revision = 0
+                                       AND NOT online_editing_enabled) FROM knowledge_bases);
+SQL
+  )" == t ]]
+
+  compose exec -T db createdb -U "$EA_DATABASE_USER" "$restored"
+  compose exec -T db pg_restore --exit-on-error --single-transaction --no-owner --no-privileges \
+    -U "$EA_DATABASE_USER" -d "$restored" < "$backup"
+  [[ "$(sql "$restored" -c 'SELECT version_num FROM alembic_version')" == "$old_revision" ]]
+  document_control_snapshot "$restored" | cmp "$snapshot" -
+  echo '文控 0041 数据升级和独立恢复通过。原版本、受限授权、在办审批、发放、签收及事件保留，审批指纹按原件补齐。'
+}
+
 report_failure() {
   local status=$?
   if (( status != 0 )); then
@@ -191,6 +240,7 @@ check_web
 [[ -z "$(browser_compose ps -q browser-runner)" ]]
 [[ "$(sql "$upgraded_db" -c 'SELECT version_num FROM alembic_version')" == "$candidate_revision" ]]
 echo "备份恢复到独立数据库通过，旧 API 就绪，升级数据库仍保留。"
+check_document_control_upgrade
 
 # 凭据仅用于隔离 CI 栈。探针使用与生产一致的本地模型生成向量。
 export EA_KNOWLEDGE_MINIO_ROOT_USER=release-rehearsal-admin

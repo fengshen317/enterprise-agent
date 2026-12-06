@@ -83,12 +83,17 @@ case "$1" in
     esac
     ;;
   stop)
+    printf '%s\n' "$*" >> "$MOCK_STATE/service-actions"
     if [[ " $* " == *' browser-runner '* ]]; then : > "$MOCK_STATE/browser-runner"; fi
     if [[ " $* " == *' ragflow '* ]]; then
       [[ -s "$MOCK_STATE/knowledge-worker" && -s "$MOCK_STATE/knowledge-preview" ]]
       : > "$MOCK_STATE/ragflow"
       : > "$MOCK_STATE/ragflow-objects"
     fi
+    ;;
+  start)
+    printf '%s\n' "$*" >> "$MOCK_STATE/service-actions"
+    [[ "${MOCK_START_FAIL:-0}" == 0 ]]
     ;;
   up)
     while [[ "$1" != --wait-timeout ]]; do shift; done
@@ -118,6 +123,16 @@ case "$1" in
         if [[ "$*" == *pg_dump* ]]; then printf 'postgres fixture\n'; exit 0; fi
         sql="$(cat)"
         case "$sql" in
+          *'DELETE FROM system_metadata'*'knowledge_editor_release_hold'*)
+            printf 'clear office hold\n' >> "$MOCK_STATE/service-actions" ;;
+          *knowledge_edit_drafts*'true AS reserve_office_release'*)
+            printf '%s\n' "${MOCK_OFFICE_RESERVE_RESULT:-legacy}" ;;
+          *knowledge_edit_drafts*'false AS reserve_office_release'*)
+            if grep -Fxq 'stop -t 30 web' "$MOCK_STATE/service-actions" 2>/dev/null; then
+              printf '%s\n' "${MOCK_OFFICE_CHECK_RESULT:-legacy}"
+            else
+              printf '%s\n' "${MOCK_OFFICE_EARLY_RESULT:-legacy}"
+            fi ;;
           *task_runs*) printf '0\n' ;;
           *alembic_version*) printf '0040\n' ;;
           *clock_timestamp*) printf '100000.000000\n' ;;
@@ -194,6 +209,27 @@ browser="$registry-browser-runner@sha256:$digest"
 mkdir "$MOCK_STATE"
 printf 'old-api\n' > "$MOCK_STATE/api"
 printf 'old-web\n' > "$MOCK_STATE/web"
+: > "$MOCK_STATE/service-actions"
+MOCK_OFFICE_EARLY_RESULT=checked:2 expect_rejection 75 EA-DEPLOY-2 "$commit" "$joint" "$api" "$web" "$browser"
+grep -Fq '2 online documents are editing or waiting for final save' "$work/result"
+[[ ! -s "$MOCK_STATE/service-actions" ]]
+MOCK_OFFICE_RESERVE_RESULT=busy:2 expect_rejection 75 EA-DEPLOY-2 "$commit" "$joint" "$api" "$web" "$browser"
+grep -Fq '2 online documents are editing or waiting for final save' "$work/result"
+[[ ! -s "$MOCK_STATE/service-actions" ]]
+MOCK_OFFICE_RESERVE_RESULT=reserved:103600 MOCK_OFFICE_CHECK_RESULT=checked:1 \
+  expect_rejection 75 EA-DEPLOY-2 "$commit" "$joint" "$api" "$web" "$browser"
+grep -Fq 'previous web ingress is available again' "$work/result"
+printf 'stop -t 30 web\nstart web\nclear office hold\n' > "$work/expected-office-actions"
+cmp "$work/expected-office-actions" "$MOCK_STATE/service-actions"
+[[ "$(cat "$MOCK_STATE/api")" == old-api && "$(cat "$MOCK_STATE/web")" == old-web ]]
+[[ ! -e "$work/state/recovery-required" ]]
+: > "$MOCK_STATE/service-actions"
+MOCK_OFFICE_RESERVE_RESULT=reserved:103600 MOCK_OFFICE_CHECK_RESULT=checked:1 MOCK_START_FAIL=1 \
+  expect_rejection 1 EA-DEPLOY-2 "$commit" "$joint" "$api" "$web" "$browser"
+grep -Fq 'RECOVERY REQUIRED: the previous web ingress could not be restarted.' "$work/result"
+cmp "$work/expected-office-actions" "$MOCK_STATE/service-actions"
+mv "$work/state/recovery-required" "$work/office-ingress-recovery-evidence"
+
 MOCK_SMOKE_FAIL=1 expect_rejection 1 EA-DEPLOY-2 "$commit" "$joint" "$api" "$web" "$browser"
 grep -Fq 'ROLLBACK OK' "$work/result"
 [[ ! -s "$MOCK_STATE/browser-runner" ]]
@@ -204,8 +240,11 @@ MOCK_SMOKE_FAIL=1 expect_rejection 1 EA-DEPLOY-2 "$commit" "$joint" "$api" "$web
 grep -Fq 'ROLLBACK OK' "$work/result"
 grep -Fq 'ea-prod-rollback-browser:' "$MOCK_STATE/browser-runner"
 
-receive EA-DEPLOY-2 "$commit" "$joint" "$api" "$web" "$browser" > "$work/result"
+: > "$MOCK_STATE/service-actions"
+MOCK_OFFICE_RESERVE_RESULT=reserved:103600 MOCK_OFFICE_CHECK_RESULT=checked:0 \
+  receive EA-DEPLOY-2 "$commit" "$joint" "$api" "$web" "$browser" > "$work/result"
 grep -Fq 'production browser runner and API connection verified' "$work/result"
+grep -Fxq 'clear office hold' "$MOCK_STATE/service-actions"
 [[ "$(cat "$MOCK_STATE/api")" == "$api" && "$(cat "$MOCK_STATE/web")" == "$web" ]]
 [[ "$(cat "$MOCK_STATE/browser-runner")" == "$browser" ]]
 printf 'PASS: 生产接收器协议、镜像来源、联合切换与首次/常规回滚验证通过。\n'
@@ -272,6 +311,12 @@ grep -Fq 'ROLLBACK OK' "$work/result" || { cat "$work/result"; exit 1; }
 [[ ! -e "$work/state/current-release-profile" && ! -e "$work/state/deploy.lock" ]]
 [[ "$(bash "$work/state/base-fingerprint.sh" --knowledge-only)" == "$standalone" ]]
 
+: > "$MOCK_STATE/service-actions"
+auto_status=0
+MOCK_OFFICE_EARLY_RESULT=checked:1 receive_auto "$work/request" > "$work/result" 2>&1 || auto_status=$?
+[[ "$auto_status" == 75 && ! -e "$work/state/deploy.lock" && ! -s "$MOCK_STATE/service-actions" ]] \
+  || { cat "$work/result"; exit 1; }
+
 receive_auto "$work/request" > "$work/result" 2>&1 || { cat "$work/result"; exit 1; }
 grep -Fq "production API, Web and existing data verified at $MOCK_COMMIT" "$work/result"
 profile="$(cat "$work/state/current-release-profile")"
@@ -281,4 +326,4 @@ cmp "$work/upstream/deploy/production/receiver.sh" "$work/state/releases/$profil
 receive_auto "$work/request" > "$work/result" 2>&1 || { cat "$work/result"; exit 1; }
 grep -Fq 'requested images are already running and healthy' "$work/result"
 [[ "$(cat "$work/state/current-release-profile")" == "$profile" ]]
-printf 'PASS: 已签名的新版接收器和 Compose 已自动切换，签名错误、回滚和重复发布已验收。\n'
+printf 'PASS: 已签名的新版接收器和 Compose 已自动切换，签名错误、回滚、编辑暂缓和重复发布已验收。\n'

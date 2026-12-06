@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createKnowledgeBase,
   documentFileUrl,
+  getDocumentPreviewPageCount,
   getKnowledgeBase,
   listDocumentChunks,
   listKnowledgeBases,
@@ -70,6 +71,19 @@ describe('知识库接口', () => {
     const assertion = expect(listKnowledgeDocuments('kb-1')).rejects.toThrow('已有文档不会因此被删除')
     await vi.advanceTimersByTimeAsync(40_000)
     await assertion
+  })
+
+  it('关闭并排预览后取消页数请求', async () => {
+    const fetcher = vi.fn((_url: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+    }))
+    vi.stubGlobal('fetch', fetcher)
+    const controller = new AbortController()
+    const assertion = expect(getDocumentPreviewPageCount('v/2', controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    controller.abort()
+    await assertion
+    expect(fetcher.mock.calls[0]?.[0]).toContain('/v%2F2/preview-page-count')
+    expect(fetcher.mock.calls[0]?.[1]?.cache).toBe('no-store')
   })
   it('列表、详情与创建校验返回结构', async () => {
     const fetcher = vi.fn()

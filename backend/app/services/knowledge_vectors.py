@@ -12,8 +12,6 @@ from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.services.embedding_profiles import EmbeddingConnection
 
-VECTOR_BATCH_SIZE = 32
-
 
 @dataclass(frozen=True, slots=True)
 class VectorHit:

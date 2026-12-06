@@ -5,25 +5,36 @@ import {
   type LibraryWorkflow, type ReceiptTask, type ReviewTask, type RevisionStatus,
 } from '../../api/documentControl'
 import {
-  getDocumentVersionDiff, getKnowledgeDocument, listDocumentVersions, parseKnowledgeDocument,
+  getDocumentPreviewPageCount, getDocumentVersionDiff, getKnowledgeDocument, listDocumentVersions, parseKnowledgeDocument,
   type DocumentVersionDiff, type KnowledgeDocument,
 } from '../../api/knowledge'
+import { getOfficeComparison, type OfficeComparison } from '../../api/knowledgeEditing'
 import DocumentPreview from '../knowledge/DocumentPreview.vue'
 import { progressLabel, timeLabel } from '../knowledge/knowledgeUi'
 import ControlChunks from './ControlChunks.vue'
 import ControlDialog from './ControlDialog.vue'
 import ControlReviewForm from './ControlReviewForm.vue'
+import OfficeEditor from './OfficeEditor.vue'
 import { documentProcessing, originalSaveFailed, parseStage } from './controlParsing'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   documentId: string
   initialPage?: number
   canManage?: boolean
+  canContribute?: boolean
+  canPublish?: boolean
+  editorAvailable?: boolean
+  editorBusy?: boolean
+  editorError?: string
+  actorId?: string
   workflow?: LibraryWorkflow
   review?: ReviewTask
   receipt?: ReceiptTask
-}>()
-const emit = defineEmits<{ close: []; updated: [message: string]; revise: [parent: KnowledgeDocument]; parseRetried: [] }>()
+}>(), {
+  initialPage: undefined, canContribute: undefined, canPublish: undefined, editorError: '',
+  actorId: undefined, workflow: undefined, review: undefined, receipt: undefined,
+})
+const emit = defineEmits<{ close: []; updated: [message: string]; revise: [parent: KnowledgeDocument]; edit: [source: KnowledgeDocument]; parseRetried: [] }>()
 const versions = ref<KnowledgeDocument[]>([])
 const selected = ref<KnowledgeDocument>()
 const current = computed(() => versions.value.find(item => item.is_current))
@@ -32,10 +43,17 @@ const activeStatus = computed<RevisionStatus>(() => {
   if (props.review) return 'review'
   return revision.value?.status ?? (selected.value?.is_current ? 'released' : 'superseded')
 })
+const comparedAgainst = ref('')
+const comparedTarget = ref('')
+const comparisonTarget = computed(() => versions.value.find(item => item.id === comparedTarget.value) ?? selected.value)
+const pinnedComparison = computed(() => props.review || (revision.value && ['review', 'approved'].includes(revision.value.status)))
 const baseline = computed(() => {
   if (props.review) return props.review.expected_current_id
   if (revision.value && ['review', 'approved'].includes(revision.value.status)) return revision.value.expected_current_id
-  return current.value?.id !== selected.value?.id ? current.value?.id : undefined
+  const target = comparisonTarget.value
+  if (comparedAgainst.value && comparedAgainst.value !== target?.id) return comparedAgainst.value
+  if (current.value && current.value.id !== target?.id) return current.value.id
+  return versions.value.find(item => item.id !== target?.id)?.id
 })
 const baselineVersion = computed(() => versions.value.find(item => item.id === baseline.value))
 const tab = ref<'original' | 'diff'>(props.review?.expected_current_id ? 'diff' : 'original')
@@ -44,6 +62,16 @@ const chunksPanelId = useId()
 const content = ref<DocumentVersionDiff>()
 const contentLoading = ref(false)
 const contentError = ref('')
+const showOriginals = ref(false)
+const baselinePages = ref<number | null>(null)
+const targetPages = ref<number | null>(null)
+const paginationChanged = computed(() => baselinePages.value !== null && targetPages.value !== null
+  && baselinePages.value !== targetPages.value)
+const office = ref<OfficeComparison>()
+const officeBusy = ref(false)
+const officeError = ref('')
+const diffText = ref<HTMLPreElement>()
+const changeIndex = ref(-1)
 const loading = ref(false)
 const loadError = ref('')
 const historyError = ref('')
@@ -56,11 +84,19 @@ const comment = ref('')
 const recipientIds = ref<string[]>([])
 const recipientSearch = ref('')
 const members = computed(() => props.workflow?.members ?? [])
+const reviewers = computed(() => (props.workflow?.reviewers ?? members.value).filter(member =>
+  member.user_id !== props.actorId && !revision.value?.ineligible_reviewer_ids?.includes(member.user_id)))
 const filteredMembers = computed(() => members.value.filter(item => item.display_name.toLowerCase().includes(recipientSearch.value.trim().toLowerCase())))
-const canSubmit = computed(() => props.canManage && canSubmitControlRevision(selected.value?.status, activeStatus.value))
-const canCompare = computed(() => !!selected.value && !!baseline.value && selected.value.id !== baseline.value)
+const canSubmit = computed(() => (revision.value?.can_submit ?? props.canContribute ?? props.canManage)
+  && canSubmitControlRevision(selected.value?.status, activeStatus.value, revision.value?.can_reassign))
+const canCompare = computed(() => !!comparisonTarget.value && !!baseline.value && comparisonTarget.value.id !== baseline.value)
 const canReview = computed(() => props.review && selected.value?.id === props.review.document_id && selected.value.status === 'ready')
-const canRevise = computed(() => props.canManage && (selected.value?.is_current || ['draft', 'returned'].includes(activeStatus.value)))
+const canRevise = computed(() => (props.canContribute ?? props.canManage) && (selected.value?.is_current || ['draft', 'returned'].includes(activeStatus.value)))
+const canEdit = computed(() => props.editorAvailable && (props.canContribute ?? props.canManage) && !props.review && !props.receipt
+  && isOfficeDocument(selected.value) && ['released', 'superseded', 'returned'].includes(activeStatus.value))
+const canUseOfficeComparison = computed(() => canCompare.value && isOfficeDocument(comparisonTarget.value)
+  && (!baselineVersion.value || isOfficeDocument(baselineVersion.value)))
+const canPublish = computed(() => props.canPublish ?? props.canManage)
 const canRetryParse = computed(() => {
   const document = selected.value
   return props.canManage && document && ['ready', 'failed'].includes(document.status)
@@ -83,7 +119,16 @@ async function load(): Promise<void> {
       if (alive) historyError.value = value instanceof Error ? value.message : '无法读取版本记录'
       return [doc]
     })
-    if (alive) versions.value = rows
+    if (!alive) return
+    versions.value = rows
+    const listed = rows.find(item => item.id === doc.id)
+    if (listed?.uploaded_by_name) selected.value = { ...doc, uploaded_by_name: listed.uploaded_by_name }
+    const pinned = props.review?.expected_current_id ?? revision.value?.expected_current_id
+    if (pinned && !rows.some(item => item.id === pinned)) {
+      // 当列表只返回当前可列出的版本时，仍通过权限接口请求审批记录明确绑定的基线。
+      const source = await getKnowledgeDocument(pinned).catch(() => undefined)
+      if (alive && source?.id === pinned) versions.value = [...versions.value, source]
+    }
   } catch (value) {
     if (alive) loadError.value = value instanceof Error ? value.message : '无法读取原文'
   } finally {
@@ -95,6 +140,8 @@ function selectVersion(event: Event): void {
   const value = (event.target as HTMLSelectElement).value
   selected.value = versions.value.find(item => item.id === value)
   tab.value = 'original'
+  comparedAgainst.value = ''
+  comparedTarget.value = ''
   showChunks.value = false
   actionError.value = ''
   parseError.value = ''
@@ -103,11 +150,61 @@ function selectVersion(event: Event): void {
   recipientSearch.value = ''
 }
 
+function selectComparisonVersion(side: 'baseline' | 'target', event: Event): void {
+  const id = (event.target as HTMLSelectElement).value
+  const previousBaseline = baseline.value ?? ''
+  const previousTarget = comparisonTarget.value?.id ?? ''
+  if (side === 'baseline') {
+    comparedAgainst.value = id
+    if (id === previousTarget) comparedTarget.value = previousBaseline
+  } else {
+    comparedTarget.value = id
+    if (id === previousBaseline) comparedAgainst.value = previousTarget
+  }
+}
+
+function isOfficeDocument(document?: KnowledgeDocument): boolean {
+  return !!document && document.original_available !== false
+    && (document.mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      || document.name.toLowerCase().endsWith('.docx'))
+}
+
+async function openOfficeComparison(): Promise<void> {
+  const targetId = comparisonTarget.value?.id
+  const against = baseline.value
+  if (!targetId || !against || !canUseOfficeComparison.value || officeBusy.value) return
+  officeBusy.value = true
+  officeError.value = ''
+  try {
+    const configuration = await getOfficeComparison(targetId, against)
+    if (alive && comparisonTarget.value?.id === targetId && baseline.value === against && tab.value === 'diff') {
+      office.value = configuration
+      showOriginals.value = false
+    }
+  } catch (value) {
+    if (alive && comparisonTarget.value?.id === targetId && baseline.value === against) {
+      officeError.value = value instanceof Error ? value.message : '无法打开 Word 红线对比。'
+    }
+  } finally {
+    if (alive) officeBusy.value = false
+  }
+}
+
 function kind(line: string): string {
   if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) return 'heading'
   if (line.startsWith('+')) return 'added'
   if (line.startsWith('-')) return 'removed'
   return 'context'
+}
+
+function moveChange(direction: -1 | 1): void {
+  const list = diffText.value?.querySelectorAll<HTMLElement>('[data-change="start"]')
+  if (!list?.length) return
+  const from = changeIndex.value < 0 && direction < 0 ? 0 : changeIndex.value
+  changeIndex.value = (from + direction + list.length) % list.length
+  const target = list[changeIndex.value]
+  target.scrollIntoView({ block: 'center' })
+  target.focus({ preventScroll: true })
 }
 
 async function perform(action: () => Promise<void>, notice: string): Promise<void> {
@@ -127,7 +224,7 @@ async function perform(action: () => Promise<void>, notice: string): Promise<voi
 function submit(reviewerId: string): void {
   const doc = selected.value
   if (doc && canSubmit.value) {
-    void perform(() => submitControlledVersion(doc.id, reviewerId), '已提交审批。')
+    void perform(() => submitControlledVersion(doc.id, reviewerId), revision.value?.can_reassign ? '已改派审批人。' : '已提交审批。')
   }
 }
 
@@ -145,7 +242,7 @@ function decide(decision: 'approve' | 'return'): void {
 
 function release(): void {
   const doc = selected.value
-  if (doc && props.canManage && activeStatus.value === 'approved' && recipientIds.value.length) {
+  if (doc && canPublish.value && activeStatus.value === 'approved' && recipientIds.value.length) {
     void perform(() => releaseControlledVersion(doc.id, recipientIds.value), '已发布为现行版，并向所选成员发放。')
   }
 }
@@ -159,8 +256,11 @@ function acknowledge(): void {
 
 function updateDocument(document: KnowledgeDocument): void {
   // 刷新同一版本的解析状态时保留正在填写的表单。
-  if (selected.value?.id === document.id) selected.value = document
-  versions.value = versions.value.map(item => item.id === document.id ? document : item)
+  if (selected.value?.id === document.id) selected.value = {
+    ...document, uploaded_by_name: document.uploaded_by_name ?? selected.value.uploaded_by_name,
+  }
+  versions.value = versions.value.map(item => item.id === document.id
+    ? { ...document, uploaded_by_name: document.uploaded_by_name ?? item.uploaded_by_name } : item)
 }
 
 async function retryParse(): Promise<void> {
@@ -183,12 +283,16 @@ async function retryParse(): Promise<void> {
   }
 }
 
-watch([() => selected.value?.id, baseline, tab, retryDiff], async ([id, against, section], _previous, onCleanup) => {
+watch([() => comparisonTarget.value?.id, baseline, tab, retryDiff], async ([id, against, section], _previous, onCleanup) => {
   let currentRequest = true
   onCleanup(() => { currentRequest = false })
   content.value = undefined
   contentError.value = ''
   contentLoading.value = false
+  office.value = undefined
+  officeError.value = ''
+  showOriginals.value = false
+  changeIndex.value = -1
   if (section !== 'diff' || !id || !against || id === against) return
   contentLoading.value = true
   try {
@@ -198,6 +302,26 @@ watch([() => selected.value?.id, baseline, tab, retryDiff], async ([id, against,
     if (currentRequest) contentError.value = value instanceof Error ? value.message : '无法读取正文差异'
   } finally {
     if (currentRequest) contentLoading.value = false
+  }
+})
+
+watch([
+  showOriginals,
+  () => baselineVersion.value?.preview_status === 'ready' ? baselineVersion.value.id : undefined,
+  () => comparisonTarget.value?.preview_status === 'ready' ? comparisonTarget.value.id : undefined,
+], async ([visible, baselineId, targetId], _previous, onCleanup) => {
+  baselinePages.value = null
+  targetPages.value = null
+  if (!visible) return
+  const request = new AbortController()
+  onCleanup(() => request.abort())
+  const [before, after] = await Promise.allSettled([
+    baselineId ? getDocumentPreviewPageCount(baselineId, request.signal) : null,
+    targetId ? getDocumentPreviewPageCount(targetId, request.signal) : null,
+  ])
+  if (!request.signal.aborted) {
+    baselinePages.value = before.status === 'fulfilled' ? before.value : null
+    targetPages.value = after.status === 'fulfilled' ? after.value : null
   }
 })
 
@@ -261,18 +385,36 @@ onBeforeUnmount(() => { alive = false })
               :data-status="activeStatus"
             >{{ revisionLabels[activeStatus] }}</span>
             <span v-if="selected.published_at">生效于 {{ timeLabel(selected.published_at) }}</span>
+            <span v-if="selected.uploaded_by_name">编制人 {{ selected.uploaded_by_name }}</span>
             <span v-if="revision?.reviewer_name">审批人 {{ revision.reviewer_name }}</span>
           </div>
         </div>
-        <button
-          v-if="canRevise"
-          type="button"
-          :disabled="busy"
-          @click="emit('revise', selected)"
-        >
-          上传新版
-        </button>
+        <div class="document-control__actions">
+          <button
+            v-if="canEdit"
+            type="button"
+            :disabled="busy || editorBusy"
+            @click="emit('edit', selected)"
+          >
+            {{ selected.is_current ? '发起在线修订' : '从此版创建在线工作稿' }}
+          </button>
+          <button
+            v-if="canRevise"
+            type="button"
+            :disabled="busy"
+            @click="emit('revise', selected)"
+          >
+            上传新版
+          </button>
+        </div>
       </div>
+      <p
+        v-if="editorError"
+        class="document-control__error"
+        role="alert"
+      >
+        {{ editorError }}
+      </p>
       <p
         v-if="historyError"
         class="document-control__error"
@@ -312,14 +454,6 @@ onBeforeUnmount(() => { alive = false })
             </div>
           </div>
           <div class="document-control__actions">
-            <button
-              type="button"
-              :aria-expanded="showChunks"
-              :aria-controls="showChunks ? chunksPanelId : undefined"
-              @click="showChunks = !showChunks"
-            >
-              {{ showChunks ? '收起分块明细' : '查看分块明细' }}
-            </button>
             <button
               v-if="canRetryParse"
               type="button"
@@ -366,13 +500,6 @@ onBeforeUnmount(() => { alive = false })
         >
           {{ parseError }}
         </p>
-        <ControlChunks
-          v-if="showChunks"
-          :id="chunksPanelId"
-          :key="selected.id"
-          :document-id="selected.id"
-          :version-number="selected.version_number ?? 1"
-        />
       </section>
       <div class="document-control__toolbar document-control__toolbar--version">
         <div
@@ -385,6 +512,15 @@ onBeforeUnmount(() => { alive = false })
             @click="tab = 'original'"
           >
             文件原文
+          </button>
+          <button
+            v-if="!receipt"
+            type="button"
+            :aria-expanded="showChunks"
+            :aria-controls="showChunks ? chunksPanelId : undefined"
+            @click="showChunks = !showChunks"
+          >
+            {{ showChunks ? '收起分块明细' : '查看分块明细' }}
           </button>
           <button
             v-if="canCompare"
@@ -414,6 +550,13 @@ onBeforeUnmount(() => { alive = false })
           </select>
         </label>
       </div>
+      <ControlChunks
+        v-if="showChunks"
+        :id="chunksPanelId"
+        :key="selected.id"
+        :document-id="selected.id"
+        :version-number="selected.version_number ?? 1"
+      />
 
       <DocumentPreview
         v-if="tab === 'original'"
@@ -428,7 +571,95 @@ onBeforeUnmount(() => { alive = false })
         aria-label="正文差异"
         :aria-busy="contentLoading"
       >
-        <h3>{{ baselineVersion?.version_number ? `V${baselineVersion.version_number}` : '比对基线' }} → V{{ selected.version_number ?? 1 }}</h3>
+        <h3>{{ baselineVersion?.version_number ? `V${baselineVersion.version_number}` : '比对基线' }} → V{{ comparisonTarget?.version_number ?? 1 }}</h3>
+        <div
+          v-if="!pinnedComparison && versions.length > 1"
+          class="document-control__form-grid"
+        >
+          <label class="document-control__version-select">基线版本
+            <select
+              :value="baseline"
+              @change="selectComparisonVersion('baseline', $event)"
+            >
+              <option
+                v-for="version in versions"
+                :key="version.id"
+                :value="version.id"
+              >V{{ version.version_number ?? 1 }}</option>
+            </select>
+          </label>
+          <label class="document-control__version-select">目标版本
+            <select
+              :value="comparisonTarget?.id"
+              @change="selectComparisonVersion('target', $event)"
+            >
+              <option
+                v-for="version in versions"
+                :key="version.id"
+                :value="version.id"
+              >V{{ version.version_number ?? 1 }}</option>
+            </select>
+          </label>
+        </div>
+        <div class="document-control__actions">
+          <button
+            v-if="canUseOfficeComparison"
+            type="button"
+            :disabled="officeBusy"
+            @click="office ? office = undefined : openOfficeComparison()"
+          >
+            {{ office ? '收起 Word 红线' : '查看 Word 红线' }}
+          </button>
+          <button
+            v-if="baselineVersion && comparisonTarget"
+            type="button"
+            :aria-expanded="showOriginals"
+            @click="showOriginals = !showOriginals"
+          >
+            {{ showOriginals ? '收起两版原文' : '并排核对原文' }}
+          </button>
+        </div>
+        <p
+          v-if="officeError"
+          class="document-control__error"
+          role="alert"
+        >
+          {{ officeError }}
+        </p>
+        <OfficeEditor
+          v-if="office"
+          :configuration="office"
+          :comparison="office.comparison"
+          @error="officeError = $event"
+        />
+        <p
+          v-if="showOriginals && paginationChanged"
+          class="document-control__notice"
+          role="status"
+        >
+          预览页数从 {{ baselinePages }} 页变为 {{ targetPages }} 页，请核对分页和引用页码。
+        </p>
+        <div
+          v-if="showOriginals && baselineVersion && comparisonTarget"
+          class="document-control__compare-originals"
+        >
+          <div>
+            <h4>V{{ baselineVersion.version_number ?? 1 }} 原文<span v-if="baselinePages !== null"> · {{ baselinePages }} 页</span></h4>
+            <DocumentPreview
+              :key="baselineVersion.id"
+              :document="baselineVersion"
+              embedded
+            />
+          </div>
+          <div>
+            <h4>V{{ comparisonTarget.version_number ?? 1 }} 原文<span v-if="targetPages !== null"> · {{ targetPages }} 页</span></h4>
+            <DocumentPreview
+              :key="comparisonTarget.id"
+              :document="comparisonTarget"
+              embedded
+            />
+          </div>
+        </div>
         <p
           v-if="contentLoading"
           role="status"
@@ -449,18 +680,52 @@ onBeforeUnmount(() => { alive = false })
         </p>
         <template v-else-if="content">
           <p
+            v-if="content.coverage"
+            class="document-control__muted"
+          >
+            {{ content.coverage }}
+          </p>
+          <p
             v-if="content.truncated"
             class="document-control__muted"
           >
             显示了部分提取正文，请同时核对原件。
           </p>
-          <pre v-if="content.lines.length"><span
+          <div
+            v-if="content.lines.some(line => line.startsWith('@@'))"
+            class="document-control__actions"
+          >
+            <button
+              type="button"
+              @click="moveChange(-1)"
+            >
+              上一处变更
+            </button>
+            <button
+              type="button"
+              @click="moveChange(1)"
+            >
+              下一处变更
+            </button>
+          </div>
+          <pre
+            v-if="content.lines.length"
+            ref="diffText"
+          ><span
 v-for="(line, index) in content.lines"
                                                  :key="index"
 :data-kind="kind(line)"
+:data-change="line.startsWith('@@') ? 'start' : undefined"
+:tabindex="line.startsWith('@@') ? -1 : undefined"
           >{{ line }}{{ '\n' }}</span></pre>
+          <p v-else-if="content.source === 'identical'">
+            两份原件内容完全相同。
+          </p>
+          <p v-else-if="content.source === 'visual_only'">
+            请并排核对两份原文。
+          </p>
           <p v-else-if="!content.truncated">
-            已提取的正文没有差异。
+            在本次比较覆盖的内容中未发现差异。
           </p>
         </template>
       </section>
@@ -532,12 +797,13 @@ v-for="(line, index) in content.lines"
         v-else-if="canSubmit"
         :key="selected.id"
         class="document-control__form--workflow"
-        :members="members"
+        :members="reviewers"
         :busy="busy"
+        :reassign="revision?.can_reassign"
         @submit="submit"
       />
       <form
-        v-else-if="canManage && activeStatus === 'approved'"
+        v-else-if="canPublish && activeStatus === 'approved'"
         class="document-control__form document-control__form--workflow"
         @submit.prevent="release"
       >

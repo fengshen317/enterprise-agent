@@ -1,18 +1,26 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { uploadDocumentVersion, uploadKnowledgeDocument, type KnowledgeDocument } from '../../api/knowledge'
+import DocumentReadersDialog from '../knowledge/DocumentReadersDialog.vue'
 import ControlDialog from './ControlDialog.vue'
 
-const props = defineProps<{ kbId: string; parent?: KnowledgeDocument }>()
+const props = defineProps<{ kbId: string; parent?: KnowledgeDocument; accessUserId?: string }>()
 const emit = defineEmits<{ close: []; uploaded: [document: KnowledgeDocument] }>()
 const file = ref<File>()
 const summary = ref('')
 const busy = ref(false)
 const progress = ref(0)
 const error = ref('')
+const readers = ref<string[]>()
+const selectingReaders = ref(false)
 let uploadId: string | undefined
 
-watch([file, summary], () => { uploadId = undefined })
+watch([file, summary, readers], () => { uploadId = undefined })
+
+function selectReaders(selected: string[]): void {
+  readers.value = selected
+  selectingReaders.value = false
+}
 
 async function upload(): Promise<void> {
   if (!file.value || busy.value) return
@@ -28,7 +36,7 @@ async function upload(): Promise<void> {
     const options = { idempotencyKey: uploadId, onProgress: (fraction: number) => { progress.value = fraction } }
     const uploaded = props.parent
       ? await uploadDocumentVersion(props.parent.id, file.value, summary.value.trim(), options)
-      : await uploadKnowledgeDocument(props.kbId, file.value, undefined, options)
+      : await uploadKnowledgeDocument(props.kbId, file.value, readers.value, options)
     emit('uploaded', uploaded)
   } catch (value) {
     error.value = value instanceof Error ? value.message : '文件上传失败'
@@ -62,6 +70,32 @@ async function upload(): Promise<void> {
           @change="file = ($event.target as HTMLInputElement).files?.[0]"
         />
       </label>
+      <fieldset
+        v-if="!parent && accessUserId"
+        class="document-control__members"
+      >
+        <legend>读取范围</legend>
+        <p class="document-control__muted">
+          {{ readers ? `仅指定的 ${readers.length} 位成员可读` : '继承知识库权限' }}
+        </p>
+        <div class="document-control__actions">
+          <button
+            type="button"
+            :disabled="busy"
+            @click="selectingReaders = true"
+          >
+            {{ readers ? '调整指定读者' : '指定读者' }}
+          </button>
+          <button
+            v-if="readers"
+            type="button"
+            :disabled="busy"
+            @click="readers = undefined"
+          >
+            恢复库权限
+          </button>
+        </div>
+      </fieldset>
       <label v-if="parent">变更说明
         <textarea
           v-model="summary"
@@ -98,4 +132,13 @@ async function upload(): Promise<void> {
       </div>
     </form>
   </ControlDialog>
+  <DocumentReadersDialog
+    v-if="accessUserId && selectingReaders"
+    :kb-id="kbId"
+    :current-user-id="accessUserId"
+    :initial-readers="readers"
+    selection-label="确认名单"
+    @close="selectingReaders = false"
+    @selected="selectReaders"
+  />
 </template>

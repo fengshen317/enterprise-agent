@@ -27,6 +27,7 @@ from app.api.enterprise_channels import router as enterprise_channel_router
 from app.api.health import router
 from app.api.initial_setup import router as initial_setup_router
 from app.api.knowledge import router as knowledge_router
+from app.api.knowledge_editing import router as knowledge_editing_router
 from app.api.knowledge_embeddings import router as knowledge_embeddings_router
 from app.api.materials import router as material_router
 from app.api.personal_models import router as personal_models_router
@@ -63,6 +64,7 @@ from app.services.config_service import ConfigService
 from app.services.embedding_profiles import EmbeddingProfiles
 from app.services.initial_setup import InitialSetupService
 from app.services.knowledge import KnowledgeService
+from app.services.knowledge_editing import KnowledgeEditingService
 from app.services.knowledge_native import NativeKnowledge
 from app.services.ragflow import RagflowClient, RagflowClientProtocol
 from app.services.ragflow_models import RagflowModelService
@@ -226,6 +228,12 @@ def create_app(
         knowledge_worker = (
             asyncio.create_task(native.work_forever()) if native and config.knowledge_worker_enabled else None
         )
+        editing = KnowledgeEditingService(knowledge_service) if knowledge_service is not None and native else None
+        editing_worker = (
+            asyncio.create_task(editing.maintain_forever())
+            if editing is not None and editing.office is not None
+            else None
+        )
         try:
             yield
         finally:
@@ -242,6 +250,9 @@ def create_app(
                 if knowledge_worker is not None:
                     knowledge_worker.cancel()
                     await asyncio.gather(knowledge_worker, return_exceptions=True)
+                if editing_worker is not None:
+                    editing_worker.cancel()
+                    await asyncio.gather(editing_worker, return_exceptions=True)
                 if native is not None:
                     await native.aclose()
             finally:
@@ -255,7 +266,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=config.cors_origins,
-        allow_methods=["GET", "POST", "DELETE"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=[
             "Content-Type", "X-Request-ID", "X-CSRF-Token", "X-Workspace-ID", "Idempotency-Key", SESSION_SLOT_HEADER,
         ],
@@ -328,6 +339,7 @@ def create_app(
     app.include_router(channel_router)
     app.include_router(enterprise_channel_router)
     app.include_router(knowledge_router)
+    app.include_router(knowledge_editing_router)
     app.include_router(knowledge_embeddings_router)
     app.include_router(document_control_router)
     app.include_router(document_control_qa_router)

@@ -189,6 +189,72 @@ class ParserSettings(BaseModel):
         )
 
 
+KnowledgeLibraryRole = Literal["reader", "contributor", "reviewer", "publisher", "manager", "history"]
+KnowledgeLibraryAction = Literal["read", "contribute", "review", "publish", "manage", "history"]
+
+
+class KnowledgeLibraryGrantInput(BaseModel):
+    """同一授权对象在库中的业务角色。"""
+
+    model_config = ConfigDict(extra="forbid")
+    subject_type: Literal["user", "group"]
+    subject_id: UUID
+    roles: list[KnowledgeLibraryRole] = Field(min_length=1, max_length=6)
+
+
+class KnowledgeLibraryPermissions(BaseModel):
+    """授权范围及用于并发更新校验的修订号。"""
+
+    model_config = ConfigDict(extra="forbid")
+    visibility: Literal["workspace", "restricted"]
+    revision: int = Field(default=0, ge=0)
+    grants: list[KnowledgeLibraryGrantInput] = Field(default_factory=list, max_length=10000)
+
+
+class KnowledgePermissionUser(BaseModel):
+    """工作空间成员的授权目录项。"""
+
+    user_id: UUID
+    display_name: str
+    workspace_role: Literal["admin", "member"] = "member"
+
+
+class KnowledgePermissionGroupInput(BaseModel):
+    """新建或更新一组授权成员。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=100)
+    kind: Literal["department", "project"]
+    member_ids: list[UUID] = Field(default_factory=list, max_length=10000)
+
+
+class KnowledgePermissionGroupView(KnowledgePermissionGroupInput):
+    """包含稳定引用标识的成员组。"""
+
+    id: UUID
+
+
+class KnowledgePermissionSubjects(BaseModel):
+    """工作空间内可参与权限配置的用户和组。"""
+
+    users: list[KnowledgePermissionUser]
+    groups: list[KnowledgePermissionGroupView]
+
+
+class KnowledgeLibraryPermissionsView(KnowledgeLibraryPermissions, KnowledgePermissionSubjects):
+    """已配置库策略和授权候选对象。"""
+
+    owner_user_id: UUID
+    online_editing_enabled: bool
+
+
+class KnowledgeOnlineEditing(BaseModel):
+    """当前知识库是否开放新的在线写会话。"""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
 class KnowledgeBaseInput(BaseModel):
     """创建与完整更新知识库的输入。"""
 
@@ -198,6 +264,8 @@ class KnowledgeBaseInput(BaseModel):
     visibility: Literal["workspace", "private"] = "workspace"
     control_kind: Literal["department", "project"] | None = None
     control_owner: str = Field(default="", max_length=100)
+    control_group_id: UUID | None = None
+    permissions: KnowledgeLibraryPermissions | None = None
     parser_settings: ParserSettings = Field(default_factory=ParserSettings)
     parser_id: str = Field(default="", max_length=64)
     embedding_model: str = Field(default="", max_length=200)
@@ -247,9 +315,11 @@ class KnowledgeBaseView(BaseModel):
     visibility: str
     control_kind: str | None = None
     control_owner: str = ""
+    control_group_id: UUID | None = None
     status: str
     error_code: str | None
     can_manage: bool = False
+    capabilities: list[KnowledgeLibraryAction] = Field(default_factory=list)
     parser_settings: ParserSettings
     parser_id: str
     embedding_model: str
@@ -322,6 +392,10 @@ class KnowledgeVersionDiff(BaseModel):
 
     lines: list[str]
     truncated: bool
+    source: Literal["original_text", "original_structure", "extracted_text", "visual_only", "identical"] = (
+        "extracted_text"
+    )
+    coverage: str = ""
 
 
 class KnowledgeAccessMember(BaseModel):

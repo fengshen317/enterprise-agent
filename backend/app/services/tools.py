@@ -30,6 +30,7 @@ from app.schemas.tools import CITATION_PREVIEW_CHARACTERS, KnowledgeCitation, Ru
 from app.services.agent_assembler import AgentAssembler
 from app.services.auth import require_membership
 from app.services.knowledge import KnowledgeService
+from app.services.knowledge_permissions import library_role, library_visible
 from app.services.read_tools import query_run_stats
 from app.services.system_logs import emit_system_log
 from app.services.tool_budget import ToolBudgetSnapshot, ToolProgressGuard, effective_tool_limit
@@ -643,8 +644,16 @@ async def list_tool_calls(
                     KnowledgeService.library_enabled(legacy_enabled),
                     KnowledgeBase.status != "deleting",
                     KnowledgeDocument.status != "deleting",
-                    or_(KnowledgeBase.visibility == "workspace", KnowledgeBase.owner_user_id == scope.user_id),
+                    library_visible(scope.user_id),
                     KnowledgeService.document_readable(scope),
+                    or_(
+                        KnowledgeBase.control_kind.is_(None),
+                        KnowledgeDocument.is_current.is_(True),
+                        KnowledgeBase.owner_user_id == scope.user_id,
+                        library_role(scope.user_id, "history"),
+                        library_role(scope.user_id, "manager"),
+                        library_role(scope.user_id, "publisher"),
+                    ),
                 )
             ))
             redacted_sources: set[str] = set()

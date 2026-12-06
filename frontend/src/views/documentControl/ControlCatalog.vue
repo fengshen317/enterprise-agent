@@ -2,10 +2,12 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { createKnowledgeBase, listAllKnowledgeBases, type DocumentControlKind, type KnowledgeBase } from '../../api/knowledge'
+import { loadPermissionSubjects, type LibraryPolicy, type PermissionGroup, type PermissionSubjects } from '../../api/knowledgePermissions'
 import NavigationIcon from '../../components/NavigationIcon.vue'
 import { useAuthStore } from '../../stores/auth'
 import { defaultParserForm, settingsFromForm } from '../knowledge/knowledgeUi'
 import ControlDialog from './ControlDialog.vue'
+import ControlAccessFields from './ControlAccessFields.vue'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -34,6 +36,11 @@ const name = ref('')
 const owner = ref('')
 const description = ref('')
 const kind = ref<DocumentControlKind>('department')
+const dataSource = ref<PermissionSubjects>()
+const subjectsPending = ref(false)
+const ownerGroup = ref('')
+const policy = ref<LibraryPolicy>({ visibility: 'restricted', revision: 0, grants: [] })
+const matchingGroups = computed(() => dataSource.value?.groups.filter(group => group.kind === kind.value) ?? [])
 let alive = true
 
 function startCreate(): void {
@@ -42,7 +49,34 @@ function startCreate(): void {
   kind.value = filter.value || 'department'
   name.value = ''
   owner.value = ''
+  ownerGroup.value = ''
   description.value = ''
+  policy.value = { visibility: 'restricted', revision: 0, grants: [] }
+  void loadSubjects()
+}
+
+async function loadSubjects(): Promise<void> {
+  subjectsPending.value = true
+  formError.value = ''
+  try {
+    const result = await loadPermissionSubjects()
+    if (alive) dataSource.value = result
+  } catch (value) {
+    if (alive) formError.value = value instanceof Error ? value.message : '无法读取授权成员。'
+  } finally {
+    subjectsPending.value = false
+  }
+}
+
+function selectOwner(): void {
+  const id = ownerGroup.value
+  const group = matchingGroups.value.find(item => item.id === id)
+  if (group) owner.value = group.name
+}
+
+function updateGroup(group: PermissionGroup): void {
+  if (!dataSource.value) return
+  dataSource.value.groups = [...dataSource.value.groups.filter(item => item.id !== group.id), group]
 }
 
 async function load(): Promise<void> {
@@ -59,19 +93,28 @@ async function load(): Promise<void> {
 }
 
 async function create(): Promise<void> {
-  if (saving.value || !canCreate.value) return
+  if (saving.value || !canCreate.value || !dataSource.value) return
   if (!name.value.trim() || !owner.value.trim()) {
-    formError.value = '请填写库名称和负责部门。'
+    formError.value = kind.value === 'project' ? '请填写库名称和负责项目。' : '请填写库名称和负责部门。'
     return
   }
   const parserForm = defaultParserForm()
   saving.value = true
   formError.value = ''
   try {
+    const grants = [...policy.value.grants]
+    const group = matchingGroups.value.find(item => item.id === ownerGroup.value)
+    if (group) {
+      const prior = grants.findIndex(item => item.subject_type === 'group' && item.subject_id === group.id)
+      if (prior === -1) grants.push({ subject_type: 'group', subject_id: group.id, roles: ['reader'] })
+      else grants[prior] = { ...grants[prior], roles: [...new Set([...grants[prior].roles, 'reader' as const])] }
+    }
     const created = await createKnowledgeBase({
       name: name.value.trim(), description: description.value.trim(), visibility: 'workspace',
       control_kind: kind.value, control_owner: owner.value.trim(), parser_id: parserForm.parserId,
+      control_group_id: group?.id,
       parser_settings: settingsFromForm(parserForm), embedding_model: '', language: '',
+      permissions: { ...policy.value, grants },
     })
     if (!alive) return
     await router.push({ name: 'controlled-library', params: { kbId: created.id } })
@@ -204,6 +247,7 @@ onBeforeUnmount(() => { alive = false })
           <select
             v-model="kind"
             :disabled="saving"
+            @change="ownerGroup = ''"
           >
             <option
               v-for="group in groups"
@@ -212,7 +256,7 @@ onBeforeUnmount(() => { alive = false })
             >{{ group.label }}</option>
           </select>
         </label>
-        <label>负责部门
+        <label>{{ kind === 'project' ? '负责项目' : '负责部门' }}
           <input
             v-model="owner"
             maxlength="100"
@@ -221,6 +265,20 @@ onBeforeUnmount(() => { alive = false })
           />
         </label>
       </div>
+      <label v-if="matchingGroups.length">关联成员组（关联组默认可读）
+        <select
+          v-model="ownerGroup"
+          :disabled="saving"
+          @change="selectOwner"
+        >
+          <option value="">手工填写归属</option>
+          <option
+            v-for="group in matchingGroups"
+            :key="group.id"
+            :value="group.id"
+          >{{ group.name }}</option>
+        </select>
+      </label>
       <label>库名称
         <input
           v-model="name"
@@ -237,6 +295,29 @@ onBeforeUnmount(() => { alive = false })
           :disabled="saving"
         />
       </label>
+      <ControlAccessFields
+        v-if="dataSource"
+        v-model="policy"
+        :subjects="dataSource"
+        :busy="saving || subjectsPending"
+        :owner-id="auth.session?.user.id"
+        :inherited-group-id="ownerGroup"
+        can-manage-groups
+        @group="updateGroup"
+      />
+      <p
+        v-else-if="subjectsPending"
+        role="status"
+      >
+        正在读取授权成员…
+      </p>
+      <button
+        v-else
+        type="button"
+        @click="loadSubjects"
+      >
+        重试读取成员
+      </button>
       <p
         v-if="formError"
         class="document-control__error"
@@ -248,7 +329,7 @@ onBeforeUnmount(() => { alive = false })
         <button
           type="submit"
           class="document-control__primary"
-          :disabled="saving"
+          :disabled="saving || subjectsPending || !dataSource"
         >
           {{ saving ? '正在创建…' : '创建并进入' }}
         </button>

@@ -11,11 +11,17 @@ export const revisionLabels = {
 
 export type RevisionStatus = keyof typeof revisionLabels
 
-export function canSubmitControlRevision(documentStatus?: string, revisionStatus?: RevisionStatus): boolean {
-  return documentStatus === 'ready' && (revisionStatus === 'draft' || revisionStatus === 'returned')
+export function canSubmitControlRevision(
+  documentStatus?: string, revisionStatus?: RevisionStatus, canReassign = false,
+): boolean {
+  return documentStatus === 'ready'
+    && (revisionStatus === 'draft' || revisionStatus === 'returned' || (revisionStatus === 'review' && canReassign))
 }
 
 export interface ControlledRevision {
+  ineligible_reviewer_ids?: string[]
+  can_submit?: boolean
+  can_reassign?: boolean
   document_id: string
   status: RevisionStatus
   reviewer_id: string | null
@@ -36,6 +42,7 @@ export interface ControlIssue {
 }
 
 export interface LibraryWorkflow {
+  reviewers?: ControlMember[]
   revisions: ControlledRevision[]
   members: ControlMember[]
   issues: ControlIssue[]
@@ -92,6 +99,10 @@ function isRevision(value: unknown): value is ControlledRevision {
   return record(value) && typeof value.document_id === 'string' && typeof value.status === 'string'
     && Object.hasOwn(revisionLabels, value.status) && nullableText(value.reviewer_id)
     && nullableText(value.reviewer_name) && nullableText(value.comment) && nullableText(value.expected_current_id)
+    && (value.can_submit === undefined || typeof value.can_submit === 'boolean')
+    && (value.can_reassign === undefined || typeof value.can_reassign === 'boolean')
+    && (value.ineligible_reviewer_ids === undefined || (Array.isArray(value.ineligible_reviewer_ids)
+      && value.ineligible_reviewer_ids.every(id => typeof id === 'string')))
 }
 
 function isIssue(value: unknown): value is ControlIssue {
@@ -113,8 +124,9 @@ export async function getLibraryWorkflow(id: string): Promise<LibraryWorkflow> {
   const body = await requestJson(`${basePath}/libraries/${encodeURIComponent(id)}/workflow`)
   if (!record(body) || !Array.isArray(body.revisions) || !body.revisions.every(isRevision)
     || !Array.isArray(body.members) || !body.members.every(isMember)
-    || !Array.isArray(body.issues) || !body.issues.every(isIssue)) return invalid()
-  return { revisions: body.revisions, members: body.members, issues: body.issues }
+    || !Array.isArray(body.issues) || !body.issues.every(isIssue)
+    || (body.reviewers != null && (!Array.isArray(body.reviewers) || !body.reviewers.every(isMember)))) return invalid()
+  return { revisions: body.revisions, members: body.members, issues: body.issues, reviewers: body.reviewers as ControlMember[] | undefined }
 }
 
 export async function getControlInbox(): Promise<ControlInbox> {

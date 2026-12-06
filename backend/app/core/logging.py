@@ -30,6 +30,19 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(fields, ensure_ascii=False)
 
 
+class OfficeTicketAccessFilter(logging.Filter):
+    """清理 Uvicorn 访问日志中的编辑器短期取件凭证。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """保留原件接口路径与状态，省略取件凭证查询字符串。"""
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            path, _, _ = args[2].partition("?")
+            if path.endswith("/api/knowledge-office/content"):
+                record.args = (*args[:2], path, *args[3:])
+        return True
+
+
 def configure_logging(level: str) -> None:
     """配置本应用独立日志处理器，避免重复安装。
 
@@ -43,3 +56,6 @@ def configure_logging(level: str) -> None:
     logger.addHandler(handler)
     logger.setLevel(level)
     logger.propagate = False
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(filter_, OfficeTicketAccessFilter) for filter_ in access.filters):
+        access.addFilter(OfficeTicketAccessFilter())

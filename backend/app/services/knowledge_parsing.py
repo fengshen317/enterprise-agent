@@ -1,6 +1,7 @@
 """从知识库原件提取可定位的文本片段。"""
 
 import csv
+import json
 import re
 import subprocess
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
@@ -486,6 +487,44 @@ def _docx_chunks(archive: ZipFile) -> Iterator[ParsedKnowledgeChunk]:
             section = _section_path(headings, level, text)
         pending.append(_Span(paragraph, paragraph, text))
     yield from paragraphs()
+
+
+def docx_comparison_lines(content: bytes) -> Iterator[str]:
+    """从原件顺序提取段落和单元格，供版本比较复用。
+
+    Args:
+        content: 经过原件大小检查的 DOCX 字节。
+
+    Yields:
+        可直接比较的正文行及表格边界。
+    """
+    try:
+        with ZipFile(BytesIO(content)) as archive:
+            entries = archive.infolist()
+            if len(entries) > _MAX_OFFICE_ENTRIES or sum(entry.file_size for entry in entries) > _MAX_OFFICE_BYTES:
+                raise KnowledgeParsingError("DOCX 展开后超过解析上限")
+            body = _read_xml(archive, "word/document.xml").find(_WORD_NS + "body")
+            if body is None:
+                raise KnowledgeParsingError("DOCX 缺少正文部件")
+            for block in _word_blocks(body):
+                if block.tag != _WORD_NS + "tbl":
+                    yield from _word_text(block).split("\n")
+                    continue
+                yield "〔表格开始〕"
+                for row in block.findall(_WORD_NS + "tr"):
+                    cells = [
+                        "\n".join(map(_word_text, cell.iter(_WORD_NS + "p")))
+                        for cell in row.findall(_WORD_NS + "tc")
+                    ]
+                    yield "表格行 " + json.dumps(cells, ensure_ascii=False)
+                yield "〔表格结束〕"
+    except (BadZipFile, DefusedXmlException, ParseError, KeyError, NotImplementedError, RuntimeError) as exc:
+        raise KnowledgeParsingError("DOCX 正文无法读取") from exc
+
+
+def text_comparison_lines(content: bytes) -> Iterator[str]:
+    """以原件编码解码文本，保留行、缩进和空行。"""
+    yield from _decode_text(content).splitlines()
 
 
 def _table_rows(rows: Iterable[tuple[int, int, Sequence[object]]]) -> Iterator[_Span]:

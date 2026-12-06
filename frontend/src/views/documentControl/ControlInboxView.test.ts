@@ -16,6 +16,7 @@ vi.mock('../../api/knowledge', async importOriginal => ({
   ...await importOriginal<typeof knowledge>(),
   getKnowledgeDocument: vi.fn(),
   listDocumentVersions: vi.fn(),
+  getDocumentPreviewPageCount: vi.fn(),
   getDocumentVersionDiff: vi.fn(),
   listDocumentChunks: vi.fn(),
 }))
@@ -127,6 +128,70 @@ it('分块用选中版本读取，并在切换版本时忽略仍在加载的旧�
   expect(panel.text()).toContain('单块上限1500 字符')
   expect(panel.text()).not.toContain('旧版块正文')
   view.unmount()
+})
+
+it('允许选取任意两版并交换比较方向，视觉覆盖不足时引导核对原件', async () => {
+  vi.mocked(knowledge.listDocumentVersions).mockResolvedValue([
+    { ...revision, is_current: true },
+    { ...revision, id: 'v2', version_number: 2 },
+    { ...revision, id: 'v1', version_number: 1 },
+  ])
+  vi.mocked(knowledge.getDocumentVersionDiff).mockResolvedValue({
+    lines: [], truncated: false, source: 'visual_only', coverage: '扫描原件需要人工核对。',
+  })
+  const view = mount(ControlVersion, {
+    props: { documentId: 'v3' },
+    global: { stubs: { DocumentPreview: true } },
+  })
+  const click = (label: string) => view.findAll('button').find(button => button.text() === label)!.trigger('click')
+  await flushPromises()
+  await click('版本比对')
+  const section = view.get('[aria-label="正文差异"]')
+  await section.findAll('select')[0].setValue('v1')
+  await flushPromises()
+  expect(knowledge.getDocumentVersionDiff).toHaveBeenLastCalledWith('v3', 'v1')
+  expect(section.text()).toContain('扫描原件需要人工核对')
+  expect(section.text()).not.toContain('未发现差异')
+  await click('并排核对原文')
+  expect(section.findAll('document-preview-stub')).toHaveLength(2)
+  await section.findAll('select')[1].setValue('v1')
+  await flushPromises()
+  expect(knowledge.getDocumentVersionDiff).toHaveBeenLastCalledWith('v1', 'v3')
+  view.unmount()
+})
+
+it('并排原文核对两版实际预览页数，并取消已关闭的请求', async () => {
+  const target = { ...revision, name: '来料验收.docx', preview_status: 'ready' as const }
+  vi.mocked(knowledge.getKnowledgeDocument).mockResolvedValue(target)
+  vi.mocked(knowledge.listDocumentVersions).mockResolvedValue([target, { ...target, id: 'v2', version_number: 2 }])
+  vi.mocked(knowledge.getDocumentPreviewPageCount).mockImplementation(async id => id === 'v2' ? 65 : 62)
+  const view = mount(ControlVersion, {
+    props: { documentId: 'v3' },
+    global: { stubs: { DocumentPreview: true } },
+  })
+  try {
+    const click = (label: string) => view.findAll('button').find(button => button.text() === label)!.trigger('click')
+    await flushPromises()
+    await click('版本比对')
+    expect(knowledge.getDocumentPreviewPageCount).not.toHaveBeenCalled()
+    await click('并排核对原文')
+    await flushPromises()
+    expect(view.text()).toContain('预览页数从 65 页变为 62 页')
+    expect(view.text()).toContain('V2 原文 · 65 页')
+
+    const readSignal = vi.mocked(knowledge.getDocumentPreviewPageCount).mock.calls[0]![1]
+    await click('收起两版原文')
+    expect(readSignal.aborted).toBe(true)
+    expect(view.text()).not.toContain('预览页数从')
+
+    vi.mocked(knowledge.getDocumentPreviewPageCount).mockResolvedValue(62)
+    await click('并排核对原文')
+    await flushPromises()
+    expect(view.text()).toContain('V2 原文 · 62 页')
+    expect(view.text()).not.toContain('预览页数从')
+  } finally {
+    view.unmount()
+  }
 })
 
 it('分块展示原文、位置和字符数，翻页遇到索引更新后可刷新回第一页', async () => {

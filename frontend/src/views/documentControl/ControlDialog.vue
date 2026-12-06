@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, useId } from 'vue'
 
-defineProps<{ title: string; busy?: boolean; compact?: boolean }>()
+defineProps<{ title: string; busy?: boolean; compact?: boolean; wide?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const headingId = useId()
 const dialog = ref<HTMLDialogElement>()
@@ -14,7 +14,7 @@ onBeforeUnmount(() => dialog.value?.close?.())
   <dialog
     ref="dialog"
     class="control-dialog"
-    :class="{ 'control-dialog--compact': compact }"
+    :class="{ 'control-dialog--compact': compact, 'control-dialog--wide': wide }"
     :aria-labelledby="headingId"
     @cancel.prevent="!busy && emit('close')"
   >
@@ -53,6 +53,7 @@ onBeforeUnmount(() => dialog.value?.close?.())
   overscroll-behavior: contain;
 
   &--compact { width: min(calc(100% - 28px), 460px); }
+  &--wide { width: min(calc(100% - 28px), 1260px); }
 
   &::backdrop { background: rgb(21 37 29 / 55%); }
   &__header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px clamp(15px, 3vw, 26px); border-bottom: 1px solid $line; background: $surface; }

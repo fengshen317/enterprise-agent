@@ -1,0 +1,19 @@
+# 在原生知识库及应用镜像覆盖文件之后加载。浏览器入口只绑定本机回环地址。
+include:
+  - ./deploy/knowledge/office-service.compose.yaml
+
+services:
+  api:
+    environment:
+      EA_KNOWLEDGE_EDITOR_URL: ${EA_KNOWLEDGE_EDITOR_URL:-http://127.0.0.1:38123}
+      EA_KNOWLEDGE_EDITOR_INTERNAL_URL: http://knowledge-editor
+      EA_KNOWLEDGE_EDITOR_PLATFORM_URL: http://api:8000
+      EA_KNOWLEDGE_EDITOR_SECRET_FILE: /run/secrets/knowledge_editor_jwt
+    secrets:
+      - knowledge_editor_jwt
+    networks:
+      - knowledge_office
+
+  knowledge-worker:
+    environment:
+      EA_KNOWLEDGE_EMBEDDING_BATCH_SIZE: ${EA_KNOWLEDGE_EMBEDDING_BATCH_SIZE:-32}

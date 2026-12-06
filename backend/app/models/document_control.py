@@ -41,6 +41,7 @@ class DocumentControlRevision(Base):
     status: Mapped[StoredRevisionStatus] = mapped_column(String(16))
     comment: Mapped[str] = mapped_column(Text, default="", server_default="")
     expected_current_id: Mapped[UUID | None] = mapped_column()
+    candidate_sha256: Mapped[str] = mapped_column(String(64))
     submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -116,5 +117,6 @@ class DocumentControlEvent(Base):
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     reviewer_id: Mapped[UUID | None] = mapped_column()
     expected_current_id: Mapped[UUID | None] = mapped_column()
+    candidate_sha256: Mapped[str | None] = mapped_column(String(64))
     issue_id: Mapped[UUID | None] = mapped_column()
     comment: Mapped[str | None] = mapped_column(Text)

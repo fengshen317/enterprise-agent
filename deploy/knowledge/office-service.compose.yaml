@@ -1,0 +1,68 @@
+# 独立启动时保留回环监听，由机房 HTTPS 反向代理对员工提供入口。
+services:
+  knowledge-editor:
+    image: ${EA_KNOWLEDGE_EDITOR_IMAGE:-onlyoffice/documentserver:10.0.0.1}
+    restart: unless-stopped
+    environment:
+      JWT_ENABLED: "true"
+      JWT_HEADER: Authorization
+      ALLOW_PRIVATE_IP_ADDRESS: "true"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        JWT_SECRET="$$(cat /run/secrets/knowledge_editor_jwt)"
+        test -n "$$JWT_SECRET"
+        export JWT_SECRET
+        exec /app/ds/run-document-server.sh
+    secrets:
+      - knowledge_editor_jwt
+    volumes:
+      - knowledge_editor_data:/var/www/onlyoffice/Data
+      - knowledge_editor_state:/var/lib/onlyoffice
+      - knowledge_editor_fonts:/usr/share/fonts/truetype/custom
+    networks:
+      - knowledge_office
+    healthcheck:
+      test: ["CMD-SHELL", 'test "$$(curl -fsS http://127.0.0.1/healthcheck)" = true']
+      interval: 15s
+      timeout: 5s
+      retries: 16
+      start_period: 60s
+
+  knowledge-editor-gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    command:
+      - caddy
+      - reverse-proxy
+      - --from
+      - http://:8080
+      - --to
+      - http://knowledge-editor:80
+      # 外置 TLS 代理转入回环网关时，明确传递员工入口的协议。
+      - --header-up
+      - "X-Forwarded-Proto: ${EA_KNOWLEDGE_EDITOR_PUBLIC_SCHEME:-http}"
+    depends_on:
+      knowledge-editor:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${EA_KNOWLEDGE_EDITOR_PORT:-38123}:8080"
+    networks:
+      - knowledge_office
+      - knowledge_office_gateway
+
+secrets:
+  knowledge_editor_jwt:
+    file: ${EA_KNOWLEDGE_EDITOR_JWT_FILE:?请配置在线编辑签名密钥文件路径}
+
+volumes:
+  knowledge_editor_data:
+  knowledge_editor_state:
+  knowledge_editor_fonts:
+
+networks:
+  knowledge_office:
+    # 合并部署通过 Docker 内网访问 API，独立部署由机房网络提供出站路由。
+    internal: ${EA_KNOWLEDGE_EDITOR_INTERNAL_NETWORK:-true}
+  knowledge_office_gateway:

@@ -108,7 +108,7 @@
     @include knowledge.state;
     &[data-status='released'] { background: $log-success-bg; color: $log-success; }
     &[data-status='ready-for-review'] { background: $selection; color: $green; }
-    &[data-status='review'], &[data-status='approved'] { background: $log-warning-bg; color: $log-warning; }
+    &[data-status='review'], &[data-status='approved'], &[data-status='needs-reassignment'] { background: $log-warning-bg; color: $log-warning; }
     &[data-status='returned'] { background: $log-error-bg; color: $log-error; }
   }
   &__empty, &__notice, &__error { padding: 12px 15px; border-radius: $control-radius; }
@@ -153,6 +153,8 @@
   &__receipt-list li { font-size: 13px; }
   &__version-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
   &__version-head h3 { margin: 0 0 5px; overflow-wrap: anywhere; }
+  &__compare-originals { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  &__compare-originals h4 { margin-block: 8px; }
   &__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; color: $muted; font-size: 12px; }
   &__parsing { display: grid; gap: 8px; margin-top: 12px; padding: 12px 14px; border: 1px solid $line; border-radius: $control-radius; background: $paper; }
   &__parsing-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
@@ -177,6 +179,7 @@
   .document-preview__reader { height: clamp(180px, 43dvh, 570px); }
 
   @media (max-width: 600px) {
+    &__compare-originals { grid-template-columns: minmax(0, 1fr); }
     &__heading { flex-wrap: wrap; }
     &__form-grid { grid-template-columns: 1fr; }
     &__heading &__actions { justify-content: flex-start; }

@@ -47,6 +47,60 @@ release_compose() {
 sql() {
   compose exec -T db sh -ec 'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 }
+office_cutover_check() {
+  local reserve="${1:-false}" result
+  [[ "$reserve" == true || "$reserve" == false ]] || return 1
+  # 与 KnowledgeEditingService.session 共用事务锁，避免检查后又创建编辑会话。
+  result="$(sql <<SQL
+BEGIN;
+SET LOCAL lock_timeout = '10s';
+SET LOCAL statement_timeout = '15s';
+SELECT to_regclass('public.knowledge_edit_drafts') IS NOT NULL AS has_office,
+       $reserve AS reserve_office_release \gset
+\if :has_office
+  \if :reserve_office_release
+    SELECT pg_advisory_xact_lock(1330005571, 1) AS office_lock \gset
+  \endif
+  SELECT count(*) AS active_office_work, count(*) = 0 AS office_is_idle
+  FROM knowledge_edit_drafts WHERE office_open OR status = 'finalizing' \gset
+  \if :reserve_office_release
+    \if :office_is_idle
+      INSERT INTO system_metadata (key, value)
+      VALUES ('knowledge_editor_release_hold', (extract(epoch from clock_timestamp())::bigint + 3600)::text)
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+      RETURNING value AS office_release_deadline \gset
+      SELECT 'reserved:' || :'office_release_deadline';
+    \else
+      SELECT 'busy:' || :active_office_work;
+    \endif
+  \else
+    SELECT 'checked:' || :active_office_work;
+  \endif
+\else
+  SELECT 'legacy';
+\endif
+COMMIT;
+SQL
+  )" || return 1
+  result="$(tr -d '\r' <<< "$result")"
+  if [[ "$result" =~ ^reserved:([0-9]+)$ && "$reserve" == true ]]; then
+    office_release_deadline="${BASH_REMATCH[1]}"
+  elif [[ "$result" == legacy || ("$result" == checked:0 && "$reserve" == false) ]]; then
+    return 0
+  elif [[ "$result" =~ ^(checked|busy):([1-9][0-9]*)$ ]]; then
+    printf 'STOP: %s online documents are editing or waiting for final save. Retry after they finish.\n' \
+      "${BASH_REMATCH[2]}" >&3
+    return 75
+  else
+    printf 'STOP: the online document release check returned an unexpected result.\n' >&3
+    return 1
+  fi
+}
+release_office_hold() {
+  [[ -z "$office_release_deadline" ]] && return 0
+  printf "DELETE FROM system_metadata WHERE key = 'knowledge_editor_release_hold' AND value = '%s';\n" \
+    "$office_release_deadline" | sql >/dev/null
+}
 native_path() {
   if command -v cygpath >/dev/null; then
     cygpath -am "$1"
@@ -259,6 +313,8 @@ fi
 
 phase=prepare
 maintenance=0
+ingress_stopped=0
+office_release_deadline=
 work=
 old_browser=
 old_worker=
@@ -299,7 +355,12 @@ finish() {
   local result=$? revision
   trap - EXIT
   set +e
-  if (( result != 0 )); then
+  # 仅编辑检查阶段的暂缓可以按原签名重试，隔离其他进程的退出码。
+  if (( result == 75 )) && [[ "$phase" != check_office_activity && "$phase" != reserve_office_cutover &&
+    "$phase" != confirm_office_idle ]]; then
+    result=1
+  fi
+  if (( result != 0 && result != 75 )); then
     printf 'FAIL: %s. Evidence remains in the deployment host operations directory.\n' "$phase" >&3
   fi
   local dependencies_restored=1
@@ -309,6 +370,7 @@ finish() {
   if (( !dependencies_restored && !maintenance )); then
     printf '%s\n' "$work" > "$state/recovery-required"
     printf 'RECOVERY REQUIRED: the original knowledge dependencies could not be restored.\n' >&3
+    result=1
   fi
   if (( result != 0 && maintenance )); then
     release_compose -f "$next_file" stop web api
@@ -325,6 +387,18 @@ finish() {
       printf '%s\n' "$work" > "$state/recovery-required"
       printf 'RECOVERY REQUIRED: backups and old images are preserved for recovery.\n' >&3
     fi
+  elif (( result != 0 && ingress_stopped )); then
+    if release_compose start web && health; then
+      printf 'PASS: the previous web ingress is available again.\n' >&3
+    else
+      printf '%s\n' "$work" > "$state/recovery-required"
+      printf 'RECOVERY REQUIRED: the previous web ingress could not be restarted.\n' >&3
+      result=1
+    fi
+  fi
+  if ! release_office_hold; then
+    printf 'STOP: the temporary online editing hold could not be cleared. It expires automatically.\n' >&3
+    result=1
   fi
   if [[ -n "$work" ]]; then
     printf '%s\n' "$result" > "$work/exit-status"
@@ -377,6 +451,8 @@ if { [[ "$previous_profile" == "$compose_profile" ]] || [[ "${previous_profile##
   exit 0
 fi
 
+phase=check_office_activity
+office_cutover_check
 phase=anonymous_registry_setup
 desktop_endpoint="$(docker_engine context inspect desktop-linux --format '{{.Endpoints.docker.Host}}' | tr -d '\r')"
 [[ "$desktop_endpoint" == 'npipe:////./pipe/dockerDesktopLinuxEngine' ]]
@@ -490,9 +566,16 @@ if [[ "$head" != "$commit" ]]; then
   exit 0
 fi
 
-phase=stop_ingress_and_api
+phase=reserve_office_cutover
+office_cutover_check true
+phase=stop_ingress
+ingress_stopped=1
+release_compose stop -t 30 web
+phase=confirm_office_idle
+office_cutover_check
+phase=stop_api
 maintenance=1
-release_compose stop -t 30 web api
+release_compose stop -t 30 api
 if (( rollback_native )); then release_compose stop -t 30 "${background[@]}"; fi
 phase=maintenance_backup
 cutoff="$(printf 'SELECT extract(epoch from clock_timestamp())::numeric(20,6);\n' | sql | tr -d '\r')"
@@ -534,6 +617,7 @@ if [[ "$compose_profile" != "$project" ]]; then
   mv -f -- "$work/current-release-profile" "$state/current-release-profile"
 fi
 maintenance=0
+ingress_stopped=0
 if (( native_mode )); then
   phase=stop_legacy_knowledge
   stop_legacy_knowledge

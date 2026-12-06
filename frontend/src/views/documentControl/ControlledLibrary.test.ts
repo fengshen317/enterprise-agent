@@ -1,7 +1,11 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { type LibraryWorkflow, getLibraryWorkflow, submitControlledVersion } from '../../api/documentControl'
 import * as knowledge from '../../api/knowledge'
+import { listKnowledgeDrafts } from '../../api/knowledgeEditing'
+import { getLibraryPermissions, setLibraryOnlineEditing, updateLibraryPermissions } from '../../api/knowledgePermissions'
+import { useAuthStore } from '../../stores/auth'
 import { settingsFromForm, defaultParserForm } from '../knowledge/knowledgeUi'
 import ControlledLibrary from './ControlledLibrary.vue'
 
@@ -18,6 +22,20 @@ vi.mock('../../api/knowledge', async importOriginal => ({
   listKnowledgeDocuments: vi.fn(),
   parseKnowledgeDocument: vi.fn(),
   retrievalTest: vi.fn(),
+  listKnowledgeAccessMembers: vi.fn(),
+  getKnowledgeDocumentReaders: vi.fn(),
+  setKnowledgeDocumentReaders: vi.fn(),
+  uploadKnowledgeDocument: vi.fn(),
+}))
+vi.mock('../../api/knowledgeEditing', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/knowledgeEditing')>(),
+  listKnowledgeDrafts: vi.fn(),
+}))
+vi.mock('../../api/knowledgePermissions', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/knowledgePermissions')>(),
+  getLibraryPermissions: vi.fn(),
+  setLibraryOnlineEditing: vi.fn(),
+  updateLibraryPermissions: vi.fn(),
 }))
 
 const timestamp = '2026-12-01T00:00:00Z'
@@ -41,10 +59,16 @@ const workflow: LibraryWorkflow = {
   issues: [],
 }
 
-function openLibrary(): ReturnType<typeof mount<typeof ControlledLibrary>> {
+function openLibrary(authenticated = false): ReturnType<typeof mount<typeof ControlledLibrary>> {
+  const pinia = createPinia()
+  if (authenticated) {
+    const auth = useAuthStore(pinia)
+    auth.session = { user: { id: 'admin', username: 'admin', display_name: '管理员' }, workspaces: [],
+      csrf_token: '', expires_at: '' }
+  }
   return mount(ControlledLibrary, {
     props: { kbId: 'quality' },
-    global: { stubs: { RouterLink: true, DocumentPreview: true } },
+    global: { plugins: [pinia], stubs: { RouterLink: true, DocumentPreview: true } },
   })
 }
 
@@ -55,6 +79,35 @@ beforeEach(() => {
   vi.mocked(knowledge.getKnowledgeDocument).mockImplementation(async id => id === 'v3' ? draft : published)
   vi.mocked(knowledge.listDocumentVersions).mockResolvedValue([draft, published])
   vi.mocked(knowledge.listKnowledgeDocuments).mockResolvedValue([published])
+  vi.mocked(listKnowledgeDrafts).mockResolvedValue({ items: [], editor_available: true })
+})
+
+it('库管理员独立启用在线编辑后刷新入口，无需改写成员授权', async () => {
+  vi.mocked(knowledge.getKnowledgeBase).mockResolvedValue({ ...library, capabilities: ['manage', 'contribute'] })
+  vi.mocked(getLibraryPermissions).mockResolvedValue({
+    owner_user_id: 'admin', visibility: 'restricted', revision: 3, grants: [], users: [], groups: [],
+    online_editing_enabled: false,
+  })
+  vi.mocked(listKnowledgeDrafts).mockResolvedValue({ items: [], editor_available: false })
+  vi.mocked(setLibraryOnlineEditing).mockImplementation(async () => {
+    vi.mocked(listKnowledgeDrafts).mockResolvedValue({ items: [], editor_available: true })
+  })
+  const view = openLibrary()
+  try {
+    await flushPromises()
+    expect(view.text()).not.toContain('新建在线文档')
+    await view.findAll('button').find(button => button.text() === '成员与权限')!.trigger('click')
+    await flushPromises()
+    await view.get('[aria-label="在线编辑设置"] button').trigger('click')
+    await flushPromises()
+    expect(setLibraryOnlineEditing).toHaveBeenCalledExactlyOnceWith('quality', true)
+    expect(updateLibraryPermissions).not.toHaveBeenCalled()
+    expect(view.get('[aria-label="在线编辑设置"] button').text()).toBe('暂停在线编辑')
+    await view.get('dialog button[aria-label="关闭"]').trigger('click')
+    expect(view.text()).toContain('新建在线文档')
+  } finally {
+    view.unmount()
+  }
 })
 
 it('对解析完成的草稿发起重解析后留在详情中查看待处理状态，解析结束可送审', async () => {
@@ -128,6 +181,106 @@ it('解析完成后从待处理列表直接选择审批人并送审', async () =
   }
 })
 
+it('待处理列表根据服务端资格显示改派，并排除已失去权限的审批人', async () => {
+  const current = { ...workflow.revisions[0]!, status: 'review' as const, reviewer_id: 'previous',
+    can_submit: true, can_reassign: true, ineligible_reviewer_ids: ['previous'] }
+  const reassigning = { ...workflow, revisions: [current], reviewers: [
+    { user_id: 'previous', display_name: '原审批人' }, { user_id: 'reviewer', display_name: '新审批人' },
+  ] }
+  vi.mocked(getLibraryWorkflow).mockResolvedValue(reassigning)
+  vi.mocked(submitControlledVersion).mockImplementation(async (_, reviewerId) => {
+    vi.mocked(getLibraryWorkflow).mockResolvedValue({ ...reassigning, revisions: [
+      { ...current, can_reassign: false, reviewer_id: reviewerId },
+    ] })
+  })
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text().startsWith('待处理版本'))!.trigger('click')
+    expect(view.get('tbody tr').text()).toContain('待改派')
+    await view.findAll('tbody button').find(button => button.text() === '改派审批人')!.trigger('click')
+    const dialog = view.get('dialog')
+    expect(dialog.findAll('select option').map(option => option.attributes('value'))).toEqual(['', 'reviewer'])
+    await dialog.get('select').setValue('reviewer')
+    expect(dialog.get('button[type="submit"]').text()).toBe('确认改派')
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(submitControlledVersion).toHaveBeenCalledExactlyOnceWith(draft.id, 'reviewer')
+    expect(view.get('tbody tr').text()).toContain('待审批')
+    expect(view.get('tbody tr').text()).not.toContain('改派审批人')
+  } finally {
+    view.unmount()
+  }
+})
+
+it('上传可指定读者，库管理员可从受限文件行调整读取名单', async () => {
+  vi.mocked(knowledge.listKnowledgeDocuments).mockResolvedValue([{ ...published, restricted: true }])
+  vi.mocked(knowledge.listKnowledgeAccessMembers).mockResolvedValue([
+    { id: 'admin', username: 'admin', display_name: '管理员' },
+    { id: 'reader', username: 'reader', display_name: '读者' },
+  ])
+  vi.mocked(knowledge.getKnowledgeDocumentReaders).mockResolvedValue(['admin', 'reader'])
+  vi.mocked(knowledge.setKnowledgeDocumentReaders).mockResolvedValue(['admin'])
+  vi.mocked(knowledge.uploadKnowledgeDocument).mockResolvedValue({ ...draft, restricted: true })
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text() === '上传入库')!.trigger('click')
+    const upload = view.get('dialog.control-dialog')
+    const file = new File(['示例'], '机密说明.txt', { type: 'text/plain' })
+    const input = upload.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    await upload.findAll('button').find(button => button.text() === '指定读者')!.trigger('click')
+    await flushPromises()
+    const picker = view.get('[aria-label="文档读取权限"]')
+    await picker.findAll('input[type="checkbox"]')[1]!.setValue(true)
+    await picker.get('.document-readers__primary').trigger('click')
+    expect(upload.text()).toContain('仅指定的 2 位成员可读')
+    await upload.get('form').trigger('submit')
+    await flushPromises()
+    expect(knowledge.uploadKnowledgeDocument).toHaveBeenCalledExactlyOnceWith('quality', file, ['admin', 'reader'],
+      expect.objectContaining({ idempotencyKey: expect.any(String) }))
+
+    await view.findAll('button').find(button => button.text() === '现行文件')!.trigger('click')
+    await view.findAll('tbody button').find(button => button.text() === '读取权限')!.trigger('click')
+    await flushPromises()
+    const editor = view.get('[aria-label="文档读取权限"]')
+    await editor.findAll('input[type="checkbox"]')[1]!.setValue(false)
+    await editor.get('.document-readers__primary').trigger('click')
+    await flushPromises()
+    expect(knowledge.setKnowledgeDocumentReaders).toHaveBeenCalledExactlyOnceWith('v2', ['admin'])
+    expect(view.text()).toContain('已更新文件读取权限。')
+  } finally {
+    view.unmount()
+  }
+})
+
+it('继承库权限的文件也可从现行列表收窄全部版本的读取范围', async () => {
+  vi.mocked(knowledge.listKnowledgeAccessMembers).mockResolvedValue([
+    { id: 'admin', username: 'admin', display_name: '管理员' },
+    { id: 'reader', username: 'reader', display_name: '读者' },
+  ])
+  vi.mocked(knowledge.getKnowledgeDocumentReaders).mockResolvedValue([])
+  vi.mocked(knowledge.setKnowledgeDocumentReaders).mockResolvedValue(['admin', 'reader'])
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.findAll('tbody button').find(button => button.text() === '读取权限')!.trigger('click')
+    await flushPromises()
+    const panel = view.get('[aria-label="文档读取权限"]')
+    expect(panel.text()).toContain('此文件当前继承知识库权限')
+    expect(panel.findAll('input[type="checkbox"]')[0]?.element).toHaveProperty('checked', true)
+    await panel.findAll('input[type="checkbox"]')[1]!.setValue(true)
+    expect(panel.get('.document-readers__primary').text()).toBe('限制读取')
+    await panel.get('.document-readers__primary').trigger('click')
+    await flushPromises()
+    expect(knowledge.setKnowledgeDocumentReaders).toHaveBeenCalledExactlyOnceWith('v2', ['admin', 'reader'])
+  } finally {
+    view.unmount()
+  }
+})
+
 it('显示原件保存失败的原因及错误码，引导重新上传', async () => {
   vi.mocked(knowledge.getKnowledgeDocument).mockResolvedValue({
     ...draft, status: 'failed', progress: 0, original_available: false,
@@ -177,7 +330,7 @@ it('按输入参数检索并打开命中版本的 PDF 页码', async () => {
   view.unmount()
 })
 
-it('普通读者仍可提问和看原文，仅管理员可打开检索测试和解析诊断', async () => {
+it('普通读者仍可提问、看原文和分块，解析诊断及检索测试独立授权', async () => {
   vi.mocked(knowledge.getKnowledgeBase).mockResolvedValue({ ...library, can_manage: false })
   vi.mocked(getLibraryWorkflow).mockResolvedValue({ revisions: [], members: [], issues: [] })
   const view = openLibrary()
@@ -187,7 +340,31 @@ it('普通读者仍可提问和看原文，仅管理员可打开检索测试和�
   await view.get('tbody button').trigger('click')
   await flushPromises()
   expect(view.get('dialog').text()).not.toContain('解析诊断')
-  expect(view.get('dialog').text()).not.toContain('查看分块明细')
+  expect(view.get('dialog').text()).toContain('查看分块明细')
   expect(view.find('document-preview-stub').exists()).toBe(true)
+  view.unmount()
+})
+
+it('资料员可创建在线文档，候选快照的送审按钮遵循服务端逐版本授权', async () => {
+  vi.mocked(knowledge.getKnowledgeBase).mockResolvedValue({
+    ...library, can_manage: false, capabilities: ['read', 'contribute'],
+  })
+  const snapshot = workflow.revisions[0]!
+  vi.mocked(getLibraryWorkflow).mockResolvedValue({
+    ...workflow, revisions: [{ ...snapshot, can_submit: false }],
+  })
+  const view = openLibrary()
+  await flushPromises()
+  expect(view.text()).toContain('新建在线文档')
+  await view.findAll('button').find(button => button.text().startsWith('待处理版本'))!.trigger('click')
+  expect(view.get('tbody tr').text()).not.toContain('提交审批')
+  vi.mocked(getLibraryWorkflow).mockResolvedValue({
+    ...workflow, revisions: [{ ...snapshot, can_submit: true }], reviewers: [workflow.members[1]!],
+  })
+  await view.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+  await flushPromises()
+  await view.findAll('button').find(button => button.text() === '提交审批')!.trigger('click')
+  expect(view.get('dialog').findAll('select option')).toHaveLength(2)
+  expect(view.get('dialog').text()).not.toContain('暂无其他可用审批人')
   view.unmount()
 })

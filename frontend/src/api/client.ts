@@ -63,7 +63,7 @@ export async function requestJson(path: string, init: RequestInit = {}, timeoutM
     const response = await fetch(API_BASE_URL + path, {
       ...init,
       credentials: 'include',
-      signal: controller.signal,
+      signal: init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal,
       headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...securityHeaders(), ...init.headers },
     })
     requestId = response.headers.get('X-Request-ID')
@@ -71,6 +71,7 @@ export async function requestJson(path: string, init: RequestInit = {}, timeoutM
     if (response.status === 204) return null
     return await response.json() as unknown
   } catch (error) {
+    if (init.signal?.aborted) throw error
     if (controller.signal.aborted) throw new ApiError('网络响应超时，请稍后重试', HTTP_TIMEOUT_STATUS, requestId)
     if (error instanceof ApiError) throw error
     throw new ApiError('无法连接服务，请稍后重试', 0, requestId)

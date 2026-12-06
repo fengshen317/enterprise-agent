@@ -2,10 +2,10 @@
 import { computed, ref } from 'vue'
 import type { ControlMember } from '../../api/documentControl'
 
-const props = defineProps<{ members: ControlMember[]; busy?: boolean }>()
+const props = defineProps<{ members: ControlMember[]; busy?: boolean; reassign?: boolean }>()
 const emit = defineEmits<{ submit: [reviewerId: string] }>()
 const reviewerId = ref('')
-const hasOtherMember = computed(() => props.members.length >= 2)
+const hasOtherMember = computed(() => props.members.length > 0)
 
 function submit(): void {
   if (!props.busy && hasOtherMember.value && props.members.some(member => member.user_id === reviewerId.value)) {
@@ -37,7 +37,9 @@ function submit(): void {
       </select>
     </label>
     <p class="document-control__muted">
-      {{ hasOtherMember ? '请选择一位未上传此版本的成员。' : '当前空间暂无其他可用审批人。' }}
+      {{ hasOtherMember
+        ? reassign ? '原审批人已失去审批资格，请选择新的审批人。' : '请选择一位未参与编制且能读取该文件的审批人。'
+        : '暂无符合条件的审批人。' }}
     </p>
     <div class="document-control__actions">
       <button
@@ -45,7 +47,7 @@ function submit(): void {
         class="document-control__primary"
         :disabled="busy || !hasOtherMember || !reviewerId"
       >
-        {{ busy ? '正在提交…' : '提交审批' }}
+        {{ busy ? '正在提交…' : reassign ? '确认改派' : '提交审批' }}
       </button>
     </div>
   </form>

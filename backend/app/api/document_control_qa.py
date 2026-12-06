@@ -13,9 +13,11 @@ from app.agents.llm import create_llm
 from app.api.auth import ScopeDependency
 from app.api.knowledge import service
 from app.core.errors import ApplicationError
+from app.models.identity import User, WorkspaceMembership
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.schemas.knowledge import KnowledgeChunk, KnowledgeSearchArgs
 from app.services.knowledge import KnowledgeService
+from app.services.knowledge_permissions import active_people, library_visible
 
 router = APIRouter(prefix="/api/document-control", tags=["文控问答"])
 _SOURCE_MARK = re.compile(r"\[(\d+)\]")
@@ -86,12 +88,24 @@ async def ask(
         executor._require_read(kb, scope)
         if kb.status != "ready" or not kb.control_kind:
             raise ApplicationError("DOCUMENT_CONTROL_SOURCE_CHANGED", "库状态已变更，请重新提问", 409)
+        # 成员、库和版本需要读取同一条 SQL 的快照，覆盖前置检查后已提交的改动。
+        active_member = (
+            select(WorkspaceMembership.user_id)
+            .join(User, User.id == WorkspaceMembership.user_id)
+            .where(*active_people(scope.workspace_id), WorkspaceMembership.user_id == scope.user_id)
+            .exists()
+        )
         rows = await session.execute(
             select(KnowledgeDocument.id, KnowledgeDocument.active_run_id)
             .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.kb_id)
             .where(
                 KnowledgeDocument.kb_id == kb_id,
                 KnowledgeDocument.workspace_id == scope.workspace_id,
+                KnowledgeBase.workspace_id == scope.workspace_id,
+                KnowledgeBase.status == "ready",
+                KnowledgeBase.control_kind.is_not(None),
+                library_visible(scope.user_id),
+                active_member,
                 KnowledgeDocument.id.in_({chunk.document_id for chunk in retrieval.chunks}),
                 KnowledgeDocument.is_current.is_(True),
                 KnowledgeDocument.published_at.is_not(None),

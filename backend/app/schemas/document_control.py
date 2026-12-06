@@ -62,6 +62,9 @@ class DocumentControlRevisionView(BaseModel):
     reviewer_name: str | None = None
     comment: str = ""
     expected_current_id: UUID | None = None
+    ineligible_reviewer_ids: list[UUID] = Field(default_factory=list)
+    can_submit: bool = False
+    can_reassign: bool = False
 
 
 class DocumentControlIssueView(BaseModel):
@@ -77,6 +80,7 @@ class DocumentControlWorkflow(BaseModel):
 
     revisions: list[DocumentControlRevisionView]
     members: list[DocumentControlMember]
+    reviewers: list[DocumentControlMember] = Field(default_factory=list)
     issues: list[DocumentControlIssueView]
 
 

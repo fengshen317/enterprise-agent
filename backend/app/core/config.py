@@ -109,6 +109,11 @@ class Settings(BaseSettings):
     knowledge_max_context_characters: int = Field(default=8000, ge=1000, le=50000)
     knowledge_max_calls_per_run: int = Field(default=8, ge=1, le=100)
     knowledge_max_file_bytes: int = Field(default=20_000_000, ge=1_000_000, le=100_000_000)
+    knowledge_editor_url: str = ""
+    knowledge_editor_internal_url: str = ""
+    knowledge_editor_platform_url: str = ""
+    knowledge_editor_secret: SecretStr = SecretStr("")
+    knowledge_editor_secret_file: Path | None = None
     knowledge_native_enabled: bool = False
     document_control_model_url: str = ""
     document_control_model: str = ""
@@ -128,6 +133,7 @@ class Settings(BaseSettings):
     knowledge_embedding_model: str = ""
     knowledge_embedding_revision: str = "1"
     knowledge_embedding_dimensions: int = Field(default=1024, ge=1, le=65536)
+    knowledge_embedding_batch_size: int = Field(default=32, ge=1, le=32)
     knowledge_native_similarity_threshold: float = Field(default=0.35, ge=0, le=1)
     knowledge_tesseract_command: str = ""
     knowledge_pdftoppm_command: str = ""

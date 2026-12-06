@@ -1,0 +1,574 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>序列 · 知识库建库与权限原型</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --forest: #173b32;
+      --green: #275c46;
+      --green-dark: #1b4937;
+      --ink: #20332a;
+      --muted: #517063;
+      --line: #d9e1d7;
+      --wash: #edf2e9;
+      --paper: #fffefa;
+      --base: #f7f7f0;
+      --radius: 12px;
+      font-family: "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; color: var(--ink); background: var(--base); font-size: 14px; line-height: 1.55; }
+    a { color: inherit; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    :focus-visible { outline: 3px solid #55806a; outline-offset: 3px; }
+    h1, h2, h3, p { margin: 0; }
+    .skip { position: fixed; left: 12px; top: -80px; z-index: 10; padding: 8px 12px; background: white; }
+    .skip:focus { top: 12px; }
+    .shell { display: grid; grid-template-columns: 196px minmax(0, 1fr); min-height: 100vh; }
+    .side { position: sticky; top: 0; min-height: 520px; height: 100vh; display: flex; flex-direction: column; padding: 26px 15px 18px; background: var(--forest); color: #f5f9f3; }
+    .brand { display: flex; align-items: center; gap: 11px; padding: 0 9px; font-size: 25px; font-weight: 750; letter-spacing: .06em; }
+    .brand__mark { width: 27px; color: #c9dcbc; font-size: 33px; line-height: 1; }
+    .space { margin: 31px 4px 23px; }
+    .space__label { color: #b9cec3; font-size: 12px; }
+    .space__name { margin-top: 5px; padding: 8px 10px; border: 1px solid #426354; border-radius: 8px; }
+    .side__current { width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 0; border-radius: 8px; background: #315849; color: white; text-align: left; font-weight: 650; }
+    .side__current:hover { background: #3b6452; }
+    .side__profile { display: flex; align-items: center; gap: 9px; margin-top: auto; padding: 14px 4px 0; border-top: 1px solid #426354; }
+    .side__profile small { display: block; color: #b9cec3; }
+    .side .avatar { color: #244b37; background: #e2dcc7; }
+    .bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 56px; padding: 12px 34px; border-bottom: 1px solid var(--line); background: #fbfbf5; }
+    .crumb { display: flex; align-items: center; gap: 10px; color: var(--muted); }
+    .crumb strong { color: var(--ink); }
+    .demo-label { color: var(--muted); font-size: 12px; }
+    .work { max-width: 1228px; margin: 0 auto; padding: 23px 34px 38px; }
+    .heading { display: flex; justify-content: space-between; align-items: end; gap: 14px; margin-bottom: 17px; }
+    .heading h1 { font-family: "Songti SC", "Noto Serif CJK SC", SimSun, serif; font-size: clamp(31px, 3.6vw, 44px); font-weight: 700; line-height: 1.2; letter-spacing: -.04em; }
+    .heading p { color: var(--muted); margin-top: 5px; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, .49fr); align-items: start; gap: 22px; }
+    .form { min-width: 0; display: grid; gap: 11px; }
+    .panel { padding: 14px 20px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); }
+    .panel__header { display: flex; gap: 12px; justify-content: space-between; align-items: start; margin-bottom: 11px; }
+    .panel h2 { font-size: 16px; letter-spacing: .015em; }
+    .panel__header p { color: var(--muted); margin-top: 3px; font-size: 12px; }
+    .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+    .field { display: grid; gap: 5px; min-width: 0; font-size: 13px; font-weight: 650; }
+    .field--wide { grid-column: 1 / -1; }
+    input[type="text"], input[type="search"], select {
+      width: 100%; min-height: 37px; padding: 6px 10px; border: 1px solid #ccd9ce; border-radius: 7px; background: #fcfdf8; font-weight: 400;
+    }
+    .segmented { display: grid; grid-template-columns: 1fr 1fr; min-height: 37px; padding: 2px; gap: 2px; border: 1px solid #ccd9ce; border-radius: 7px; background: #f1f4eb; }
+    .segmented label { display: flex; align-items: center; justify-content: center; gap: 4px; border-radius: 5px; color: var(--muted); font-weight: 500; cursor: pointer; }
+    .segmented label:has(:checked) { background: #fffefa; color: var(--green-dark); box-shadow: 0 1px 3px #173b321c; font-weight: 700; }
+    .segmented input { margin: 0; width: 13px; height: 13px; }
+    input[type="radio"], input[type="checkbox"] { accent-color: var(--green); }
+    .choices { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .choice { display: flex; align-items: start; gap: 8px; min-width: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+    .choice:has(:checked) { border-color: #749481; background: var(--wash); }
+    .choice input { margin: 4px 0 0; }
+    .choice strong, .choice small { display: block; }
+    .choice strong { font-size: 13px; }
+    .choice small, .field-hint { color: var(--muted); font-size: 12px; }
+    .field-hint { margin-top: 8px; }
+    .table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }
+    .table th { padding: 5px 8px; color: var(--muted); background: #f2f4ec; font-size: 12px; font-weight: 600; }
+    .table td { padding: 5px 8px; border-bottom: 1px solid #eaeee6; vertical-align: middle; }
+    .table th:last-child, .table td:last-child { text-align: right; }
+    .table tbody tr:last-child td { border-bottom: 0; }
+    .identity { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .identity span + span { overflow-wrap: anywhere; }
+    .avatar { display: inline-grid; flex: 0 0 auto; place-items: center; width: 26px; height: 26px; border-radius: 50%; color: #305440; background: #e8eee2; font-weight: 650; font-size: 11px; }
+    .avatar--group { border-radius: 6px; background: #e8ede3; }
+    .tags { display: flex; gap: 3px 5px; flex-wrap: wrap; }
+    .tag { padding: 1px 6px; color: #355b46; background: #edf2e9; border-radius: 4px; font-size: 11px; white-space: nowrap; }
+    .subtle { color: var(--muted); font-size: 12px; }
+    .row-actions { display: flex; justify-content: end; gap: 7px; }
+    .action { border: 0; padding: 1px; background: transparent; color: #286047; font-size: 12px; white-space: nowrap; }
+    .action:hover { text-decoration: underline; }
+    .action--remove { color: #7d4741; }
+    .btn { display: inline-flex; justify-content: center; align-items: center; gap: 5px; min-height: 34px; padding: 6px 11px; border: 1px solid #ccd9ce; border-radius: 7px; background: #fffefa; color: var(--green-dark); font-weight: 650; white-space: nowrap; }
+    .btn:hover { background: #edf2e9; }
+    .btn--primary { background: var(--green); border-color: var(--green); color: white; }
+    .btn--primary:hover { background: var(--green-dark); }
+    .btn--plain { border-color: transparent; background: transparent; }
+    .footer { display: flex; justify-content: end; align-items: center; gap: 8px; }
+    .footer .btn { min-height: 40px; padding-inline: 16px; }
+    .preview { position: sticky; top: 20px; border-color: #cbd9cb; padding: 15px; background: #f0f4ea; }
+    .preview__head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+    .preview__icon { display: grid; place-items: center; width: 29px; height: 29px; background: var(--forest); border-radius: 8px; color: white; font-size: 16px; }
+    .preview__panel { padding: 12px; margin-top: 10px; border: 1px solid #d7e2d5; border-radius: 8px; background: #fcfdf8; }
+    .preview__identity { justify-content: space-between; gap: 6px; }
+    .preview__identity strong { font-size: 14px; overflow-wrap: anywhere; }
+    .preview__state { padding: 1px 5px; background: #e8f1e4; border-radius: 4px; color: #28553e; font-size: 11px; white-space: nowrap; }
+    .preview__state[data-allowed="false"] { background: #f0eee7; color: #695b46; }
+    .preview__roles { margin: 5px 0 8px; color: var(--muted); font-size: 12px; }
+    .permissions { list-style: none; padding: 0; margin: 0; }
+    .permissions li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid #e6ece0; font-size: 12px; }
+    .permission { display: inline-flex; align-items: center; gap: 3px; color: #28553e; white-space: nowrap; }
+    .permission[data-allowed="false"] { color: #646e62; }
+    .preview__note { margin-top: 9px; color: var(--muted); font-size: 12px; }
+    .toast { margin-top: 11px; padding: 7px 9px; border-radius: 7px; background: #e5efe2; color: #28543a; font-size: 12px; }
+    .catalog { max-width: 840px; }
+    .catalog__list { margin-top: 16px; display: grid; gap: 8px; }
+    .catalog__item { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .catalog__item p { color: var(--muted); margin-top: 2px; font-size: 12px; }
+    dialog { width: min(470px, calc(100% - 28px)); max-height: calc(100vh - 30px); color: var(--ink); border: 1px solid #cbd9cb; border-radius: 15px; padding: 0; background: var(--paper); box-shadow: 0 20px 65px #102a2260; }
+    dialog::backdrop { background: #102c245b; }
+    .dialog__body { padding: 18px 20px; }
+    .dialog__body h2 { font-size: 19px; }
+    .dialog__body p { margin: 3px 0 12px; color: var(--muted); font-size: 13px; }
+    .people { min-height: 36px; max-height: 145px; overflow: auto; margin: 6px 0 12px; border: 1px solid var(--line); border-radius: 7px; }
+    .people label { display: flex; gap: 7px; padding: 6px 8px; align-items: center; cursor: pointer; }
+    .people label + label { border-top: 1px solid #eaeee6; }
+    .people label:has(:checked) { background: var(--wash); }
+    .people .subtle { margin-left: auto; }
+    .people__empty { display: block; padding: 7px 8px; }
+    .roles { border: 0; padding: 0; margin: 6px 0 12px; }
+    .roles legend { font-size: 13px; font-weight: 700; margin-bottom: 4px; }
+    .role-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .role-grid label { display: flex; align-items: start; gap: 6px; padding: 6px; border: 1px solid var(--line); border-radius: 7px; cursor: pointer; }
+    .role-grid label:has(:checked) { border-color: #8fa894; background: var(--wash); }
+    .role-grid input { margin: 4px 0 0; }
+    .role-grid small { display: block; color: var(--muted); font-size: 11px; }
+    .error { margin: 4px 0 8px !important; color: #8b3d38 !important; font-size: 12px; }
+    @media (max-width: 1075px) {
+      .shell { grid-template-columns: 156px minmax(0, 1fr); }
+      .work, .bar { padding-inline: 22px; }
+      .grid { gap: 12px; grid-template-columns: minmax(0, 1fr) minmax(235px, .53fr); }
+    }
+    @media (max-width: 820px) {
+      .shell { grid-template-columns: 1fr; }
+      .side { position: static; height: auto; min-height: 0; flex-direction: row; justify-content: space-between; align-items: center; padding: 9px 15px; }
+      .side__current { width: auto; }
+      .side__profile, .space { display: none; }
+      .bar { min-height: 44px; }
+      .work { padding-top: 18px; }
+    }
+    @media (max-width: 630px) {
+      .work, .bar { padding-inline: 12px; }
+      .grid { grid-template-columns: 1fr; }
+      .preview { position: static; }
+      .panel { padding-inline: 11px; }
+      .heading { align-items: start; }
+      .heading p { font-size: 12px; }
+      .table td, .table th { padding-inline: 4px; }
+      .row-actions { flex-wrap: wrap; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容</a>
+  <div class="shell">
+    <aside class="side" aria-label="工作空间">
+      <div class="brand"><span class="brand__mark" aria-hidden="true">≋</span>序列</div>
+      <div class="space"><span class="space__label">工作空间</span><div class="space__name">默认工作空间</div></div>
+      <button type="button" class="side__current" id="nav-catalog"><span aria-hidden="true">▤</span>知识库</button>
+      <div class="side__profile"><span class="avatar" aria-hidden="true">管</span><div>陈岚<small>工作空间管理员</small></div></div>
+    </aside>
+    <div>
+      <header class="bar">
+        <div class="crumb"><button class="action" id="crumb-catalog" type="button">知识库</button><span aria-hidden="true">/</span><strong id="crumb-current">新建知识库</strong></div>
+        <span class="demo-label">交互原型 · 示例数据</span>
+      </header>
+      <main class="work" id="main">
+        <div id="editor">
+          <div class="heading">
+            <div><h1 id="page-title" tabindex="-1">新建知识库</h1><p id="page-description">设置谁能访问这个库，再指定谁负责上传、审批和发布。</p></div>
+          </div>
+          <div class="grid">
+            <form class="form" id="library-form">
+              <section class="panel" aria-labelledby="basics-title">
+                <div class="panel__header"><h2 id="basics-title">基本信息</h2></div>
+                <div class="fields">
+                  <div class="field">
+                    <span id="kind-label">库类型</span>
+                    <div role="group" aria-labelledby="kind-label" class="segmented">
+                      <label><input type="radio" name="kind" value="department" checked>部门库</label>
+                      <label><input type="radio" name="kind" value="project">项目库</label>
+                    </div>
+                  </div>
+                  <label class="field"><span id="owner-label">所属部门</span><select id="owner" required></select></label>
+                  <label class="field field--wide">知识库名称<input id="library-name" type="text" maxlength="100" value="质量部 SOP 库" required></label>
+                </div>
+              </section>
+              <section class="panel" aria-labelledby="scope-title">
+                <div class="panel__header"><h2 id="scope-title">访问范围</h2></div>
+                <div class="choices" role="group" aria-labelledby="scope-title">
+                  <label class="choice"><input type="radio" name="scope" value="assigned" checked><span><strong>仅指定成员</strong><small>所属部门或项目组默认可读，可追加成员。</small></span></label>
+                  <label class="choice"><input type="radio" name="scope" value="space"><span><strong>工作空间全员可读</strong><small>全员可读现行文件，业务角色单独授权。</small></span></label>
+                </div>
+                <p class="field-hint" id="scope-hint"></p>
+              </section>
+              <section class="panel" aria-labelledby="members-title">
+                <div class="panel__header">
+                  <div><h2 id="members-title">成员与权限</h2><p>按个人或成员组分配，一个成员可以有多个角色。</p></div>
+                  <button type="button" class="btn" id="add-member"><span aria-hidden="true">＋</span>添加成员</button>
+                </div>
+                <table class="table" aria-labelledby="members-title">
+                  <thead><tr><th>成员或组</th><th>库内角色</th><th>操作</th></tr></thead>
+                  <tbody id="member-rows"></tbody>
+                </table>
+              </section>
+              <div class="footer">
+                <button type="button" class="btn btn--plain" id="back-catalog">返回知识库</button>
+                <button type="submit" class="btn btn--primary" id="save-library">创建知识库</button>
+              </div>
+            </form>
+            <aside class="panel preview" aria-labelledby="preview-title">
+              <div class="preview__head"><span class="preview__icon" aria-hidden="true">◎</span><h2 id="preview-title">按成员预览权限</h2></div>
+              <label class="field">以谁的身份查看<select id="preview-person"></select></label>
+              <div class="preview__panel" id="preview-result" aria-live="polite"></div>
+              <p class="preview__note">按现行、继承库权限的文件预览。限制阅读的文件还会核对文件授权。</p>
+              <p class="toast" id="status" role="status" hidden></p>
+            </aside>
+          </div>
+        </div>
+        <section id="catalog" class="catalog" hidden aria-labelledby="catalog-title">
+          <div class="heading"><div><h1 id="catalog-title" tabindex="-1">知识库</h1><p>按部门或项目维护知识库及成员权限。</p></div><button type="button" id="new-library" class="btn btn--primary">新建知识库</button></div>
+          <div class="catalog__list" id="catalog-list"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+  <dialog id="member-dialog" aria-labelledby="member-dialog-title">
+    <form class="dialog__body" id="member-form">
+      <h2 id="member-dialog-title">添加成员</h2>
+      <p id="member-dialog-intro">从当前工作空间选择个人或成员组。</p>
+      <div id="member-picker">
+        <label class="field">搜索成员或组<input type="search" id="member-search" placeholder="输入姓名、部门或项目"></label>
+        <div class="people" id="people-list" role="group" aria-label="选择授权对象"></div>
+      </div>
+      <fieldset class="roles">
+        <legend>库内角色</legend>
+        <div class="role-grid" id="role-options"></div>
+      </fieldset>
+      <p class="error" id="member-error" role="alert" hidden></p>
+      <div class="footer">
+        <button type="button" class="btn" id="cancel-member">取消</button>
+        <button type="submit" class="btn btn--primary">保存权限</button>
+      </div>
+    </form>
+  </dialog>
+  <script>
+    const roles = {
+      read: { label: '阅读者', detail: '查原文、分块及问答' },
+      submit: { label: '资料员', detail: '上传草稿和送审' },
+      review: { label: '审批人', detail: '处理分配给本人的审批' },
+      publish: { label: '文控员', detail: '发布核准版本、发放' },
+      manage: { label: '库管理员', detail: '设置成员与管理解析' },
+    }
+    const groups = [
+      { id: 'quality', name: '质量部', kind: 'department' },
+      { id: 'warehouse', name: '仓储部', kind: 'department' },
+      { id: 'equipment', name: '设备部', kind: 'department' },
+      { id: 'upgrade', name: '产线升级项目组', kind: 'project' },
+      { id: 'audit', name: '质量体系审核项目组', kind: 'project' },
+    ]
+    const people = [
+      { id: 'chen', name: '陈岚', team: '工作空间管理员', groups: [] },
+      { id: 'zhou', name: '周宁', team: '质量部', groups: ['quality', 'upgrade', 'audit'] },
+      { id: 'li', name: '李华', team: '质量部', groups: ['quality', 'audit'] },
+      { id: 'jiang', name: '江远', team: '质量部', groups: ['quality'] },
+      { id: 'wu', name: '吴越', team: '文控办公室', groups: ['audit'] },
+      { id: 'lin', name: '林洁', team: '仓储部', groups: ['warehouse', 'upgrade'] },
+      { id: 'he', name: '何川', team: '设备部', groups: ['equipment', 'upgrade'] },
+      { id: 'xu', name: '徐可', team: '行政部', groups: [] },
+    ]
+    const demo = {
+      name: '质量部 SOP 库', kind: 'department', owner: 'quality', scope: 'assigned',
+      grants: { zhou: ['submit'], li: ['review'], wu: ['publish'] },
+    }
+    const actions = [
+      ['查阅文件、分块与问答', 'read'],
+      ['上传草稿和送审', 'submit'],
+      ['审批分配给本人的文件', 'review'],
+      ['发布与发放', 'publish'],
+      ['配置成员与管理解析', 'manage'],
+    ]
+    const subjects = new Map([...groups, ...people].map(item => [item.id, item]))
+    const byId = id => document.getElementById(id)
+    const libraryForm = byId('library-form')
+    const memberDialog = byId('member-dialog')
+    const memberForm = byId('member-form')
+    const previewPerson = byId('preview-person')
+    const escapeHtml = value => String(value).replace(/[&<>"']/g, char => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[char])
+    const groupLabel = group => group.kind === 'project' ? '项目组' : '部门'
+    let grants = {}
+    const libraries = new Map()
+    let editingId = null
+    let nextLibraryId = 1
+    let lastNameSuggestion = demo.name
+    let activeSubject = ''
+    let editingSubject = false
+
+    function formState() {
+      const data = new FormData(libraryForm)
+      return {
+        name: byId('library-name').value.trim(),
+        kind: data.get('kind'),
+        owner: byId('owner').value,
+        scope: data.get('scope'),
+        grants: structuredClone(grants),
+      }
+    }
+
+    function setOwnerOptions(kind, selected) {
+      byId('owner-label').textContent = kind === 'department' ? '所属部门' : '所属项目'
+      byId('owner').replaceChildren(...groups.filter(group => group.kind === kind).map(group =>
+        new Option(group.name, group.id, false, group.id === selected)
+      ))
+    }
+
+    function suggestedName() {
+      const owner = subjects.get(byId('owner').value)
+      return owner.kind === 'project' ? owner.name.replace(/组$/, '库') : `${owner.name} SOP 库`
+    }
+
+    function setForm(data) {
+      libraryForm.elements.kind.value = data.kind
+      libraryForm.elements.scope.value = data.scope
+      byId('library-name').value = data.name
+      byId('library-name').setCustomValidity('')
+      setOwnerOptions(data.kind, data.owner)
+      lastNameSuggestion = suggestedName()
+      grants = structuredClone(data.grants)
+    }
+
+    function effectiveRoles(person, owner, scope) {
+      const granted = new Set([
+        ...(grants[person.id] || []),
+        ...person.groups.flatMap(group => grants[group] || []),
+      ])
+      if (person.id === 'chen') granted.add('manage')
+      if (granted.size || scope === 'space' || person.groups.includes(owner)) granted.add('read')
+      return granted
+    }
+
+    function renderPreview() {
+      const person = subjects.get(previewPerson.value)
+      const { owner, scope } = formState()
+      const currentGroup = subjects.get(owner)
+      const assigned = effectiveRoles(person, owner, scope)
+      const names = [...assigned].filter(role => role !== 'read').map(role => roles[role].label)
+      if (!names.length && assigned.has('read')) names.push('阅读者')
+      const allowed = assigned.has('read')
+      byId('scope-hint').textContent = scope === 'space'
+        ? '当前空间的启用成员默认获得阅读权限。'
+        : `${currentGroup.name}成员默认获得阅读权限。`
+      byId('preview-result').innerHTML = `
+        <div class="identity preview__identity">
+          <strong>${escapeHtml(person.name)} · ${escapeHtml(person.team)}</strong>
+          <span class="preview__state" data-allowed="${allowed}">${allowed ? '可见此库' : '无权访问此库'}</span>
+        </div>
+        <p class="preview__roles">${names.length ? names.join(' · ') : '未获授权'}</p>
+        <ul class="permissions">${actions.map(([label, role]) => {
+          const canDo = assigned.has(role)
+          return `<li><span>${label}</span><span class="permission" data-allowed="${canDo}">${canDo ? '✓ 可以' : '— 无权限'}</span></li>`
+        }).join('')}</ul>
+      `
+    }
+
+    function memberRow(subject, assigned, status) {
+      const isGroup = Boolean(subject.kind)
+      const rolesMarkup = assigned.map(role => `<span class="tag">${roles[role].label}</span>`).join('')
+      const actionsMarkup = status
+        ? `<span class="subtle">${status}</span>`
+        : `<div class="row-actions">
+            <button type="button" class="action" data-edit="${subject.id}" aria-label="编辑${escapeHtml(subject.name)}的权限">编辑</button>
+            <button type="button" class="action action--remove" data-remove="${subject.id}" aria-label="移除${escapeHtml(subject.name)}的权限">移除</button>
+          </div>`
+      return `<tr>
+        <td><span class="identity"><span class="avatar ${isGroup ? 'avatar--group' : ''}" aria-hidden="true">${escapeHtml(isGroup ? '组' : subject.name[0])}</span><span>${escapeHtml(subject.name)}</span></span></td>
+        <td><div class="tags">${rolesMarkup}</div></td>
+        <td>${actionsMarkup}</td>
+      </tr>`
+    }
+
+    function renderMembers() {
+      const owner = subjects.get(byId('owner').value)
+      const groupAccess = libraryForm.elements.scope.value === 'assigned'
+        ? memberRow(owner, ['read'], '默认范围')
+        : memberRow({ name: '工作空间全员', kind: 'space' }, ['read'], '默认范围')
+      byId('member-rows').innerHTML = [
+        groupAccess,
+        memberRow(subjects.get('chen'), ['manage'], '库创建人'),
+        ...Object.entries(grants).map(([id, assigned]) => memberRow(subjects.get(id), assigned)),
+      ].join('')
+      renderPreview()
+    }
+
+    function showStatus(message) {
+      const status = byId('status')
+      status.textContent = message
+      status.hidden = !message
+    }
+
+    function renderEditor(id, focus = false) {
+      editingId = id
+      const saved = libraries.get(id)
+      const title = saved ? '知识库设置' : '新建知识库'
+      byId('crumb-current').textContent = title
+      byId('page-title').textContent = title
+      byId('page-description').textContent = saved
+        ? `调整「${saved.name}」的访问范围和成员权限。`
+        : '设置谁能访问这个库，再指定谁负责上传、审批和发布。'
+      byId('save-library').textContent = saved ? '保存设置' : '创建知识库'
+      byId('editor').hidden = false
+      byId('catalog').hidden = true
+      renderMembers()
+      if (focus) byId('page-title').focus()
+    }
+
+    function showCatalog() {
+      byId('editor').hidden = true
+      byId('catalog').hidden = false
+      byId('crumb-current').textContent = '库列表'
+      const list = byId('catalog-list')
+      if (!libraries.size) {
+        list.innerHTML = '<p class="panel">还没有创建演示知识库。</p>'
+      } else {
+        list.innerHTML = [...libraries].map(([id, library]) => {
+          const scopeLabel = library.scope === 'space' ? '工作空间全员可读' : '仅指定成员'
+          return `<article class="panel catalog__item">
+            <div><h2>${escapeHtml(library.name)}</h2><p>${escapeHtml(subjects.get(library.owner).name)} · ${scopeLabel}</p></div>
+            <button type="button" class="btn" data-library-id="${id}">成员与权限</button>
+          </article>`
+        }).join('')
+      }
+      byId('catalog-title').focus()
+    }
+
+    function renderPeople() {
+      const query = byId('member-search').value.trim().toLowerCase()
+      const matches = [...people.filter(person => person.id !== 'chen'), ...groups].filter(item =>
+        [item.name, item.team || groupLabel(item)].join(' ').toLowerCase().includes(query)
+      )
+      byId('people-list').innerHTML = matches.length ? matches.map(item => `
+        <label><input type="radio" name="subject" value="${item.id}" ${item.id === activeSubject ? 'checked' : ''}>
+          <span>${escapeHtml(item.name)}</span><span class="subtle">${escapeHtml(item.team || groupLabel(item))}</span>
+        </label>
+      `).join('') : '<span class="subtle people__empty">没有匹配的成员或组。</span>'
+    }
+
+    function setRoleChecks(values) {
+      memberForm.querySelectorAll('input[name="role"]').forEach(input => {
+        input.checked = values.includes(input.value)
+      })
+    }
+
+    function showMemberEditor(id = '') {
+      activeSubject = id
+      editingSubject = Boolean(id)
+      byId('member-dialog-title').textContent = editingSubject ? '编辑成员权限' : '添加成员'
+      byId('member-dialog-intro').textContent = editingSubject ? subjects.get(id).name : '从当前工作空间选择个人或成员组。'
+      byId('member-picker').hidden = editingSubject
+      byId('member-error').hidden = true
+      byId('member-search').value = ''
+      setRoleChecks(grants[id] || [])
+      if (!editingSubject) renderPeople()
+      memberDialog.showModal()
+    }
+
+    function memberError(message) {
+      const error = byId('member-error')
+      error.hidden = !message
+      error.textContent = message
+    }
+
+    byId('role-options').innerHTML = Object.entries(roles).map(([key, role]) => `
+      <label><input type="checkbox" name="role" value="${key}"><span>${role.label}<small>${role.detail}</small></span></label>
+    `).join('')
+    previewPerson.replaceChildren(...people.map(person =>
+      new Option(`${person.name} · ${person.team}`, person.id, false, person.id === 'jiang')
+    ))
+    libraryForm.addEventListener('change', event => {
+      if (event.target.name === 'kind') setOwnerOptions(event.target.value)
+      if (event.target.name === 'kind' || event.target.id === 'owner') {
+        const nameInput = byId('library-name')
+        const proposal = suggestedName()
+        if (!editingId && (!nameInput.value.trim() || nameInput.value === lastNameSuggestion)) nameInput.value = proposal
+        lastNameSuggestion = proposal
+      }
+      showStatus('')
+      renderMembers()
+    })
+    byId('library-name').addEventListener('input', event => event.target.setCustomValidity(''))
+    libraryForm.addEventListener('submit', event => {
+      event.preventDefault()
+      const data = formState()
+      if (!data.name) {
+        byId('library-name').setCustomValidity('请输入知识库名称。')
+        byId('library-name').reportValidity()
+        return
+      }
+      const message = editingId ? '权限设置已保存。' : '已创建演示知识库。'
+      const id = editingId ?? nextLibraryId++
+      libraries.set(id, data)
+      renderEditor(id, true)
+      showStatus(message)
+    })
+    byId('member-rows').addEventListener('click', event => {
+      const button = event.target.closest('button')
+      if (!button) return
+      if (button.dataset.edit) showMemberEditor(button.dataset.edit)
+      if (button.dataset.remove) {
+        const id = button.dataset.remove
+        delete grants[id]
+        renderMembers()
+        byId('add-member').focus()
+        showStatus(`已移除 ${subjects.get(id).name} 的单独授权。`)
+      }
+    })
+    memberForm.addEventListener('change', event => {
+      if (event.target.name === 'subject') {
+        activeSubject = event.target.value
+        setRoleChecks(grants[activeSubject] || [])
+      }
+      memberError('')
+    })
+    memberForm.addEventListener('submit', event => {
+      event.preventDefault()
+      if (!activeSubject) {
+        memberError('请先选择一个成员或组。')
+        return
+      }
+      const selected = new FormData(memberForm).getAll('role')
+      if (!selected.length) {
+        memberError('请至少选择一个库内角色。')
+        return
+      }
+      grants[activeSubject] = selected
+      memberDialog.close()
+      renderMembers()
+      if (editingSubject) byId('member-rows').querySelector(`[data-edit="${activeSubject}"]`).focus()
+      showStatus(`已更新 ${subjects.get(activeSubject).name} 的授权。`)
+    })
+    byId('add-member').addEventListener('click', () => showMemberEditor())
+    byId('cancel-member').addEventListener('click', () => memberDialog.close())
+    byId('member-search').addEventListener('input', renderPeople)
+    previewPerson.addEventListener('change', renderPreview)
+    for (const id of ['nav-catalog', 'crumb-catalog', 'back-catalog']) byId(id).addEventListener('click', showCatalog)
+    byId('catalog-list').addEventListener('click', event => {
+      const button = event.target.closest('button[data-library-id]')
+      if (!button) return
+      const id = Number(button.dataset.libraryId)
+      setForm(libraries.get(id))
+      showStatus('')
+      renderEditor(id, true)
+    })
+    byId('new-library').addEventListener('click', () => {
+      setForm({ ...demo, name: '', grants: {} })
+      showStatus('')
+      renderEditor(null, true)
+    })
+    setForm(demo)
+    renderEditor(null)
+  </script>
+</body>
+</html>

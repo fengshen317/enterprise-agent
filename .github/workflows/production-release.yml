@@ -55,6 +55,7 @@ jobs:
           cp deploy/production/{setup-knowledge-release.cmd,stage-knowledge-config.sh} "$release_dir/deploy/production/"
           cp deploy/production/{windows-enable-auto-release.cmd,install-auto-release.sh,auto-release.sh,windows-entry.cmd} \
             "$release_dir/deploy/production/"
+          cp deploy/production/send-signed-release.sh "$release_dir/deploy/production/"
           seccomp="$release_dir/deploy/production/seccomp-playwright-1.60.0.json"
           curl --fail --silent --show-error --retry 3 --max-time 30 \
             'https://raw.githubusercontent.com/microsoft/playwright/v1.60.0/utils/docker/seccomp_profile.json' -o "$seccomp"
@@ -133,6 +134,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/release-download/production-release.tar.gz" -C "$release_dir"
           bash deploy/tests/browser-release-protocol.sh
           bash deploy/tests/knowledge-release-receiver.sh
+          bash deploy/tests/signed-release-retry.sh "$release_dir/deploy/production/send-signed-release.sh"
           bash deploy/tests/browser-bootstrap.sh "$release_dir/deploy/production/seccomp-playwright-1.60.0.json"
           bash deploy/tests/release-rehearsal.sh "$release_dir"
 
@@ -215,4 +217,6 @@ jobs:
             cat "$request"
             base64 -w0 "$request.sig"
             printf '\n'
-          } | ssh "${ssh_args[@]}" "$SSH_HOST" deploy
+          } > "$ssh_dir/signed-request"
+          bash "$release_dir/deploy/production/send-signed-release.sh" "$ssh_dir/signed-request" \
+            "${ssh_args[@]}" "$SSH_HOST" deploy

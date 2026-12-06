@@ -30,6 +30,7 @@ from app.schemas.auth import ResourceScope
 from app.schemas.chat import ConversationView
 from app.schemas.tools import ToolView
 from app.services.auth import owned_conversations, require_membership
+from app.services.knowledge_permissions import library_visible
 
 if TYPE_CHECKING:
     from app.capabilities.registry import ToolRegistry
@@ -565,7 +566,7 @@ class AgentService:
             return
         rows = (
             await session.execute(
-                select(KnowledgeBase.id, KnowledgeBase.visibility, KnowledgeBase.owner_user_id).where(
+                select(KnowledgeBase.id, KnowledgeBase.visibility, library_visible(scope.user_id)).where(
                     KnowledgeBase.workspace_id == scope.workspace_id,
                     KnowledgeBase.id.in_(body.knowledge_base_ids),
                 )
@@ -573,8 +574,8 @@ class AgentService:
         ).all()
         if len(rows) != len(set(body.knowledge_base_ids)):
             raise ApplicationError("KNOWLEDGE_NOT_FOUND", "知识库不存在", 404)
-        for _, visibility, owner_user_id in rows:
-            if visibility == "private" and owner_user_id != scope.user_id:
+        for _, visibility, can_read in rows:
+            if not can_read:
                 raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "无权使用该知识库", 403)
             if body.visibility == "workspace" and visibility != "workspace":
                 raise ApplicationError("AGENT_KNOWLEDGE_SCOPE", "空间 Agent 只能绑定空间知识库", 422)

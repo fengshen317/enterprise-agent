@@ -65,3 +65,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "--cov=app --cov-report=term-missing --cov-fail-under=80"
 markers = ["integration: 需要独立测试 PostgreSQL 数据库"]
+
+[tool.coverage.run]
+# SQLAlchemy 的异步会话经 greenlet 执行，显式跟踪这部分服务端代码。
+concurrency = ["thread", "greenlet"]

@@ -53,6 +53,11 @@ class KnowledgeBase(Base):
             ["workspace_memberships.workspace_id", "workspace_memberships.user_id"],
             name="fk_knowledge_bases_membership",
         ),
+        ForeignKeyConstraint(
+            ["control_group_id", "workspace_id"],
+            ["knowledge_member_groups.id", "knowledge_member_groups.workspace_id"],
+            name="fk_knowledge_bases_control_group",
+        ),
         UniqueConstraint("id", "workspace_id", name="uq_knowledge_bases_id_workspace"),
         Index("ix_knowledge_bases_owner_updated", "workspace_id", "owner_user_id", "updated_at", "id"),
         Index("ix_knowledge_bases_workspace_visibility", "workspace_id", "visibility", "updated_at", "id"),
@@ -67,8 +72,12 @@ class KnowledgeBase(Base):
     name: Mapped[str] = mapped_column(String(100))
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     visibility: Mapped[str] = mapped_column(String(16), default="workspace", server_default="workspace")
+    access_scope: Mapped[str] = mapped_column(String(16), default="workspace", server_default="workspace")
+    permissions_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     control_kind: Mapped[str | None] = mapped_column(String(16))
     control_owner: Mapped[str] = mapped_column(String(100), default="", server_default="")
+    control_group_id: Mapped[UUID | None] = mapped_column()
+    online_editing_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     status: Mapped[str] = mapped_column(String(20), default="creating", server_default="creating")
     ragflow_dataset_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     restricted_dataset_id: Mapped[str | None] = mapped_column(String(64), unique=True)
@@ -93,6 +102,73 @@ class KnowledgeBase(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class KnowledgeMemberGroup(Base):
+    """按工作空间维护的部门组或项目组。"""
+
+    __tablename__ = "knowledge_member_groups"
+    __table_args__ = (
+        UniqueConstraint("id", "workspace_id", name="uq_knowledge_member_groups_workspace"),
+        UniqueConstraint("workspace_id", "kind", "name", name="uq_knowledge_member_groups_name"),
+        CheckConstraint("kind IN ('department', 'project')", name="kind"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(String(100))
+    kind: Mapped[str] = mapped_column(String(16))
+
+
+class KnowledgeGroupMember(Base):
+    """组成员关系受工作空间边界约束。"""
+
+    __tablename__ = "knowledge_group_members"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["group_id", "workspace_id"], ["knowledge_member_groups.id", "knowledge_member_groups.workspace_id"],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "user_id"], ["workspace_memberships.workspace_id", "workspace_memberships.user_id"],
+            ondelete="CASCADE",
+        ),
+        Index("ix_knowledge_group_members_user", "workspace_id", "user_id", "group_id"),
+    )
+    group_id: Mapped[UUID] = mapped_column(primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(primary_key=True)
+    workspace_id: Mapped[UUID] = mapped_column()
+
+
+class KnowledgeLibraryGrant(Base):
+    """某个成员或组在一座库中的单项角色。"""
+
+    __tablename__ = "knowledge_library_grants"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["kb_id", "workspace_id"], ["knowledge_bases.id", "knowledge_bases.workspace_id"], ondelete="CASCADE",
+        ),
+        CheckConstraint("subject_type IN ('user', 'group')", name="subject_type"),
+        CheckConstraint("role IN ('reader','contributor','reviewer','publisher','manager','history')", name="role"),
+    )
+    kb_id: Mapped[UUID] = mapped_column(primary_key=True)
+    workspace_id: Mapped[UUID] = mapped_column()
+    subject_type: Mapped[str] = mapped_column(String(8), primary_key=True)
+    subject_id: Mapped[UUID] = mapped_column(primary_key=True)
+    role: Mapped[str] = mapped_column(String(16), primary_key=True)
+
+
+class KnowledgePermissionAudit(Base):
+    """记录授权操作当时的对象、身份和完整策略。"""
+
+    __tablename__ = "knowledge_permission_audits"
+    __table_args__ = (Index("ix_knowledge_permission_audits_workspace", "workspace_id", "created_at", "id"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    actor_id: Mapped[UUID] = mapped_column()
+    target_id: Mapped[UUID] = mapped_column()
+    action: Mapped[str] = mapped_column(String(16))
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class KnowledgeMigrationChange(Base):
     """单库业务变更，顺序与持有库行锁的写入事务一致。"""
 
@@ -109,6 +185,9 @@ class KnowledgeDocument(Base):
     """原始文档元数据；RAGFlow 文档 ID 不返回前端。"""
 
     __tablename__ = "knowledge_documents"
+    enforce_edit_baseline: Mapped[bool] = mapped_column(default=False, server_default="false")
+    edit_baseline_id: Mapped[UUID | None] = mapped_column()
+    editor_user_ids: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default="[]")
     __table_args__ = (
         CheckConstraint(
             "status IN ('uploading', 'uploaded', 'configuring', 'parsing', 'ready', 'failed', "

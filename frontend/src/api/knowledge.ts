@@ -1,4 +1,5 @@
 import { ApiError, requestForm, requestJson, scopedApiUrl } from './client'
+import type { LibraryCapability, LibraryPolicy } from './knowledgePermissions'
 
 export type KnowledgeVisibility = 'workspace' | 'private'
 export type DocumentControlKind = 'department' | 'project'
@@ -27,7 +28,9 @@ export interface KnowledgeBase {
   visibility: KnowledgeVisibility
   control_kind?: DocumentControlKind | null
   control_owner?: string
+  control_group_id?: string | null
   can_manage?: boolean
+  capabilities?: LibraryCapability[]
   engine?: 'native' | 'ragflow'
   migration_phase?: 'staging' | 'trial' | 'released' | 'replay' | 'replay_legacy' | null
   status: string
@@ -47,6 +50,8 @@ export interface KnowledgeBaseInput {
   visibility: KnowledgeVisibility
   control_kind?: DocumentControlKind
   control_owner?: string
+  control_group_id?: string | null
+  permissions?: LibraryPolicy
   parser_settings: ParserSettings
   parser_id: string
   embedding_model: string
@@ -106,6 +111,8 @@ export interface KnowledgeChunkPage {
 export interface DocumentVersionDiff {
   lines: string[]
   truncated: boolean
+  source?: 'original_text' | 'original_structure' | 'extracted_text' | 'visual_only' | 'identical'
+  coverage?: string
 }
 export interface RetrievalTestInput {
   query: string
@@ -254,6 +261,14 @@ export async function listKnowledgeDocumentPage(kbId: string, filters: {
 
 export async function getKnowledgeDocument(id: string): Promise<KnowledgeDocument> {
   return parseDocument(await requestJson('/api/knowledge-documents/' + encodeURIComponent(id)))
+}
+
+export async function getDocumentPreviewPageCount(id: string, signal: AbortSignal): Promise<number | null> {
+  const value = await requestJson(`/api/knowledge-documents/${encodeURIComponent(id)}/preview-page-count`, {
+    signal, cache: 'no-store',
+  })
+  if (value === null || (typeof value === 'number' && Number.isInteger(value) && value > 0)) return value
+  return invalid()
 }
 
 export async function listKnowledgeAccessMembers(kbId: string, query: string, offset: number, limit: number): Promise<KnowledgeAccessMember[]> {

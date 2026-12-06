@@ -28,8 +28,9 @@ from app.services.knowledge_migration import (
 )
 from app.services.knowledge_objects import KnowledgeObjectError, KnowledgeObjectNotFound, S3KnowledgeObjectStore
 from app.services.knowledge_parsing import KnowledgeParsingError, parse_knowledge_document
+from app.services.knowledge_permissions import library_visible
 from app.services.knowledge_previews import KnowledgePreviews
-from app.services.knowledge_vectors import VECTOR_BATCH_SIZE, KnowledgeVectors
+from app.services.knowledge_vectors import KnowledgeVectors
 
 logger = logging.getLogger(__name__)
 POLL_SECONDS = 2
@@ -401,8 +402,9 @@ class NativeKnowledge:
         embedding = await self.embedding_profiles.resolve(work.model, work.revision)
         collection = self.vectors.collection(work.model, work.revision, dimensions=embedding.dimensions)
         await self.vectors.ensure_collection(collection, dimensions=embedding.dimensions)
-        for start in range(0, len(chunks), VECTOR_BATCH_SIZE):
-            batch = chunks[start : start + VECTOR_BATCH_SIZE]
+        batch_size = self.settings.knowledge_embedding_batch_size
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start : start + batch_size]
             vectors = await self.vectors.embed(embedding, [chunk.text for chunk in batch])
             ids = [uuid5(work.id, str(i)) for i in range(start, start + len(batch))]
             async with self.factory.begin() as session:
@@ -560,7 +562,7 @@ class NativeKnowledge:
         scope_filters: tuple[ColumnElement[bool], ...] = (
             KnowledgeBase.id.in_(base_ids), KnowledgeBase.workspace_id == scope.workspace_id,
             KnowledgeBase.status == "ready", KnowledgeDocument.workspace_id == scope.workspace_id,
-            or_(KnowledgeBase.visibility == "workspace", KnowledgeBase.owner_user_id == scope.user_id),
+            library_visible(scope.user_id),
             KnowledgeDocument.status.not_in(("deleting", "delete_failed")), readable,
             KnowledgeDocument.is_current.is_(True),
             or_(KnowledgeBase.control_kind.is_(None), KnowledgeDocument.published_at.is_not(None)),

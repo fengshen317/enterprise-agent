@@ -9,15 +9,23 @@ import {
   type KnowledgeDocument,
 } from '../../api/knowledge'
 
-const props = defineProps<{ kbId: string; document?: KnowledgeDocument; currentUserId: string }>()
+const props = defineProps<{
+  kbId: string
+  document?: KnowledgeDocument
+  currentUserId: string
+  initialReaders?: string[]
+  selectionLabel?: string
+}>()
 const emit = defineEmits<{ close: []; selected: [readers: string[]]; saved: [] }>()
 const isUpload = computed(() => !props.document)
+const isNarrowing = computed(() => !!props.document && !props.document.restricted)
 const selected = ref<string[]>([])
 const names = ref<Record<string, string>>({})
 const page = ref<KnowledgeAccessMember[]>([])
 const search = ref('')
 const activeSearch = ref('')
 const searchInput = ref<HTMLInputElement | null>(null)
+const dialog = ref<HTMLDialogElement>()
 const offset = ref(0)
 const error = ref('')
 const loading = ref(false)
@@ -52,9 +60,9 @@ async function initialize(): Promise<void> {
   try {
     const users = props.document
       ? await getKnowledgeDocumentReaders(props.document.id)
-      : [props.currentUserId]
+      : props.initialReaders ?? [props.currentUserId]
     if (!alive) return
-    selected.value = users
+    selected.value = isNarrowing.value && !users.length ? [props.currentUserId] : users
     initialized.value = true
     await load()
     await nextTick()
@@ -91,23 +99,32 @@ async function submit(): Promise<void> {
   } finally { saving.value = false }
 }
 
-onMounted(() => { void initialize() })
-onBeforeUnmount(() => { alive = false; request++ })
+onMounted(() => {
+  dialog.value?.showModal?.()
+  void initialize()
+})
+onBeforeUnmount(() => {
+  alive = false
+  request++
+  dialog.value?.close?.()
+})
 </script>
 
 <template>
-  <div
+  <dialog
+    ref="dialog"
     class="document-readers"
-    role="dialog"
-    aria-modal="true"
     aria-label="文档读取权限"
-    @keydown.esc="!saving && emit('close')"
+    @cancel.prevent="!saving && emit('close')"
   >
     <section class="document-readers__panel">
       <header>
         <h2>{{ document ? '读取权限 · ' + document.name : '选择受限文件的读者' }}</h2>
         <p v-if="isUpload">
           只有所选成员可读取文件。上传时包含当前账号。
+        </p>
+        <p v-else-if="isNarrowing">
+          此文件当前继承知识库权限。确认后，所有版本只向所选成员开放，包括分块和问答。
         </p>
         <p v-else>
           名单留空会关闭文件内容访问。移除自己的授权后，文件会从你的列表隐藏。
@@ -219,32 +236,27 @@ onBeforeUnmount(() => { alive = false; request++ })
           :disabled="!initialized || saving || loading"
           @click="submit"
         >
-          {{ saving ? '保存中…' : isUpload ? '确认并上传' : '保存权限' }}
+          {{ saving ? '保存中…' : isUpload ? selectionLabel ?? '确认并上传' : isNarrowing ? '限制读取' : '保存权限' }}
         </button>
       </footer>
     </section>
-  </div>
+  </dialog>
 </template>
 
 <style scoped lang="scss">
 @use '../../styles/variables' as *;
 .document-readers {
-  position: fixed;
-  inset: 0;
-  z-index: 30;
-  display: grid;
-  place-items: center;
-  padding: 16px;
-  background: rgba(28, 36, 26, 0.38);
+  width: min(calc(100% - 32px), 560px);
+  max-height: calc(100dvh - 32px);
+  border: 1px solid $line;
+  border-radius: 8px;
+  padding: 0;
+  background: $surface;
+  color: $ink;
+  &::backdrop { background: rgba(28, 36, 26, 0.38); }
 
   &__panel {
-    width: min(100%, 560px);
-    max-height: 90vh;
-    overflow: auto;
     padding: 24px;
-    background: $surface;
-    border: 1px solid $line;
-    border-radius: 8px;
   }
   h2 { font-size: 17px; overflow-wrap: anywhere; }
   p, small { color: $muted; font-size: 12px; }

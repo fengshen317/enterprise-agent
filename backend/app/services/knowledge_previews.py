@@ -6,9 +6,12 @@ import logging
 import shutil
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from pypdf import PdfReader, apply_configuration
+from pypdf.errors import PdfReadError
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -20,6 +23,7 @@ LOG = logging.getLogger(__name__)
 PREVIEW_LEASE_SECONDS = 150
 PREVIEW_TIMEOUT_SECONDS = 100
 PREVIEW_POLL_SECONDS = 2
+MAX_PREVIEW_PAGE_COUNT = 5000
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +60,20 @@ def _read_job(job: Path) -> bytes | None:
     if not payload.startswith(b"%PDF-") or len(payload) > MAX_PREVIEW_BYTES:
         raise ValueError("预览件格式或大小不符合要求")
     return payload
+
+
+def rendered_pdf_page_count(content: bytes) -> int | None:
+    """只读取隔离转换器生成的 PDF 页树计数，损坏的预览不影响正文比对。"""
+    if not content.startswith(b"%PDF-"):
+        return None
+    try:
+        with apply_configuration(page_tree_maximum_entries=MAX_PREVIEW_PAGE_COUNT):
+            reader = PdfReader(BytesIO(content), strict=True, xref_stream_maximum_entries=100_000)
+            pages = reader.root_object["/Pages"]
+            count = pages.get("/Count") if isinstance(pages, dict) else None
+            return count if isinstance(count, int) and 0 < count <= MAX_PREVIEW_PAGE_COUNT else None
+    except (PdfReadError, KeyError, RecursionError, ValueError):
+        return None
 
 
 class KnowledgePreviews:

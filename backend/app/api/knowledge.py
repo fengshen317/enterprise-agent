@@ -23,6 +23,12 @@ from app.schemas.knowledge import (
     KnowledgeDocumentPage,
     KnowledgeDocumentVersionView,
     KnowledgeDocumentView,
+    KnowledgeLibraryPermissions,
+    KnowledgeLibraryPermissionsView,
+    KnowledgeOnlineEditing,
+    KnowledgePermissionGroupInput,
+    KnowledgePermissionGroupView,
+    KnowledgePermissionSubjects,
     KnowledgeVersionActivation,
     KnowledgeVersionDiff,
     RetrievalTestInput,
@@ -46,6 +52,50 @@ class DocumentStreamResponse(StreamingResponse):
             await self.close_file()
 
 router = APIRouter(prefix="/api", tags=["知识库"])
+
+
+@router.get("/knowledge-permission-subjects", response_model=KnowledgePermissionSubjects)
+async def knowledge_permission_subjects(request: Request, scope: ScopeDependency) -> KnowledgePermissionSubjects:
+    """返回新建库时可选的工作空间成员与成员组。"""
+    return await service(request).permission_directory(scope)
+
+
+@router.post("/knowledge-permission-groups", response_model=KnowledgePermissionGroupView, status_code=201)
+async def create_permission_group(
+    body: KnowledgePermissionGroupInput, request: Request, scope: ScopeDependency,
+) -> KnowledgePermissionGroupView:
+    """建立部门或项目成员组。"""
+    return await service(request).save_permission_group(scope, body)
+
+
+@router.patch("/knowledge-permission-groups/{group_id}", response_model=KnowledgePermissionGroupView)
+async def update_permission_group(
+    group_id: UUID, body: KnowledgePermissionGroupInput, request: Request, scope: ScopeDependency,
+) -> KnowledgePermissionGroupView:
+    """更新已有组的名称、分类与成员。"""
+    return await service(request).save_permission_group(scope, body, group_id)
+
+
+@router.get("/knowledge-bases/{kb_id}/permissions", response_model=KnowledgeLibraryPermissionsView)
+async def library_permissions(kb_id: UUID, request: Request, scope: ScopeDependency) -> KnowledgeLibraryPermissionsView:
+    """读取授权范围、个人和组角色。"""
+    return await service(request).permissions(scope, kb_id)
+
+
+@router.patch("/knowledge-bases/{kb_id}/permissions", response_model=KnowledgeLibraryPermissionsView)
+async def update_library_permissions(
+    kb_id: UUID, body: KnowledgeLibraryPermissions, request: Request, scope: ScopeDependency,
+) -> KnowledgeLibraryPermissionsView:
+    """以客户端读取过的修订号更新完整策略。"""
+    return await service(request).permissions(scope, kb_id, body)
+
+
+@router.put("/knowledge-bases/{kb_id}/online-editing", status_code=204)
+async def set_library_online_editing(
+    kb_id: UUID, body: KnowledgeOnlineEditing, request: Request, scope: ScopeDependency,
+) -> None:
+    """在当前库中开放或暂停新的在线写会话。"""
+    await service(request).set_online_editing(scope, kb_id, body.enabled)
 INLINE_MIME = {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "text/plain"}
 
 
@@ -364,6 +414,12 @@ async def activate_document_version(
 ) -> KnowledgeDocumentView:
     """用用户审查时的当前版本作并发条件。"""
     return await service(request).activate_version(scope, document_id, body.expected_current_id)
+
+
+@router.get("/knowledge-documents/{document_id}/preview-page-count", response_model=int | None)
+async def document_preview_page_count(document_id: UUID, request: Request, scope: ScopeDependency) -> int | None:
+    """返回获准查看的生成预览件页数。"""
+    return await service(request).preview_page_count(scope, document_id)
 
 
 @router.get("/knowledge-documents/{document_id}/chunks", response_model=KnowledgeChunkPage)
