@@ -1,7 +1,7 @@
 """基于已授权原件的有界版本比较。"""
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from difflib import unified_diff
 from itertools import islice
 from pathlib import PurePosixPath
@@ -16,6 +16,7 @@ from app.services.knowledge_parsing import (
     docx_comparison_lines,
     parse_knowledge_document,
     text_comparison_lines,
+    xlsx_comparison_lines,
 )
 
 if TYPE_CHECKING:
@@ -27,8 +28,8 @@ _MAX_INPUT_LINES = 2_000
 _MAX_INPUT_CHARS = 60_000
 _MAX_OUTPUT_LINES = 800
 _TEXT_FORMATS = {".txt", ".md", ".markdown", ".csv"}
-_EXTRACT_FORMATS = {".pdf", ".xlsx", ".pptx", ".html", ".htm", ".eml"}
-type TextSource = Literal["original_text", "original_structure", "extracted_text"]
+_EXTRACT_FORMATS = {".pdf", ".pptx", ".html", ".htm", ".eml"}
+type TextSource = Literal["original_text", "original_structure", "spreadsheet_structure", "extracted_text"]
 
 
 async def _read_original(service: "KnowledgeService", scope: "ResourceScope", document_id: UUID) -> tuple[str, bytes]:
@@ -61,6 +62,8 @@ def _extract(filename: str, content: bytes) -> tuple[Iterator[str], TextSource]:
         return text_comparison_lines(content), "original_text"
     if extension == ".docx":
         return docx_comparison_lines(content), "original_structure"
+    if extension == ".xlsx":
+        return xlsx_comparison_lines(content), "spreadsheet_structure"
     if extension not in _EXTRACT_FORMATS:
         raise KnowledgeParsingError("此格式适合并排检查原件")
     parsed = parse_knowledge_document(filename, content)
@@ -71,11 +74,15 @@ def _bounded(lines: Iterator[str]) -> tuple[list[str], bool]:
     """限制比较规模，明确标记未读取的正文。"""
     collected: list[str] = []
     length = 0
-    for line in lines:
-        length += len(line) + 1
-        if length > _MAX_INPUT_CHARS or len(collected) == _MAX_INPUT_LINES:
-            return collected, True
-        collected.append(line)
+    try:
+        for line in lines:
+            length += len(line) + 1
+            if length > _MAX_INPUT_CHARS or len(collected) == _MAX_INPUT_LINES:
+                return collected, True
+            collected.append(line)
+    finally:
+        if isinstance(lines, Generator):
+            lines.close()
     return collected, False
 
 
@@ -106,6 +113,10 @@ def compare_originals(old_name: str, old_data: bytes, new_name: str, new_data: b
     coverage = {
         "original_text": "比较两份原文的文本行。换行编码和文件编码差异请核对原件。",
         "original_structure": "比较 Word 正文段落与表格内容。版式、图片、签章和页眉页脚请核对原件。",
+        "spreadsheet_structure": (
+            "比较工作表顺序、合并范围、单元格值和公式。"
+            "行列插入按坐标显示影响，公式重算结果、样式和图表请核对原件。"
+        ),
         "extracted_text": "比较可提取的正文。图像、版式和无法提取的内容请核对原件。",
     }[source]
     diff = list(islice(unified_diff(before, after, lineterm=""), _MAX_OUTPUT_LINES + 1))

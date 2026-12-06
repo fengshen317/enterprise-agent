@@ -93,9 +93,10 @@ const canCompare = computed(() => !!comparisonTarget.value && !!baseline.value &
 const canReview = computed(() => props.review && selected.value?.id === props.review.document_id && selected.value.status === 'ready')
 const canRevise = computed(() => (props.canContribute ?? props.canManage) && (selected.value?.is_current || ['draft', 'returned'].includes(activeStatus.value)))
 const canEdit = computed(() => props.editorAvailable && (props.canContribute ?? props.canManage) && !props.review && !props.receipt
-  && isOfficeDocument(selected.value) && ['released', 'superseded', 'returned'].includes(activeStatus.value))
-const canUseOfficeComparison = computed(() => canCompare.value && isOfficeDocument(comparisonTarget.value)
-  && (!baselineVersion.value || isOfficeDocument(baselineVersion.value)))
+  && selected.value?.original_available !== false && /\.(docx|xlsx)$/i.test(selected.value?.name ?? '')
+  && ['released', 'superseded', 'returned'].includes(activeStatus.value))
+const canUseOfficeComparison = computed(() => canCompare.value && isWordDocument(comparisonTarget.value)
+  && (!baselineVersion.value || isWordDocument(baselineVersion.value)))
 const canPublish = computed(() => props.canPublish ?? props.canManage)
 const canRetryParse = computed(() => {
   const document = selected.value
@@ -163,7 +164,7 @@ function selectComparisonVersion(side: 'baseline' | 'target', event: Event): voi
   }
 }
 
-function isOfficeDocument(document?: KnowledgeDocument): boolean {
+function isWordDocument(document?: KnowledgeDocument): boolean {
   return !!document && document.original_available !== false
     && (document.mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
       || document.name.toLowerCase().endsWith('.docx'))
@@ -689,7 +690,7 @@ onBeforeUnmount(() => { alive = false })
             v-if="content.truncated"
             class="document-control__muted"
           >
-            显示了部分提取正文，请同时核对原件。
+            显示了部分差异，请同时核对原件。
           </p>
           <div
             v-if="content.lines.some(line => line.startsWith('@@'))"

@@ -111,7 +111,7 @@ export interface KnowledgeChunkPage {
 export interface DocumentVersionDiff {
   lines: string[]
   truncated: boolean
-  source?: 'original_text' | 'original_structure' | 'extracted_text' | 'visual_only' | 'identical'
+  source?: 'original_text' | 'original_structure' | 'spreadsheet_structure' | 'extracted_text' | 'visual_only' | 'identical'
   coverage?: string
 }
 export interface RetrievalTestInput {
@@ -333,7 +333,10 @@ export async function uploadDocumentVersion(
 }
 
 export async function getDocumentVersionDiff(id: string, against: string): Promise<DocumentVersionDiff> {
-  const result = await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/version-diff?' + new URLSearchParams({ against }))
+  return parseDocumentVersionDiff(await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/version-diff?' + new URLSearchParams({ against })))
+}
+
+export function parseDocumentVersionDiff(result: unknown): DocumentVersionDiff {
   if (!record(result) || !Array.isArray(result.lines) || !result.lines.every(line => typeof line === 'string') || typeof result.truncated !== 'boolean') return invalid()
   return result as unknown as DocumentVersionDiff
 }

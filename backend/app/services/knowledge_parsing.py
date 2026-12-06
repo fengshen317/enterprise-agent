@@ -26,6 +26,7 @@ from defusedxml.ElementTree import fromstring, iterparse  # type: ignore[import-
 from openpyxl import load_workbook  # type: ignore[import-untyped]
 from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter, range_boundaries  # type: ignore[import-untyped]
 from openpyxl.utils.exceptions import InvalidFileException  # type: ignore[import-untyped]
+from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula  # type: ignore[import-untyped]
 from pypdf import PdfReader, apply_configuration
 from pypdf.errors import PyPdfError
 
@@ -634,8 +635,8 @@ def _worksheet_rows(
         yield row_no, row_no, values
 
 
-def _xlsx_chunks(archive: ZipFile, content: bytes) -> Iterator[ParsedKnowledgeChunk]:
-    """读取 XLSX 缓存显示值和真实工作表位置，避免执行工作簿公式。"""
+def _xlsx_sheet_paths(archive: ZipFile) -> dict[str, str]:
+    """解析实际工作表关系并限制工作簿包含的部件数。"""
     workbook_path = "xl/workbook.xml"
     workbook_root = _read_xml(archive, workbook_path)
     names = _package_targets(archive, workbook_path)
@@ -645,6 +646,54 @@ def _xlsx_chunks(archive: ZipFile, content: bytes) -> Iterator[ParsedKnowledgeCh
     }
     if len(paths) > _MAX_SHEETS:
         raise KnowledgeParsingError(f"XLSX 超过 {_MAX_SHEETS} 张工作表，请拆分后上传")
+    return paths
+
+
+def xlsx_comparison_lines(content: bytes) -> Iterator[str]:
+    """按工作表及单元格输出稳定内容，公式使用原文而非易变的缓存。"""
+    try:
+        with ZipFile(BytesIO(content)) as archive:
+            entries = archive.infolist()
+            if len(entries) > _MAX_OFFICE_ENTRIES or sum(entry.file_size for entry in entries) > _MAX_OFFICE_BYTES:
+                raise KnowledgeParsingError("XLSX 展开后超过解析上限")
+            paths = _xlsx_sheet_paths(archive)
+            workbook = load_workbook(BytesIO(content), read_only=True, data_only=False, keep_links=False)
+            try:
+                for index, sheet in enumerate(workbook.worksheets, 1):
+                    title = "工作表 " + json.dumps(sheet.title, ensure_ascii=False)
+                    yield f"{title} · 顺序 {index}"
+                    merges, _, width = _worksheet_metadata(archive, paths[sheet.title])
+                    merge_ends = {start: end for end, start in merges.items()}
+                    for (top, left), (bottom, right) in sorted(merge_ends.items()):
+                        yield f"{title} · 合并 {get_column_letter(left)}{top}:{get_column_letter(right)}{bottom}"
+                    if not width:
+                        continue
+                    sheet.reset_dimensions()
+                    for row in sheet.iter_rows(max_col=width):
+                        for cell in row:
+                            value = cell.value
+                            if value is not None:
+                                kind = "公式" if cell.data_type == "f" else "值"
+                                yield f"{title} · {cell.coordinate} · {kind}：{_xlsx_value(value)}"
+            finally:
+                workbook.close()
+    except (BadZipFile, DefusedXmlException, InvalidFileException, KeyError, IndexError, NotImplementedError,
+            OSError, ParseError, RuntimeError, TypeError, ValueError) as exc:
+        raise KnowledgeParsingError("XLSX 单元格无法读取") from exc
+
+
+def _xlsx_value(value: object) -> str:
+    """保留数字和文本的类型差别，稳定表示特殊公式和多行文本。"""
+    if isinstance(value, ArrayFormula):
+        value = {"公式": value.text, "范围": value.ref}
+    elif isinstance(value, DataTableFormula):
+        value = dict(value)
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _xlsx_chunks(archive: ZipFile, content: bytes) -> Iterator[ParsedKnowledgeChunk]:
+    """读取 XLSX 缓存显示值和真实工作表位置，避免执行工作簿公式。"""
+    paths = _xlsx_sheet_paths(archive)
     workbook = load_workbook(BytesIO(content), read_only=True, data_only=True, keep_links=False)
     try:
         for sheet in workbook.worksheets:

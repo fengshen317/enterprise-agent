@@ -1,4 +1,4 @@
-"""受控 DOCX 在线编辑、保存回调和只读版本对比接口。"""
+"""受控 Office 在线编辑、保存回调和只读版本对比接口。"""
 
 from typing import Annotated
 from uuid import UUID
@@ -8,6 +8,7 @@ from fastapi import APIRouter, File, Form, Header, Request, Response, UploadFile
 from app.api.auth import ScopeDependency
 from app.api.knowledge import service as knowledge_service
 from app.core.errors import ApplicationError
+from app.schemas.knowledge import KnowledgeVersionDiff
 from app.schemas.knowledge_editing import (
     DraftCollaboratorsInput,
     DraftEpochInput,
@@ -20,7 +21,6 @@ from app.schemas.knowledge_editing import (
     OfficeComparison,
 )
 from app.services.knowledge_editing import KnowledgeEditingService
-from app.services.knowledge_office import DOCX_MIME
 
 router = APIRouter(prefix="/api", tags=["知识库在线编辑"])
 
@@ -47,14 +47,17 @@ async def upload_draft(
     kb_id: UUID, request: Request, scope: ScopeDependency, file: Annotated[UploadFile, File()],
     change_summary: Annotated[str, Form(max_length=1000)] = "",
 ) -> DraftView:
-    """把上传的 DOCX 作为新文档工作稿。"""
+    """把上传的 DOCX 或 XLSX 作为新文档工作稿。"""
     editing = service(request)
     try:
         content = await file.read(editing.max_bytes + 1)
         if len(content) > editing.max_bytes:
             raise ApplicationError("KNOWLEDGE_FILE_TOO_LARGE", "文件超过允许大小", 413)
+        filename = file.filename or "在线文档.docx"
+        if len(filename) > 250:
+            filename = filename[:245] + filename[-5:]
         return await editing.create(
-            scope, kb_id, DraftInput(name=(file.filename or "在线文档.docx")[:250], change_summary=change_summary),
+            scope, kb_id, DraftInput(name=filename, change_summary=change_summary),
             upload=content,
         )
     finally:
@@ -126,12 +129,21 @@ async def compare_draft_checkpoint(
     return await service(request).draft_comparison(scope, draft_id, against)
 
 
+@router.get("/knowledge-drafts/{draft_id}/version-diff")
+async def compare_saved_draft(
+    draft_id: UUID, against: UUID, request: Request, response: Response, scope: ScopeDependency,
+) -> KnowledgeVersionDiff:
+    """查看工作稿最后保存的差异，同时复查基线原件的访问权限。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    return await service(request).draft_version_diff(scope, draft_id, against)
+
+
 @router.get("/knowledge-office/content", include_in_schema=False)
 async def get_editor_content(ticket: str, request: Request, authorization: Annotated[str, Header()] = "") -> Response:
     """文档服务使用短期凭证取件，响应禁止缓存。"""
     editing = service(request)
-    content = await editing.content(editing._office_required().access_ticket(ticket, authorization))
-    return Response(content=content, media_type=DOCX_MIME, headers={"Cache-Control": "private, no-store"})
+    content, media_type = await editing.content(editing._office_required().access_ticket(ticket, authorization))
+    return Response(content=content, media_type=media_type, headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/knowledge-office/callback/{draft_id}/{epoch}", include_in_schema=False)

@@ -1,4 +1,4 @@
-"""ONLYOFFICE 签名、同源传输及 DOCX 模板。"""
+"""ONLYOFFICE 签名、同源传输及在线草稿格式。"""
 
 import base64
 import hashlib
@@ -7,12 +7,18 @@ import io
 import json
 import time
 from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import PurePosixPath
 from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
+from xml.etree.ElementTree import ParseError
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 import httpx
+from defusedxml import DefusedXmlException  # type: ignore[import-untyped]
+from defusedxml.ElementTree import fromstring  # type: ignore[import-untyped]
+from openpyxl import Workbook  # type: ignore[import-untyped]
 from pydantic import BaseModel
 
 from app.core.config import Settings
@@ -21,6 +27,7 @@ from app.schemas.auth import ResourceScope
 from app.schemas.knowledge_editing import EditorCallback
 
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 TICKET_LIFETIME_SECONDS = 300
 OFFICE_TIMEOUT_SECONDS = 30
 PACKAGE_CONTENT_TYPES = (
@@ -42,6 +49,39 @@ BLANK_DOCUMENT = (
 )
 
 
+class OfficeFileType(StrEnum):
+    """支持在线编辑并保持原格式保存的文件类型。"""
+
+    DOCX = "docx"
+    XLSX = "xlsx"
+
+    @classmethod
+    def detect(cls, filename: str) -> "OfficeFileType | None":
+        """按文件后缀识别工作稿格式。"""
+        extension = PurePosixPath(filename).suffix.lower().lstrip(".")
+        return cls(extension) if extension in cls._value2member_map_ else None
+
+    @property
+    def mime(self) -> str:
+        """返回编辑服务和对象存储使用的媒体类型。"""
+        return XLSX_MIME if self == self.XLSX else DOCX_MIME
+
+    @property
+    def editor_type(self) -> str:
+        """选择 ONLYOFFICE 的表格或文档编辑器。"""
+        return "cell" if self == self.XLSX else "word"
+
+    def blank(self) -> bytes:
+        """生成指定格式的空白草稿。"""
+        if self == self.DOCX:
+            return blank_docx()
+        workbook = Workbook()
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        workbook.close()
+        return buffer.getvalue()
+
+
 def blank_docx() -> bytes:
     """创建可被常用编辑器打开的空白 DOCX。"""
     buffer = io.BytesIO()
@@ -53,21 +93,35 @@ def blank_docx() -> bytes:
 
 
 def validate_docx(content: bytes, limit: int) -> None:
-    """验证大小、结构和未启用宏的文档类型。"""
+    """验证大小、结构和未启用宏的 Word 文档。"""
+    validate_office_file(content, limit, OfficeFileType.DOCX)
+
+
+def validate_office_file(content: bytes, limit: int, file_type: OfficeFileType) -> None:
+    """校验上传或回调原件与草稿格式一致，并拒绝启用宏的 OOXML。"""
     if len(content) > limit:
         raise ApplicationError("KNOWLEDGE_FILE_TOO_LARGE", "文件超过允许大小", 413)
     try:
         with ZipFile(io.BytesIO(content)) as archive:
             entries = archive.infolist()
             names = {entry.filename.lower() for entry in entries}
-            if (
-                not {"[content_types].xml", "word/document.xml"}.issubset(names)
-                or any(name.endswith("vbaproject.bin") for name in names)
-                or sum(entry.file_size for entry in entries) > limit * 10
-            ):
+            part = "xl/workbook.xml" if file_type == OfficeFileType.XLSX else "word/document.xml"
+            if (part not in names or any(name.endswith("vbaproject.bin") for name in names)
+                    or sum(entry.file_size for entry in entries) > limit * 10):
                 raise BadZipFile("unsupported package")
-    except (BadZipFile, ValueError) as exc:
-        raise ApplicationError("KNOWLEDGE_EDITOR_DOCX", "请使用有效且未启用宏的 DOCX 文件", 422) from exc
+            catalog = archive.getinfo("[Content_Types].xml")
+            if catalog.file_size > min(limit, 1024 * 1024):
+                raise BadZipFile("unsupported content types")
+            content_types = {
+                item.get("PartName", "").lower(): item.get("ContentType", "").lower()
+                for item in fromstring(archive.read(catalog))
+            }
+            if (content_types.get(f"/{part}") != f"{file_type.mime}.main+xml"
+                    or any("macroenabled" in mime for mime in content_types.values())):
+                raise BadZipFile("unsupported package")
+    except (BadZipFile, DefusedXmlException, KeyError, ParseError, RuntimeError, ValueError) as exc:
+        kind = file_type.upper()
+        raise ApplicationError(f"KNOWLEDGE_EDITOR_{kind}", f"请使用有效且未启用宏的 {kind} 文件", 422) from exc
 
 
 def _encode(value: bytes) -> str:

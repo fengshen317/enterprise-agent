@@ -392,9 +392,9 @@ class KnowledgeVersionDiff(BaseModel):
 
     lines: list[str]
     truncated: bool
-    source: Literal["original_text", "original_structure", "extracted_text", "visual_only", "identical"] = (
-        "extracted_text"
-    )
+    source: Literal[
+        "original_text", "original_structure", "spreadsheet_structure", "extracted_text", "visual_only", "identical",
+    ] = "extracted_text"
     coverage: str = ""
 
 

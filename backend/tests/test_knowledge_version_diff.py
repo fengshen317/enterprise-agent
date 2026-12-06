@@ -3,6 +3,8 @@
 from io import BytesIO
 from zipfile import ZipFile
 
+from openpyxl import Workbook  # type: ignore[import-untyped]
+
 from app.services.knowledge_version_diff import compare_originals
 
 
@@ -64,3 +66,34 @@ def test_unreadable_original_reports_visual_comparison() -> None:
     assert result.source == "visual_only"
     assert result.truncated
     assert result.lines == []
+
+
+def _xlsx(quantity: int, formula: str, *, add_sheet: bool = False) -> bytes:
+    """制作含公式、合并范围和可选附表的对比样本。"""
+    workbook = Workbook()
+    sheet = workbook.create_sheet("检验记录")
+    sheet["A1"] = "抽检数量"
+    sheet["B1"] = quantity
+    sheet["B2"] = formula
+    sheet.merge_cells("A3:B3")
+    if add_sheet:
+        workbook.create_sheet("复核")
+    target = BytesIO()
+    workbook.save(target)
+    workbook.close()
+    return target.getvalue()
+
+
+def test_original_xlsx_diff_identifies_changed_cells_formula_and_sheet() -> None:
+    """审批能区分数值修改、公式改写和附表新增。"""
+    old = _xlsx(5, "=B1*2")
+    new = _xlsx(8, "=B1*3", add_sheet=True)
+    diff = compare_originals("检验.xlsx", old, "检验.xlsx", new)
+
+    assert diff.source == "spreadsheet_structure"
+    assert not diff.truncated
+    assert '-工作表 "检验记录" · B1 · 值：5' in diff.lines
+    assert '+工作表 "检验记录" · B1 · 值：8' in diff.lines
+    assert '-工作表 "检验记录" · B2 · 公式："=B1*2"' in diff.lines
+    assert '+工作表 "检验记录" · B2 · 公式："=B1*3"' in diff.lines
+    assert '+工作表 "复核" · 顺序 3' in diff.lines

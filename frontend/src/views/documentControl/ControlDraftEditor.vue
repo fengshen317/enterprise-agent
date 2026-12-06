@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { ApiError } from '../../api/client'
-import { listDocumentVersions, type KnowledgeDocument } from '../../api/knowledge'
+import { listDocumentVersions, type DocumentVersionDiff, type KnowledgeDocument } from '../../api/knowledge'
 import {
-  freezeKnowledgeDraft, getDraftComparison, getKnowledgeDraft, openOfficeSession, rebaseKnowledgeDraft,
+  freezeKnowledgeDraft, getDraftComparison, getDraftVersionDiff, getKnowledgeDraft, openOfficeSession, rebaseKnowledgeDraft,
   recoverKnowledgeDraft, updateDraftCollaborators,
   type KnowledgeDraft, type OfficeComparison, type OfficeSession,
 } from '../../api/knowledgeEditing'
@@ -25,6 +25,7 @@ const waitingForStore = ref(false)
 const error = ref('')
 const accessLost = ref(false)
 const compare = ref<OfficeComparison>()
+const spreadsheetDiff = ref<DocumentVersionDiff>()
 const compareSavedAt = ref('')
 const proposedBaseline = ref<KnowledgeDocument>()
 const showCollaborators = ref(false)
@@ -224,10 +225,15 @@ async function showComparison(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const result = await getDraftComparison(draft.value.id, against)
-    if (alive) {
-      compare.value = result
-      compareSavedAt.value = timeLabel(result.saved_at ?? savedAt)
+    if (/\.xlsx$/i.test(draft.value.name)) {
+      const result = await getDraftVersionDiff(draft.value.id, against)
+      if (alive) spreadsheetDiff.value = result
+    } else {
+      const result = await getDraftComparison(draft.value.id, against)
+      if (alive) {
+        compare.value = result
+        compareSavedAt.value = timeLabel(result.saved_at ?? savedAt)
+      }
     }
   } catch (value) {
     if (alive) error.value = value instanceof Error ? value.message : '无法打开编辑中对比。'
@@ -267,7 +273,7 @@ onBeforeUnmount(() => {
           <button
             v-if="draft.base_document_id && draft.saved_at"
             type="button"
-            :disabled="loading || !!compare"
+            :disabled="loading || !!compare || !!spreadsheetDiff"
             @click="showComparison"
           >
             与基线对比
@@ -410,6 +416,33 @@ onBeforeUnmount(() => {
           @error="error = $event"
         />
       </template>
+      <section
+        v-if="spreadsheetDiff"
+        aria-label="已保存工作稿的单元格差异"
+      >
+        <div class="document-control__actions">
+          <strong>已保存工作稿的单元格差异</strong>
+          <button
+            type="button"
+            @click="spreadsheetDiff = undefined"
+          >
+            关闭对比
+          </button>
+        </div>
+        <p class="document-control__muted">
+          {{ spreadsheetDiff.coverage }}
+        </p>
+        <p
+          v-if="spreadsheetDiff.truncated"
+          class="document-control__muted"
+        >
+          显示了部分差异，请同时核对原件。
+        </p>
+        <pre v-if="spreadsheetDiff.lines.length">{{ spreadsheetDiff.lines.join('\n') }}</pre>
+        <p v-else-if="spreadsheetDiff.source === 'spreadsheet_structure' && !spreadsheetDiff.truncated">
+          未检测到单元格变化。
+        </p>
+      </section>
       <OfficeEditor
         v-if="session"
         v-show="!compare"

@@ -1,4 +1,5 @@
 import { ApiError, requestForm, requestJson } from './client'
+import { parseDocumentVersionDiff, type DocumentVersionDiff } from './knowledge'
 import type { PermissionUser } from './knowledgePermissions'
 
 export interface KnowledgeDraft {
@@ -125,4 +126,8 @@ export function getOfficeComparison(id: string, against: string): Promise<Office
 
 export function getDraftComparison(id: string, against: string): Promise<OfficeComparison> {
   return comparison(`${draftPath(id)}/office-comparison?${new URLSearchParams({ against })}`)
+}
+
+export async function getDraftVersionDiff(id: string, against: string): Promise<DocumentVersionDiff> {
+  return parseDocumentVersionDiff(await requestJson(`${draftPath(id)}/version-diff?${new URLSearchParams({ against })}`))
 }

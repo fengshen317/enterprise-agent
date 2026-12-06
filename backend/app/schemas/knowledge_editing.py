@@ -10,7 +10,7 @@ from app.models.knowledge_editing import DraftStatus
 
 
 class DraftInput(BaseModel):
-    """选用同库版本、上传的 DOCX 或空白模板起草。"""
+    """选用同库版本、上传的 Word 或 Excel 原件，或从空白模板起草。"""
 
     model_config = ConfigDict(extra="forbid")
 

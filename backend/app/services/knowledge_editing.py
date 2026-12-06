@@ -19,6 +19,7 @@ from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.models.knowledge_editing import CheckpointKind, KnowledgeEditCheckpoint, KnowledgeEditDraft
 from app.models.system import SystemMetadata
 from app.schemas.auth import ResourceScope
+from app.schemas.knowledge import KnowledgeVersionDiff
 from app.schemas.knowledge_editing import (
     DraftFreezeInput,
     DraftInput,
@@ -33,13 +34,8 @@ from app.schemas.knowledge_editing import (
 from app.services.auth import require_membership
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_objects import KnowledgeObjectError
-from app.services.knowledge_office import (
-    DOCX_MIME,
-    KnowledgeOffice,
-    OfficeAccessTicket,
-    blank_docx,
-    validate_docx,
-)
+from app.services.knowledge_office import KnowledgeOffice, OfficeAccessTicket, OfficeFileType, validate_office_file
+from app.services.knowledge_version_diff import compare_originals
 
 logger = logging.getLogger(__name__)
 OFFICE_FINAL_SAVE_TIMEOUT = timedelta(minutes=2)
@@ -64,7 +60,7 @@ class KnowledgeEditingService:
     def _office_required(self) -> KnowledgeOffice:
         """仅在在线编辑相关接口要求文档服务配置。"""
         if self.office is None or self.knowledge.native is None:
-            raise ApplicationError("KNOWLEDGE_EDITOR_UNAVAILABLE", "DOCX 在线编辑服务尚未配置", 503)
+            raise ApplicationError("KNOWLEDGE_EDITOR_UNAVAILABLE", "在线编辑服务尚未配置", 503)
         return self.office
 
     @staticmethod
@@ -159,12 +155,13 @@ class KnowledgeEditingService:
         self, session: AsyncSession, draft: KnowledgeEditDraft, content: bytes, kind: CheckpointKind,
     ) -> None:
         """先校验 MinIO 对象完整性，再为工作稿更新确认指针。"""
-        validate_docx(content, self.max_bytes)
+        file_type = OfficeFileType.detect(draft.name) or OfficeFileType.DOCX
+        validate_office_file(content, self.max_bytes, file_type)
         digest = hashlib.sha256(content).hexdigest()
-        key = f"ws/{draft.workspace_id}/editing/{draft.id}/{digest}.docx"
+        key = f"ws/{draft.workspace_id}/editing/{draft.id}/{digest}.{file_type}"
         objects = self.knowledge._native_service().objects
         try:
-            await objects.put(key, content, DOCX_MIME, digest)
+            await objects.put(key, content, file_type.mime, digest)
             stored = await objects.head(key)
         except KnowledgeObjectError as exc:
             raise ApplicationError("KNOWLEDGE_EDITOR_STORAGE", "保存在线工作稿失败，可重试", 502) from exc
@@ -202,7 +199,7 @@ class KnowledgeEditingService:
     async def create(
         self, scope: ResourceScope, kb_id: UUID, body: DraftInput, *, upload: bytes | None = None,
     ) -> DraftView:
-        """用已授权原件、上传 DOCX 或空白模板创建独立工作稿。"""
+        """用已授权原件、上传 Office 文件或空白模板创建工作稿。"""
         self._office_required()
         async with self.factory.begin() as session:
             kb = await self._control_library(session, scope, kb_id, lock=True)
@@ -211,6 +208,7 @@ class KnowledgeEditingService:
             root: UUID | None = None
             current: KnowledgeDocument | None = None
             name = (body.name or "").strip()
+            file_type = OfficeFileType.detect(PurePosixPath(name.replace("\\", "/")).name)
             if source_id is not None:
                 if upload is not None:
                     raise ApplicationError("KNOWLEDGE_EDITOR_SOURCE", "请只选择一种工作稿来源", 422)
@@ -218,8 +216,12 @@ class KnowledgeEditingService:
                 if source.kb_id != kb.id:
                     raise self._not_found()
                 await self.knowledge._require_document_read(session, scope, kb, source)
-                if not source.name.lower().endswith(".docx"):
-                    raise ApplicationError("KNOWLEDGE_EDITOR_DOCX", "当前只支持在线编辑 DOCX", 422)
+                source_type = OfficeFileType.detect(source.name)
+                if source_type is None:
+                    raise ApplicationError("KNOWLEDGE_EDITOR_FORMAT", "当前支持在线编辑 DOCX 和 XLSX", 422)
+                if file_type is not None and file_type != source_type:
+                    raise ApplicationError("KNOWLEDGE_EDITOR_FORMAT", "工作稿格式必须与来源文件一致", 422)
+                file_type = source_type
                 root = source.version_root_id or source.id
                 existing = await session.scalar(select(KnowledgeEditDraft).where(
                     KnowledgeEditDraft.kb_id == kb.id, KnowledgeEditDraft.root_document_id == root,
@@ -233,17 +235,19 @@ class KnowledgeEditingService:
                 content = await self._read_object(source.object_key, source.sha256)
                 name = name or source.name
             else:
-                content = blank_docx() if upload is None else upload
+                file_type = file_type or OfficeFileType.DOCX
+                content = file_type.blank() if upload is None else upload
             filename = PurePosixPath(name.replace("\\", "/")).name
             if not filename or filename in {".", ".."}:
                 raise ApplicationError("KNOWLEDGE_DRAFT_NAME", "请输入在线文档名称", 422)
-            if not filename.lower().endswith(".docx"):
-                filename += ".docx"
+            suffix = f".{file_type}"
+            stem = filename[:-len(suffix)] if filename.lower().endswith(suffix) else filename
+            filename = f"{stem[:250 - len(suffix)]}{suffix}"
             now = datetime.now(UTC)
             draft = KnowledgeEditDraft(
                 id=uuid4(), workspace_id=scope.workspace_id, kb_id=kb.id, owner_user_id=scope.user_id,
                 base_document_id=current.id if current is not None else None, source_document_id=source_id,
-                root_document_id=root, name=filename if len(filename) <= 250 else f"{filename[:245]}.docx",
+                root_document_id=root, name=filename,
                 status="editing", epoch=1, collaborator_ids=[], participant_ids=[], epoch_participant_ids=[],
                 change_summary=body.change_summary.strip(), error="", saved_at=now, updated_at=now,
             )
@@ -454,10 +458,11 @@ class KnowledgeEditingService:
             draft.office_open = True
             draft.participant_ids = sorted(set(draft.participant_ids) | {member})
             draft.epoch_participant_ids = sorted(set(draft.epoch_participant_ids) | {member})
+            file_type = OfficeFileType.detect(draft.name) or OfficeFileType.DOCX
             config: dict[str, Any] = {
-                "documentType": "word",
+                "documentType": file_type.editor_type,
                 "document": {
-                    "fileType": "docx", "key": self._key(draft), "title": draft.name,
+                    "fileType": file_type.value, "key": self._key(draft), "title": draft.name,
                     "url": office.signed_source(scope, draft.id, "draft", draft.epoch),
                     "permissions": {"edit": True, "download": False, "print": False},
                 },
@@ -484,15 +489,17 @@ class KnowledgeEditingService:
                 sha256=draft.checkpoint_sha256, saved_at=draft.saved_at,
             ))
 
-    async def content(self, ticket: OfficeAccessTicket) -> bytes:
-        """仅在票据授权和当前数据库权限同时满足时提供文件。"""
+    async def content(self, ticket: OfficeAccessTicket) -> tuple[bytes, str]:
+        """票据和当前权限均有效时，返回原件及其媒体类型。"""
         key: str | None
+        file_type = OfficeFileType.DOCX
         async with self.factory() as session:
             if ticket.kind == "draft":
                 draft = await self._load(session, ticket.scope, ticket.target)
                 if draft.epoch != ticket.epoch or draft.status != "editing":
                     raise self._conflict()
                 key, digest = draft.checkpoint_key, draft.checkpoint_sha256
+                file_type = OfficeFileType.detect(draft.name) or file_type
             elif ticket.kind == "checkpoint":
                 draft = await self._load(session, ticket.scope, ticket.target)
                 checkpoint = await session.scalar(select(KnowledgeEditCheckpoint).where(
@@ -507,7 +514,7 @@ class KnowledgeEditingService:
                 key, digest = doc.object_key, doc.sha256
             else:
                 raise self._not_found()
-        return await self._read_object(key, digest)
+        return await self._read_object(key, digest), file_type.mime
 
     async def freeze(self, scope: ResourceScope, draft_id: UUID, body: DraftFreezeInput) -> DraftView:
         """关闭新写会话，并等待编辑期最终保存后创建候选版本。"""
@@ -632,8 +639,9 @@ class KnowledgeEditingService:
         scope = ResourceScope(user_id=draft.owner_user_id, workspace_id=draft.workspace_id)
         try:
             content = await self._read_object(draft.checkpoint_key, draft.checkpoint_sha256)
+            file_type = OfficeFileType.detect(draft.name) or OfficeFileType.DOCX
             version = await self.knowledge.upload(
-                scope, draft.kb_id, draft.name, content, DOCX_MIME,
+                scope, draft.kb_id, draft.name, content, file_type.mime,
                 version_of=draft.base_document_id or draft.source_document_id,
                 change_summary=draft.change_summary, idempotency_key=str(draft.id),
                 enforce_expected_current=True, expected_current_id=draft.base_document_id,
@@ -660,13 +668,33 @@ class KnowledgeEditingService:
     async def _readable_docx(
         self, session: AsyncSession, scope: ResourceScope, document_id: UUID,
     ) -> KnowledgeDocument:
-        """使用现有版本鉴权授权比较原件。"""
+        """只给 Word 原件启用编辑器红线。"""
+        doc = await self._readable_version(session, scope, document_id)
+        if OfficeFileType.detect(doc.name) != OfficeFileType.DOCX or not doc.object_key:
+            raise ApplicationError("KNOWLEDGE_EDITOR_DOCX", "该版本不能用 DOCX 原件对比", 422)
+        return doc
+
+    async def _readable_version(
+        self, session: AsyncSession, scope: ResourceScope, document_id: UUID,
+    ) -> KnowledgeDocument:
+        """使用现有文档原件授权检查比较基线。"""
         doc = await self.knowledge._document(session, scope, document_id)
         kb = await self.knowledge._kb(session, scope, doc.kb_id)
         await self.knowledge._require_document_read(session, scope, kb, doc)
-        if not doc.name.lower().endswith(".docx") or not doc.object_key:
-            raise ApplicationError("KNOWLEDGE_EDITOR_DOCX", "该版本不能用 DOCX 原件对比", 422)
         return doc
+
+    async def draft_version_diff(
+        self, scope: ResourceScope, draft_id: UUID, against: UUID,
+    ) -> KnowledgeVersionDiff:
+        """比较工作稿最后一次确认保存的内容与同一版本链的基线。"""
+        async with self.factory() as session:
+            draft = await self._load(session, scope, draft_id)
+            before = await self._readable_version(session, scope, against)
+            if before.kb_id != draft.kb_id or (before.version_root_id or before.id) != draft.root_document_id:
+                raise self._not_found()
+        before_content = await self._read_object(before.object_key, before.sha256)
+        saved_content = await self._read_object(draft.checkpoint_key, draft.checkpoint_sha256)
+        return await asyncio.to_thread(compare_originals, before.name, before_content, draft.name, saved_content)
 
     async def comparison(self, scope: ResourceScope, document_id: UUID, against: UUID) -> OfficeComparison:
         """分别校验同一版本链的两份 DOCX，并初始化只读红线对比。"""
@@ -690,6 +718,8 @@ class KnowledgeEditingService:
         office = self._office_required()
         async with self.factory() as session:
             draft = await self._load(session, scope, draft_id)
+            if OfficeFileType.detect(draft.name) != OfficeFileType.DOCX:
+                raise ApplicationError("KNOWLEDGE_EDITOR_FORMAT", "请在待处理版本中查看 Excel 单元格差异", 422)
             target = against or draft.base_document_id
             if target is None:
                 raise ApplicationError("DOCUMENT_NOT_FOUND", "首次起草的文件没有可比较的基线", 404)

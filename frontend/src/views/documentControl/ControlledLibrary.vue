@@ -44,6 +44,7 @@ const editorAvailable = ref(false)
 const draftEditor = ref<KnowledgeDraft>()
 const draftForm = ref(false)
 const draftName = ref('')
+const draftFormat = ref<'docx' | 'xlsx'>('docx')
 const draftFile = ref<File>()
 const draftBusy = ref(false)
 const listRevisionLabels = { ...revisionLabels, 'ready-for-review': '待送审', 'needs-reassignment': '待改派' }
@@ -234,7 +235,8 @@ async function startDraft(source?: KnowledgeDocument): Promise<void> {
   try {
     const result = !source && draftFile.value
       ? await uploadKnowledgeDraft(props.kbId, draftFile.value)
-      : await createKnowledgeDraft(props.kbId, source ? { source_document_id: source.id } : { name })
+      : await createKnowledgeDraft(props.kbId, source ? { source_document_id: source.id }
+        : { name: `${name.replace(/\.(docx|xlsx)$/i, '')}.${draftFormat.value}` })
     if (!alive) return
     selection.value = undefined
     draftForm.value = false
@@ -248,6 +250,7 @@ async function startDraft(source?: KnowledgeDocument): Promise<void> {
 
 function openDraftForm(): void {
   draftName.value = ''
+  draftFormat.value = 'docx'
   draftFile.value = undefined
   draftError.value = ''
   draftForm.value = true
@@ -676,19 +679,28 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       class="document-control__form"
       @submit.prevent="startDraft()"
     >
-      <label>文档名称
+      <label>文件类型
+        <select
+          v-model="draftFormat"
+          :disabled="!!draftFile || draftBusy"
+        >
+          <option value="docx">Word 文档（.docx）</option>
+          <option value="xlsx">Excel 工作簿（.xlsx）</option>
+        </select>
+      </label>
+      <label>名称
         <input
           v-model="draftName"
           :required="!draftFile"
           :disabled="!!draftFile"
           maxlength="150"
-          placeholder="例如 来料检验规范"
+          :placeholder="draftFormat === 'xlsx' ? '例如 来料检验记录' : '例如 来料检验规范'"
         />
       </label>
-      <label>从现有 DOCX 文件开始
+      <label>从现有 Word 或 Excel 文件开始
         <input
           type="file"
-          accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          accept=".docx,.xlsx"
           :disabled="draftBusy"
           @change="draftFile = ($event.target as HTMLInputElement).files?.[0]"
         />
