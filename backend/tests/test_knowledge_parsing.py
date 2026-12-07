@@ -1,26 +1,28 @@
 """以实际文件字节验证原生解析、引用位置及覆盖缺口。"""
 
 import subprocess
+from collections.abc import Mapping
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 from openpyxl import Workbook  # type: ignore[import-untyped]
-from pypdf import PdfWriter
+from PIL import Image
+from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from app.services import knowledge_parsing
 from app.services.knowledge_parsing import KnowledgeParsingError, parse_knowledge_document
 
 
-def _package(parts: dict[str, str]) -> bytes:
+def _package(parts: Mapping[str, str | bytes]) -> bytes:
     """构造 XML 格式的 Office 原件容器。"""
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:
         archive.writestr("[Content_Types].xml", "<Types/>")
-        for path, xml in parts.items():
-            archive.writestr(path, xml.encode())
+        for path, payload in parts.items():
+            archive.writestr(path, payload)
     return buffer.getvalue()
 
 
@@ -138,6 +140,70 @@ def test_ocr_timeout_reports_exact_page(monkeypatch: pytest.MonkeyPatch) -> None
         parse_knowledge_document("扫描.pdf", _pdf(b"0 0 50 50 re f"),
                                  tesseract_command="tesseract", pdftoppm_command="pdftoppm")
     assert temp_dirs and not temp_dirs[0].exists()
+
+
+def test_mixed_pdf_ocr_only_adds_text_missing_from_the_visible_text_layer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同页有原生文字和位图时补充 OCR，并保留原本的段落和页码。"""
+    image_page = BytesIO()
+    with Image.new("RGB", (300, 300), "white") as image:
+        image.save(image_page, format="PDF")
+    writer = PdfWriter()
+    page = writer.add_page(PdfReader(image_page).pages[0])
+    page.merge_page(PdfReader(BytesIO(_pdf(b"BT /F1 12 Tf 30 250 Td (Normal heading) Tj ET"))).pages[0])
+    output = BytesIO()
+    writer.write(output)
+
+    def recognize(*args: object) -> str:
+        """模拟 OCR 同时读到文字层标题和截图里的参数。"""
+        return "Normal heading.\nImage-only setpoint 85 C"
+
+    monkeypatch.setattr(knowledge_parsing, "_ocr_pdf_page", recognize)
+    chunks = parse_knowledge_document("混合.pdf", output.getvalue(), tesseract_command="ocr", pdftoppm_command="render")
+
+    assert [chunk.text for chunk in chunks] == ["Normal heading", "Image-only setpoint 85 C"]
+    assert chunks[1].positions == [{"kind": "pdf", "page": 1, "ocr": True, "ocr_source": "image"}]
+
+
+def test_word_image_ocr_uses_visible_crop_and_preserves_paragraph_and_table_locations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Word 使用实际嵌入关系，重复图片只识别一次且保留两处位置。"""
+    bitmap = BytesIO()
+    with Image.new("RGB", (400, 200), "white") as image:
+        image.save(bitmap, format="PNG")
+    picture = ('<w:drawing><pic:pic><pic:blipFill><a:blip r:embed="rIdImage"/>'
+               '<a:srcRect l="25000" r="25000"/></pic:blipFill></pic:pic></w:drawing>')
+    paragraph = f'<w:p><w:r>{picture}</w:r></w:p>'
+    content = _package({
+        "word/document.xml": '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>'
+        '<w:p><w:r><w:t>正文保持</w:t></w:r></w:p>' + paragraph +
+        f'<w:tbl><w:tr><w:tc>{paragraph}</w:tc></w:tr></w:tbl></w:body></w:document>',
+        "word/_rels/document.xml.rels": '<Relationships><Relationship Id="rIdImage" '
+        'Target="media/setpoint.png"/></Relationships>',
+        "word/media/setpoint.png": bitmap.getvalue(),
+    })
+    calls: list[Path] = []
+
+    def recognize(commands: object, image: Path, label: str, deadline: float) -> str:
+        """只识别裁剪后保留在文档里的图片像素。"""
+        with Image.open(image) as visible:
+            assert visible.size == (200, 200)
+        calls.append(image)
+        return "图片专属参数 73"
+
+    monkeypatch.setattr(knowledge_parsing, "_recognize_image", recognize)
+    chunks = parse_knowledge_document("插图.docx", content, tesseract_command="ocr")
+    assert chunks[0].text == "正文保持"
+    assert len(calls) == 1 and not calls[0].exists()
+    first, second = chunks[1:]
+    assert first.positions == [{"kind": "docx", "paragraph_start": 2, "paragraph_end": 2,
+                                "image": 1, "ocr": True, "ocr_source": "image"}]
+    assert second.positions == [{"kind": "docx", "table": 1, "row_start": 1, "row_end": 1,
+                                 "image": 1, "ocr": True, "ocr_source": "image"}]
+    assert second.text.endswith("图片专属参数 73")
 
 
 def test_docx_preserves_body_order_styles_and_table_rows() -> None:

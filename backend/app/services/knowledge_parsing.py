@@ -1,6 +1,7 @@
 """从知识库原件提取可定位的文本片段。"""
 
 import csv
+import hashlib
 import json
 import re
 import subprocess
@@ -17,6 +18,7 @@ from pathlib import Path, PurePath
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Final, cast
+from unicodedata import normalize
 from urllib.parse import unquote, urljoin
 from xml.etree.ElementTree import Element, ParseError
 from zipfile import BadZipFile, ZipFile
@@ -27,6 +29,7 @@ from openpyxl import load_workbook  # type: ignore[import-untyped]
 from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter, range_boundaries  # type: ignore[import-untyped]
 from openpyxl.utils.exceptions import InvalidFileException  # type: ignore[import-untyped]
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula  # type: ignore[import-untyped]
+from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader, apply_configuration
 from pypdf.errors import PyPdfError
 
@@ -38,6 +41,9 @@ _MAX_OFFICE_BYTES = 64 * _MIB
 _MAX_OFFICE_ENTRIES = 4096
 _MAX_PDF_PAGES = 1000
 _MAX_OCR_PAGES = 20
+_MAX_MIXED_OCR_PAGES = 40
+_MAX_WORD_OCR_IMAGES = 100
+_MAX_OCR_IMAGE_PIXELS = 24_000_000
 _OCR_MAX_PX = 2400
 _OCR_RENDER_SECONDS = 15
 _OCR_RECOGNITION_SECONDS = 25
@@ -54,8 +60,8 @@ _OVERLAP_CHARS = 64
 _MAX_CONTEXT_CHARS = 128
 _CHUNK_STRATEGY_ID = "native-structure-v1"
 _CHUNK_RULES = {
-    "pdf": "按原件物理页切分，在页内合并相邻正文段落。超长段落在页内继续切分。",
-    "docx": "按章节、正文段落和表格行切分。表格行独立于正文段落，定位使用原件段落及表格行号。",
+    "pdf": "按原件物理页切分。扫描页和带图页面的补充 OCR 单独记录，保留原件页码。",
+    "docx": "按章节、正文段落和表格行切分。插图 OCR 单独成块，保留原件段落或表格行位置。",
     "xlsx": "按工作表切分，在同一工作表内合并相邻有效行，并保留工作表名称和实际行列范围。",
     "csv": "按实际行切分并合并相邻有效行，保留行列范围。",
     "pptx": "按单张幻灯片切分，在同一张幻灯片内合并邻近文本或表格内容。",
@@ -68,7 +74,11 @@ _WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _PRESENTATION_NS = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 _DRAWING_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_PICTURE_NS = "{http://schemas.openxmlformats.org/drawingml/2006/picture}"
 _REL_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+_REL_EMBED = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
+_VML_IMAGE = "{urn:schemas-microsoft-com:vml}imagedata"
+_WORD_RASTER_TYPES = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
 _MD_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+|$)(.*)$")
 _MD_UNDERLINE = re.compile(r"^ {0,3}(=+|-+)\s*$")
 _MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
@@ -110,6 +120,37 @@ class _OcrCommands:
     rasterizer: str
     recognizer: str
     language: str
+
+
+def _run_ocr_program(argv: list[str], label: str, deadline: float, limit: int) -> None:
+    """限制每次识别程序的运行时间和线程数。"""
+    timeout = min(limit, deadline - monotonic())
+    if timeout <= 0:
+        raise KnowledgeParsingError(f"{label}识别前已超过文档 OCR 总时限")
+    try:
+        subprocess.run(argv, check=True, timeout=timeout, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, env={**environ, "OMP_THREAD_LIMIT": "1"})
+    except subprocess.TimeoutExpired as exc:
+        raise KnowledgeParsingError(f"{label} OCR 超时") from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise KnowledgeParsingError(f"{label} OCR 失败，请检查本机识别程序及语言包") from exc
+
+
+def _recognize_image(commands: _OcrCommands, image: Path, label: str, deadline: float) -> str:
+    """读取识别器写出的有限文本，保留图片没有文字这一正常结果。"""
+    prefix = image.with_suffix("")
+    result = image.with_suffix(".txt")
+    try:
+        _run_ocr_program([commands.recognizer, str(image), str(prefix), "-l", commands.language],
+                         label, deadline, _OCR_RECOGNITION_SECONDS)
+        if result.stat().st_size > _MAX_OCR_TEXT_BYTES:
+            raise KnowledgeParsingError(f"{label} OCR 输出超过文本限额")
+        text = result.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError) as exc:
+        raise KnowledgeParsingError(f"{label} OCR 结果无法读取") from exc
+    finally:
+        result.unlink(missing_ok=True)
+    return _OCR_CJK_SPACES.sub("", text)
 
 
 def native_chunk_strategy(filename: str) -> KnowledgeChunkStrategy:
@@ -274,42 +315,36 @@ def _markdown_section(
 
 
 def _ocr_pdf_page(commands: _OcrCommands, source: Path, page: int, deadline: float) -> str:
-    """用部署方配置的本机程序识别一页，限制分辨率、线程和执行时间。"""
+    """渲染可见页面再识别，避免把资源中未展示或裁掉的图片区域编入索引。"""
     prefix = source.parent / "page"
     image = prefix.with_suffix(".png")
-    result = prefix.with_suffix(".txt")
-    processes = (
-        ([commands.rasterizer, "-f", str(page), "-l", str(page), "-scale-to", str(_OCR_MAX_PX),
-          "-singlefile", "-png", str(source), str(prefix)], _OCR_RENDER_SECONDS),
-        ([commands.recognizer, str(image), str(prefix), "-l", commands.language], _OCR_RECOGNITION_SECONDS),
-    )
+    label = f"PDF 第 {page} 页"
     try:
-        for argv, limit in processes:
-            timeout = min(limit, deadline - monotonic())
-            if timeout <= 0:
-                raise KnowledgeParsingError(f"PDF 第 {page} 页识别前已超过文档 OCR 总时限")
-            subprocess.run(argv, check=True, timeout=timeout, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, env={**environ, "OMP_THREAD_LIMIT": "1"})
-        if result.stat().st_size > _MAX_OCR_TEXT_BYTES:
-            raise KnowledgeParsingError(f"PDF 第 {page} 页 OCR 输出超过文本限额")
-        text = result.read_text(encoding="utf-8").strip()
-    except subprocess.TimeoutExpired as exc:
-        raise KnowledgeParsingError(f"PDF 第 {page} 页 OCR 超时") from exc
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-        if isinstance(exc, KnowledgeParsingError):
-            raise
-        raise KnowledgeParsingError(f"PDF 第 {page} 页 OCR 失败，请检查本机识别程序及语言包") from exc
+        _run_ocr_program(
+            [commands.rasterizer, "-f", str(page), "-l", str(page), "-scale-to", str(_OCR_MAX_PX),
+             "-cropbox", "-singlefile", "-png", str(source), str(prefix)],
+            label, deadline, _OCR_RENDER_SECONDS,
+        )
+        return _recognize_image(commands, image, label, deadline)
     finally:
         image.unlink(missing_ok=True)
-        result.unlink(missing_ok=True)
-    if not text:
-        raise KnowledgeParsingError(f"PDF 第 {page} 页 OCR 未识别到正文")
-    # 识别器会在汉字之间插入空格，去除这些空格才能保留名称和规程词项。
-    return _OCR_CJK_SPACES.sub("", text)
+
+
+def _ocr_new_lines(recognized: str, original: str) -> list[str]:
+    """只补充文字层没有的 OCR 行，轻微的标点与空格差异视为相同。"""
+    native = re.sub(r"[\W_]+", "", normalize("NFKC", original).casefold())
+    added: set[str] = set()
+    lines: list[str] = []
+    for line in recognized.splitlines():
+        key = re.sub(r"[\W_]+", "", normalize("NFKC", line).casefold())
+        if key and key not in native and key not in added:
+            added.add(key)
+            lines.append(line)
+    return lines
 
 
 def _pdf_chunks(content: bytes, ocr: _OcrCommands | None) -> Iterator[ParsedKnowledgeChunk]:
-    """逐页读取文本层，只在无法提取正文的绘制页尝试 OCR。"""
+    """逐页提取文字，扫描页识别正文，图文混排页补充可见图片文字。"""
     if not content.startswith(b"%PDF-"):
         raise KnowledgeParsingError("文件内容与 PDF 格式不符")
     with ExitStack() as resources, apply_configuration(
@@ -333,29 +368,51 @@ def _pdf_chunks(content: bytes, ocr: _OcrCommands | None) -> Iterator[ParsedKnow
         uncovered: list[int] = []
         source: Path | None = None
         ocr_count = 0
+        mixed_count = 0
         deadline = 0.0
         for number, page in enumerate(reader.pages, 1):
             text = page.extract_text().replace("\x00", "").strip()
             location: dict[str, object] = {"kind": "pdf", "page": number}
-            if not text or _PDF_PAGE_LABEL.fullmatch(text):
+            scan = not text or _PDF_PAGE_LABEL.fullmatch(text) is not None
+            needs_ocr = False
+            if scan:
                 # 扫描页可能只有页码属于文本层，不能把页码当成正文覆盖证据。
                 stream = page.get_contents()
                 operators = _GRAPHIC_OPERATORS if text else _PAINT_OPERATORS
-                if stream is not None and any(operator in operators for _, operator in stream.operations):
-                    if ocr is None:
-                        uncovered.append(number)
-                        continue
-                    ocr_count += 1
-                    if ocr_count > _MAX_OCR_PAGES:
-                        raise KnowledgeParsingError(f"PDF 需要 OCR 的页面超过 {_MAX_OCR_PAGES} 页，请拆分后上传")
-                    if source is None:
-                        directory = resources.enter_context(TemporaryDirectory(prefix="knowledge-ocr-"))
-                        source = Path(directory) / "document.pdf"
-                        source.write_bytes(content)
-                        deadline = monotonic() + _OCR_DOCUMENT_SECONDS
-                    text = _ocr_pdf_page(ocr, source, number, deadline)
-                    location["ocr"] = True
-            yield from _pack_spans(_prose_spans(text.splitlines()), location)
+                needs_ocr = stream is not None and any(operator in operators for _, operator in stream.operations)
+                if needs_ocr and ocr is None:
+                    uncovered.append(number)
+                    continue
+            elif ocr is not None:
+                needs_ocr = bool(page.images)
+            if not needs_ocr or ocr is None:
+                yield from _pack_spans(_prose_spans(text.splitlines()), location)
+                continue
+            if scan:
+                ocr_count += 1
+                if ocr_count > _MAX_OCR_PAGES:
+                    raise KnowledgeParsingError(f"PDF 需要 OCR 的扫描页超过 {_MAX_OCR_PAGES} 页，请拆分后上传")
+            else:
+                mixed_count += 1
+                if mixed_count > _MAX_MIXED_OCR_PAGES:
+                    raise KnowledgeParsingError(
+                        f"PDF 需要补充 OCR 的图文页超过 {_MAX_MIXED_OCR_PAGES} 页，请拆分后上传",
+                    )
+            if source is None:
+                directory = resources.enter_context(TemporaryDirectory(prefix="knowledge-ocr-"))
+                source = Path(directory) / "document.pdf"
+                source.write_bytes(content)
+                deadline = monotonic() + _OCR_DOCUMENT_SECONDS
+            recognized = _ocr_pdf_page(ocr, source, number, deadline)
+            if scan:
+                if not recognized:
+                    raise KnowledgeParsingError(f"PDF 第 {number} 页 OCR 未识别到正文")
+                yield from _pack_spans(_prose_spans(recognized.splitlines()), {**location, "ocr": True})
+            else:
+                yield from _pack_spans(_prose_spans(text.splitlines()), location)
+                yield from _pack_spans(
+                    _prose_spans(_ocr_new_lines(recognized, text)), {**location, "ocr": True, "ocr_source": "image"},
+                )
         if uncovered:
             pages = "、".join(map(str, uncovered[:12]))
             omitted = f"等 {len(uncovered)} 页" if len(uncovered) > 12 else "页"
@@ -449,7 +506,61 @@ def _word_table_rows(table: Element) -> Iterator[_Span]:
             yield _Span(number, number, " | ".join(cells))
 
 
-def _docx_chunks(archive: ZipFile) -> Iterator[ParsedKnowledgeChunk]:
+def _word_image_refs(block: Element) -> Iterator[tuple[str, tuple[int, ...]]]:
+    """按原件顺序读取内嵌图片和 Word 保存的裁剪范围。"""
+    for node in block.iter():
+        if node.tag in {_PICTURE_NS + "blipFill", _DRAWING_NS + "blipFill"}:
+            blip = node.find(_DRAWING_NS + "blip")
+            reference = blip.get(_REL_EMBED) if blip is not None else None
+            if reference:
+                crop = node.find(_DRAWING_NS + "srcRect")
+                yield reference, (
+                    tuple(int(crop.get(side, "0")) for side in ("l", "t", "r", "b")) if crop is not None else ()
+                )
+        elif node.tag == _VML_IMAGE and (reference := node.get(_REL_ID)):
+            # 旧式裁剪参数与 DrawingML 不同，按正文内的现代位图分支处理可见裁剪。
+            if not any(name in node.attrib for name in ("cropleft", "croptop", "cropright", "cropbottom")):
+                yield reference, ()
+
+
+def _render_word_image(raw: bytes, crop: tuple[int, ...], output: Path, label: str) -> None:
+    """从原件位图生成受限 OCR 输入，应用可见裁剪和透明背景。"""
+    try:
+        with Image.open(BytesIO(raw)) as image:
+            width, height = image.size
+            if width * height > _MAX_OCR_IMAGE_PIXELS:
+                raise KnowledgeParsingError(f"{label}分辨率过大，请缩小图片后上传")
+            if crop:
+                left, top, right, bottom = (max(0, value) / 100_000 for value in crop)
+                bounds = (round(width * left), round(height * top),
+                          round(width * (1 - right)), round(height * (1 - bottom)))
+                if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+                    return
+                source = image.crop(bounds)
+            else:
+                source = image
+            try:
+                source.thumbnail((_OCR_MAX_PX, _OCR_MAX_PX))
+                with source.convert("RGBA") as rgba, Image.new("RGB", rgba.size, "white") as canvas:
+                    with rgba.getchannel("A") as alpha:
+                        canvas.paste(rgba, mask=alpha)
+                    canvas.save(output)
+            finally:
+                if source is not image:
+                    source.close()
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
+        raise KnowledgeParsingError(f"{label}无法读取，请检查内嵌图片") from exc
+
+
+def _docx_chunks(archive: ZipFile, ocr: _OcrCommands | None = None) -> Iterator[ParsedKnowledgeChunk]:
+    """按阅读顺序提取结构文本，并将插图内容归到所在段落或表格。"""
+    with ExitStack() as resources:
+        yield from _docx_body_chunks(archive, ocr, resources)
+
+
+def _docx_body_chunks(
+    archive: ZipFile, ocr: _OcrCommands | None, resources: ExitStack,
+) -> Iterator[ParsedKnowledgeChunk]:
     """按原件顺序生成章节、正文段落和表格行，避免虚构 Word 页码。"""
     body = _read_xml(archive, "word/document.xml").find(_WORD_NS + "body")
     if body is None:
@@ -459,11 +570,53 @@ def _docx_chunks(archive: ZipFile) -> Iterator[ParsedKnowledgeChunk]:
     section = ""
     pending: list[_Span] = []
     paragraph = table = 0
+    targets: dict[str, str] | None = None
+    image_cache: dict[tuple[str, tuple[int, ...]], str] = {}
+    image_file: Path | None = None
+    deadline = 0.0
 
     def paragraphs() -> Iterator[ParsedKnowledgeChunk]:
         """保留段落序号和小节定位，按阅读顺序输出表格前的正文。"""
         location = {"kind": "docx", **({"section": section} if section else {})}
         return _pack_spans(pending, location, range_key="paragraph", context=f"章节：{section}" if section else "")
+
+    def images(block: Element, location: Mapping[str, object], label: str) -> Iterator[ParsedKnowledgeChunk]:
+        """对相同位图及裁剪只识别一次，引用各自保留出现的位置。"""
+        nonlocal targets, image_file, deadline
+        if ocr is None:
+            return
+        references = dict.fromkeys(_word_image_refs(block))
+        if not references:
+            return
+        if targets is None:
+            targets = _package_targets(archive, "word/document.xml")
+        for index, (reference, crop) in enumerate(references, 1):
+            path = targets.get(reference, "")
+            if not path or PurePath(path).suffix.lower() not in _WORD_RASTER_TYPES:
+                continue
+            raw = archive.read(path)
+            key = (hashlib.sha256(raw).hexdigest(), crop)
+            if key not in image_cache:
+                if len(image_cache) >= _MAX_WORD_OCR_IMAGES:
+                    raise KnowledgeParsingError(f"Word 需要识别的不同图片超过 {_MAX_WORD_OCR_IMAGES} 张，请拆分后上传")
+                if image_file is None:
+                    directory = resources.enter_context(TemporaryDirectory(prefix="knowledge-ocr-"))
+                    image_file = Path(directory) / "word-image.png"
+                    deadline = monotonic() + _OCR_DOCUMENT_SECONDS
+                image_label = f"Word {label}的第 {index} 张图"
+                _render_word_image(raw, crop, image_file, image_label)
+                try:
+                    image_cache[key] = (
+                        _recognize_image(ocr, image_file, image_label, deadline) if image_file.exists() else ""
+                    )
+                finally:
+                    image_file.unlink(missing_ok=True)
+            if text := image_cache[key]:
+                context = f"章节：{section}，图片文字" if section else "图片文字"
+                yield from _pack_spans(
+                    _prose_spans(text.splitlines()), {**location, "ocr": True, "ocr_source": "image", "image": index},
+                    context=context,
+                )
 
     for block in _word_blocks(body):
         if block.tag == _WORD_NS + "tbl":
@@ -473,20 +626,30 @@ def _docx_chunks(archive: ZipFile) -> Iterator[ParsedKnowledgeChunk]:
             location = {"kind": "docx", "table": table, **({"section": section} if section else {})}
             context = f"章节：{section}，表 {table}" if section else f"表 {table}"
             yield from _pack_spans(_word_table_rows(block), location, range_key="row", context=context)
+            for row, item in enumerate(block.findall(_WORD_NS + "tr"), 1):
+                yield from images(item, {**location, "row_start": row, "row_end": row}, f"表 {table} 第 {row} 行")
             continue
         paragraph += 1
         text = _word_text(block)
-        if not text:
-            continue
-        properties = block.find(_WORD_NS + "pPr")
-        style = properties.find(_WORD_NS + "pStyle") if properties is not None else None
-        style_id = style.get(_WORD_NS + "val", "") if style is not None else ""
-        level = _word_outline(properties) or styles.get(style_id) or _heading_level(style_id)
-        if level:
+        if text:
+            properties = block.find(_WORD_NS + "pPr")
+            style = properties.find(_WORD_NS + "pStyle") if properties is not None else None
+            style_id = style.get(_WORD_NS + "val", "") if style is not None else ""
+            level = _word_outline(properties) or styles.get(style_id) or _heading_level(style_id)
+            if level:
+                yield from paragraphs()
+                pending.clear()
+                section = _section_path(headings, level, text)
+            pending.append(_Span(paragraph, paragraph, text))
+        location = {"kind": "docx", "paragraph_start": paragraph, "paragraph_end": paragraph}
+        if section:
+            location["section"] = section
+        recognized = images(block, location, f"第 {paragraph} 段")
+        if first_image := next(recognized, None):
             yield from paragraphs()
             pending.clear()
-            section = _section_path(headings, level, text)
-        pending.append(_Span(paragraph, paragraph, text))
+            yield first_image
+            yield from recognized
     yield from paragraphs()
 
 
@@ -803,7 +966,7 @@ def _document_chunks(extension: str, content: bytes, ocr: _OcrCommands | None) -
                 raise KnowledgeParsingError("Office 文件展开后超过解析上限，请拆分后上传")
             archive.getinfo("[Content_Types].xml")
             if extension == ".docx":
-                yield from _docx_chunks(archive)
+                yield from _docx_chunks(archive, ocr)
             elif extension == ".xlsx":
                 yield from _xlsx_chunks(archive, content)
             else:
@@ -843,6 +1006,10 @@ def parse_knowledge_document(
         if not pdftoppm_command or not tesseract_command or not re.fullmatch(r"\w+(?:\+\w+)*", ocr_language):
             raise KnowledgeParsingError("PDF OCR 需要有效的两个本机程序及语言配置")
         ocr = _OcrCommands(pdftoppm_command, tesseract_command, ocr_language)
+    if extension == ".docx" and tesseract_command:
+        if not re.fullmatch(r"\w+(?:\+\w+)*", ocr_language):
+            raise KnowledgeParsingError("Word OCR 需要有效的语言配置")
+        ocr = _OcrCommands("", tesseract_command, ocr_language)
     chunks: list[ParsedKnowledgeChunk] = []
     source = _document_chunks(extension, content, ocr)
     try:

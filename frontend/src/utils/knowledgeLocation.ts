@@ -19,7 +19,11 @@ export function knowledgeLocation(positions: unknown[] = []): DocumentLocation {
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue
     const position = value as Record<string, unknown>
     const page = position.kind === 'pdf' ? positiveInteger(position.page) : undefined
-    if (page) return { label: '第 ' + page + ' 页', page }
+    const image = positiveInteger(position.image)
+    const ocr = position.ocr === true
+      ? image ? `图片 ${image} OCR` : position.ocr_source === 'image' ? '图片 OCR' : 'OCR'
+      : ''
+    if (page) return { label: '第 ' + page + ' 页' + (ocr ? ` · ${ocr}` : ''), page }
     const sheet = typeof position.sheet === 'string' ? position.sheet : ''
     const section = typeof position.section === 'string' ? position.section : ''
     const slide = positiveInteger(position.slide)
@@ -33,6 +37,7 @@ export function knowledgeLocation(positions: unknown[] = []): DocumentLocation {
       range(position.column_start, position.column_end, '第 ', ' 列'),
       range(position.paragraph_start, position.paragraph_end, '第 ', ' 段'),
       range(position.line_start, position.line_end, '第 ', ' 行'),
+      ocr,
     ].filter(Boolean).join(' · ')
     if (label) return { label }
   }
