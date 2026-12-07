@@ -22,10 +22,12 @@ from app.models.knowledge import (
     KnowledgeBase,
     KnowledgeDocument,
     KnowledgeDocumentGrant,
+    KnowledgeFolder,
     KnowledgeIndexedChunk,
     KnowledgeMemberGroup,
     KnowledgePermissionAudit,
 )
+from app.models.knowledge_editing import KnowledgeEditDraft
 from app.schemas.auth import ResourceScope
 from app.schemas.knowledge import (
     MAX_RESTRICTED_DOCUMENTS,
@@ -39,12 +41,15 @@ from app.schemas.knowledge import (
     KnowledgeDocumentPage,
     KnowledgeDocumentVersionView,
     KnowledgeDocumentView,
+    KnowledgeFolderInput,
+    KnowledgeFolderView,
     KnowledgeLibraryAction,
     KnowledgeLibraryPermissions,
     KnowledgeLibraryPermissionsView,
     KnowledgePermissionGroupInput,
     KnowledgePermissionGroupView,
     KnowledgePermissionSubjects,
+    KnowledgeRetrievalSettings,
     KnowledgeSearchArgs,
     KnowledgeSearchResult,
     KnowledgeVersionDiff,
@@ -195,6 +200,8 @@ class KnowledgeService:
             parser_id=kb.parser_id,
             embedding_model=kb.embedding_model,
             embedding_revision=kb.embedding_revision,
+            retrieval_top_k=kb.retrieval_top_k,
+            retrieval_threshold=kb.retrieval_threshold,
             document_count=document_count,
             chunk_count=chunk_count,
             created_at=kb.created_at,
@@ -214,6 +221,7 @@ class KnowledgeService:
         return KnowledgeDocumentView(
             id=doc.id,
             kb_id=doc.kb_id,
+            folder_id=doc.folder_id,
             restricted=doc.restricted,
             name=doc.name,
             version_number=doc.version_number,
@@ -441,6 +449,155 @@ class KnowledgeService:
         if doc is None:
             raise ApplicationError("DOCUMENT_NOT_FOUND", "文档不存在", 404)
         return doc
+
+    @staticmethod
+    def _folder_view(folder: KnowledgeFolder) -> KnowledgeFolderView:
+        """仅公开目录结构，不包含任何文件权限信息。"""
+        return KnowledgeFolderView(
+            id=folder.id, kb_id=folder.kb_id, parent_id=folder.parent_id, name=folder.name,
+            created_at=folder.created_at, updated_at=folder.updated_at,
+        )
+
+    @staticmethod
+    async def _folder(session: AsyncSession, kb: KnowledgeBase, folder_id: UUID) -> KnowledgeFolder:
+        """验证目录属于当前库，阻断跨库 ID 引用。"""
+        folder = await session.scalar(select(KnowledgeFolder).where(
+            KnowledgeFolder.id == folder_id, KnowledgeFolder.kb_id == kb.id,
+            KnowledgeFolder.workspace_id == kb.workspace_id,
+        ))
+        if folder is None:
+            raise ApplicationError("KNOWLEDGE_FOLDER_NOT_FOUND", "目录不存在", 404)
+        return folder
+
+    @staticmethod
+    def _require_controlled_folder(kb: KnowledgeBase) -> None:
+        """目录目前只服务于原生文控库。"""
+        if not kb.control_kind or kb.backend != "native":
+            raise ApplicationError("KNOWLEDGE_FOLDER_UNAVAILABLE", "该库暂不支持目录", 409)
+
+    async def list_folders(self, scope: ResourceScope, kb_id: UUID) -> list[KnowledgeFolderView]:
+        """仅向可读库成员提供目录树。"""
+        async with self.factory() as session:
+            kb = await self._kb(session, scope, kb_id)
+            self._require_controlled_folder(kb)
+            await self.require_library_action(session, scope, kb, "read")
+            rows = await session.scalars(select(KnowledgeFolder).where(
+                KnowledgeFolder.kb_id == kb_id, KnowledgeFolder.workspace_id == scope.workspace_id,
+            ).order_by(KnowledgeFolder.name, KnowledgeFolder.id))
+            return [self._folder_view(row) for row in rows]
+
+    async def set_retrieval_settings(
+        self, scope: ResourceScope, kb_id: UUID, body: KnowledgeRetrievalSettings,
+    ) -> KnowledgeBaseView:
+        """只修改受控库检索默认值，不触发解析或改动原件。"""
+        async with self.factory.begin() as session:
+            kb = await self._kb(session, scope, kb_id, lock=True)
+            self._require_controlled_folder(kb)
+            await self.require_library_action(session, scope, kb, "manage")
+            self._require_content_write(kb, controlled_draft=True)
+            kb.retrieval_top_k = body.top_k
+            kb.retrieval_threshold = body.threshold
+            kb.updated_at = datetime.now(UTC)
+            await session.flush()
+            role = await self._role(session, scope)
+            stats = await self._kb_stats(session, scope, [kb.id])
+            return self._kb_view(kb, *stats.get(kb.id, (0, 0)),
+                                 actions=await library_actions(session, kb, scope.user_id, role))
+
+    async def create_folder(
+        self, scope: ResourceScope, kb_id: UUID, body: KnowledgeFolderInput,
+    ) -> KnowledgeFolderView:
+        """序列化同库建目录，避免同级重名与跨库父目录。"""
+        async with self.factory.begin() as session:
+            kb = await self._kb(session, scope, kb_id, lock=True)
+            self._require_controlled_folder(kb)
+            await self.require_library_action(session, scope, kb, "contribute")
+            self._require_content_write(kb, controlled_draft=True)
+            depth = 1
+            parent_id = body.parent_id
+            while parent_id is not None:
+                parent = await self._folder(session, kb, parent_id)
+                depth += 1
+                if depth > 8:
+                    raise ApplicationError("KNOWLEDGE_FOLDER_DEPTH", "目录最多八级", 422)
+                parent_id = parent.parent_id
+            existing = await session.scalar(select(KnowledgeFolder.id).where(
+                KnowledgeFolder.kb_id == kb_id, KnowledgeFolder.workspace_id == scope.workspace_id,
+                KnowledgeFolder.parent_id == body.parent_id,
+                func.lower(KnowledgeFolder.name) == body.name.lower(),
+            ))
+            if existing:
+                raise ApplicationError("KNOWLEDGE_FOLDER_EXISTS", "同级目录已存在", 409)
+            folder = KnowledgeFolder(
+                kb_id=kb_id, workspace_id=scope.workspace_id, parent_id=body.parent_id, name=body.name,
+            )
+            session.add(folder)
+            await session.flush()
+            return self._folder_view(folder)
+
+    async def rename_folder(
+        self, scope: ResourceScope, kb_id: UUID, folder_id: UUID, name: str,
+    ) -> KnowledgeFolderView:
+        """库管理员重命名目录，保持文件归属与权限不变。"""
+        async with self.factory.begin() as session:
+            kb = await self._kb(session, scope, kb_id, lock=True)
+            self._require_controlled_folder(kb)
+            await self.require_library_action(session, scope, kb, "manage")
+            self._require_content_write(kb, controlled_draft=True)
+            folder = await self._folder(session, kb, folder_id)
+            duplicate = await session.scalar(select(KnowledgeFolder.id).where(
+                KnowledgeFolder.kb_id == kb_id, KnowledgeFolder.parent_id == folder.parent_id,
+                KnowledgeFolder.id != folder_id, func.lower(KnowledgeFolder.name) == name.lower(),
+            ))
+            if duplicate:
+                raise ApplicationError("KNOWLEDGE_FOLDER_EXISTS", "同级目录已存在", 409)
+            folder.name = name
+            folder.updated_at = datetime.now(UTC)
+            await session.flush()
+            return self._folder_view(folder)
+
+    async def delete_folder(self, scope: ResourceScope, kb_id: UUID, folder_id: UUID) -> None:
+        """仅删除空目录，禁止隐式移动或删除原件。"""
+        async with self.factory.begin() as session:
+            kb = await self._kb(session, scope, kb_id, lock=True)
+            self._require_controlled_folder(kb)
+            await self.require_library_action(session, scope, kb, "manage")
+            self._require_content_write(kb, controlled_draft=True)
+            folder = await self._folder(session, kb, folder_id)
+            child = await session.scalar(select(KnowledgeFolder.id).where(KnowledgeFolder.parent_id == folder_id))
+            file = await session.scalar(select(KnowledgeDocument.id).where(KnowledgeDocument.folder_id == folder_id))
+            draft = await session.scalar(select(KnowledgeEditDraft.id).where(KnowledgeEditDraft.folder_id == folder_id))
+            if child or file or draft:
+                raise ApplicationError("KNOWLEDGE_FOLDER_NOT_EMPTY", "目录非空，不能删除", 409)
+            await session.delete(folder)
+
+    async def move_document_folder(
+        self, scope: ResourceScope, document_id: UUID, folder_id: UUID | None,
+    ) -> KnowledgeDocumentView:
+        """同一逻辑文件所有版本一起移动，读取授权不变。"""
+        async with self.factory.begin() as session:
+            doc = await self._document(session, scope, document_id)
+            kb = await self._kb(session, scope, doc.kb_id, lock=True)
+            self._require_controlled_folder(kb)
+            await self.require_library_action(session, scope, kb, "manage")
+            self._require_content_write(kb, controlled_draft=True)
+            await self._require_document_read(session, scope, kb, doc)
+            if folder_id is not None:
+                await self._folder(session, kb, folder_id)
+            root_id = doc.version_root_id or doc.id
+            await session.execute(update(KnowledgeDocument).where(
+                KnowledgeDocument.kb_id == kb.id,
+                KnowledgeDocument.workspace_id == scope.workspace_id,
+                or_(KnowledgeDocument.id == root_id, KnowledgeDocument.version_root_id == root_id),
+            ).values(folder_id=folder_id))
+            await session.execute(update(KnowledgeEditDraft).where(
+                KnowledgeEditDraft.kb_id == kb.id,
+                KnowledgeEditDraft.workspace_id == scope.workspace_id,
+                KnowledgeEditDraft.root_document_id == root_id,
+                KnowledgeEditDraft.status != "frozen",
+            ).values(folder_id=folder_id))
+            await session.refresh(doc)
+            return self._document_view(doc)
 
     async def _kb_stats(
         self, session: AsyncSession, scope: ResourceScope, kb_ids: list[UUID]
@@ -942,6 +1099,7 @@ class KnowledgeService:
         expected_current_id: UUID | None = None,
         enforce_expected_current: bool = False,
         editor_user_ids: tuple[UUID, ...] = (),
+        folder_id: UUID | None = None,
     ) -> KnowledgeDocumentView:
         """上传后立即写文档级解析配置并触发解析。
 
@@ -998,11 +1156,15 @@ class KnowledgeService:
                     raise ApplicationError("DOCUMENT_NOT_FOUND", "文档不存在", 404)
                 await self._require_document_read(session, scope, kb, parent)
                 root_id = parent.version_root_id or parent.id
+                folder_id = parent.folder_id
                 inherited_restriction = parent.restricted
                 maximum = await session.scalar(select(func.max(KnowledgeDocument.version_number)).where(
                     KnowledgeDocument.version_root_id == root_id,
                 ))
                 version_number = (maximum or 1) + 1
+            elif folder_id is not None:
+                self._require_controlled_folder(kb)
+                await self._folder(session, kb, folder_id)
             parser_id = kb.parser_id
             parse_type = kb.parse_type
             config = ParserSettings.from_config(kb.parser_config).merged_into(kb.parser_config)
@@ -1040,6 +1202,7 @@ class KnowledgeService:
                     or previous.enforce_edit_baseline != enforce_expected_current
                     or previous.edit_baseline_id != expected_current_id
                     or previous.editor_user_ids != sorted({str(user) for user in editor_user_ids})
+                    or previous.folder_id != folder_id
                 ):
                     raise ApplicationError("DOCUMENT_UPLOAD_CONFLICT", "上传标识已用于其他文件", 409)
                 await self._require_document_read(session, scope, kb, previous)
@@ -1058,6 +1221,7 @@ class KnowledgeService:
                 doc = KnowledgeDocument(
                     restricted=inherited_restriction,
                     kb_id=kb.id,
+                    folder_id=folder_id,
                     workspace_id=scope.workspace_id,
                     uploaded_by_user_id=scope.user_id,
                     name=filename,
@@ -1907,8 +2071,10 @@ class KnowledgeService:
         if not bases:
             raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "没有可用的知识库", 403)
         chunks = await self._scoped_retrieval(
-            scope, bases, args.query, min(args.top_k, self.settings.knowledge_top_k),
-            self.settings.knowledge_similarity_threshold,
+            scope, bases, args.query,
+            min(bases[0].retrieval_top_k if controlled else args.top_k, self.settings.knowledge_top_k),
+            bases[0].retrieval_threshold if controlled else self.settings.knowledge_similarity_threshold,
+            native_threshold=bases[0].retrieval_threshold if controlled else None,
         )
         remaining = self.settings.knowledge_max_context_characters
         result: list[KnowledgeChunk] = []

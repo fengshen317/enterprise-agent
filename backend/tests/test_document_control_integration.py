@@ -25,7 +25,9 @@ pytestmark = pytest.mark.integration
 API = "/api/document-control"
 
 
-async def prepare_revisions(app: FastAPI, scope: ResourceScope) -> tuple[str, UUID, list[UUID]]:
+async def prepare_revisions(
+    app: FastAPI, scope: ResourceScope, *, name: str = "受控质量制度",
+) -> tuple[str, UUID, list[UUID]]:
     """构造三个同链、已准备好索引的物理版本，专测 PostgreSQL 中的工作流。"""
     kb_id = uuid4()
     doc_ids = [uuid4() for _ in range(3)]
@@ -33,7 +35,7 @@ async def prepare_revisions(app: FastAPI, scope: ResourceScope) -> tuple[str, UU
         slug = await session.scalar(select(Workspace.slug).where(Workspace.id == scope.workspace_id))
         assert slug
         session.add(KnowledgeBase(
-            id=kb_id, workspace_id=scope.workspace_id, owner_user_id=scope.user_id, name="受控质量制度",
+            id=kb_id, workspace_id=scope.workspace_id, owner_user_id=scope.user_id, name=name,
             status="ready", backend="native", control_kind="department", control_owner="质量部",
         ))
         await session.flush()
@@ -111,6 +113,65 @@ async def test_concurrent_release_preserves_review_audit(
         assert all(event.candidate_sha256 == "a" * 64 for event in events)
         returned_event = next(event for event in events if event.event_type == "returned")
         assert returned_event.actor_id == approver.user_id and returned_event.comment == "核对现行版本"
+
+
+async def test_failed_parsing_keeps_document_control_and_manager_log(
+    knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow],
+) -> None:
+    """原件已保存时解析失败不应阻断送审、批准和发布，普通读者不可读管理日志。"""
+    app, admin, _ = knowledge_app
+    scope: ResourceScope = app.state.test_scope
+    slug, kb_id, (document_id, _, _) = await prepare_revisions(app, scope)
+    async with app.state.database.session_factory.begin() as session:
+        await session.execute(update(KnowledgeDocument).where(KnowledgeDocument.id == document_id).values(
+            status="failed", error_code="PARSER_FAILED", active_run_id=None,
+        ))
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as reviewer:
+        reviewer_scope = await add_identity(app, reviewer, workspace=slug)
+        version = f"{API}/documents/{document_id}"
+        submitted = await admin.post(f"{version}/submit", json={"reviewer_id": str(reviewer_scope.user_id)})
+        assert submitted.status_code == 204
+        assert (await reviewer.post(f"{version}/decide", json={"decision": "approve"})).status_code == 204
+        assert (await admin.post(f"{version}/release", json={
+            "recipient_ids": [str(reviewer_scope.user_id)],
+        })).status_code == 204
+        events = (await admin.get(f"{API}/libraries/{kb_id}/events")).json()
+        assert [row["event_type"] for row in events] == ["released", "approved", "submitted"]
+        assert (await reviewer.get(f"{API}/libraries/{kb_id}/events")).status_code == 403
+    async with app.state.database.session_factory() as session:
+        released = await session.get(KnowledgeDocument, document_id)
+        assert released and released.is_current and released.status == "failed" and released.active_run_id is None
+
+
+async def test_controlled_folders_keep_versions_together_and_reject_cross_library_parent(
+    knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow],
+) -> None:
+    """目录归属持久化且不会凭目录 ID 跨库移动文件。"""
+    app, admin, _ = knowledge_app
+    scope: ResourceScope = app.state.test_scope
+    _, kb_id, (first, second, _) = await prepare_revisions(app, scope)
+    _, other_id, _ = await prepare_revisions(app, scope, name="其他受控质量制度")
+    root = (await admin.post(f"/api/knowledge-bases/{kb_id}/folders", json={
+        "name": "制度", "parent_id": None,
+    })).json()
+    child = (await admin.post(f"/api/knowledge-bases/{kb_id}/folders", json={
+        "name": "审核中", "parent_id": root["id"],
+    })).json()
+    assert {row["name"] for row in (await admin.get(f"/api/knowledge-bases/{kb_id}/folders")).json()} == {
+        "审核中", "制度",
+    }
+    assert (await admin.post(f"/api/knowledge-bases/{other_id}/folders", json={
+        "name": "越界", "parent_id": root["id"],
+    })).status_code == 404
+    moved = await admin.patch(f"/api/knowledge-documents/{first}/folder", json={"folder_id": child["id"]})
+    assert moved.status_code == 200 and moved.json()["folder_id"] == child["id"]
+    async with app.state.database.session_factory() as session:
+        versions = list(await session.scalars(select(KnowledgeDocument).where(
+            KnowledgeDocument.id.in_((first, second)),
+        )))
+        assert {doc.folder_id for doc in versions} == {UUID(child["id"])}
+    assert (await admin.delete(f"/api/knowledge-bases/{kb_id}/folders/{child['id']}")).status_code == 409
 
 
 async def test_approval_rejects_changed_candidate_digest(

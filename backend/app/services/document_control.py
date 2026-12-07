@@ -20,6 +20,7 @@ from app.models.identity import User, WorkspaceMembership
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentGrant
 from app.schemas.auth import ResourceScope
 from app.schemas.document_control import (
+    DocumentControlEventView,
     DocumentControlInbox,
     DocumentControlIssueView,
     DocumentControlMember,
@@ -218,6 +219,28 @@ class DocumentControlService:
                 revisions=revision_views, members=members, reviewers=reviewers, issues=list(issue_map.values()),
             )
 
+    async def library_events(
+        self, scope: ResourceScope, kb_id: UUID, offset: int, limit: int,
+    ) -> list[DocumentControlEventView]:
+        """只向库管理者返回真实审批与签收事件，按时间倒序分页。"""
+        async with self.factory() as session:
+            kb = await self._controlled_library(session, scope, kb_id)
+            await self.knowledge.require_library_action(session, scope, kb, "manage")
+            rows = await session.execute(
+                select(DocumentControlEvent, KnowledgeDocument.name, KnowledgeDocument.version_number,
+                       User.display_name)
+                .join(KnowledgeDocument, KnowledgeDocument.id == DocumentControlEvent.document_id)
+                .join(User, User.id == DocumentControlEvent.actor_id)
+                .where(DocumentControlEvent.workspace_id == scope.workspace_id, KnowledgeDocument.kb_id == kb_id)
+                .order_by(DocumentControlEvent.occurred_at.desc(), DocumentControlEvent.id.desc())
+                .offset(offset).limit(limit)
+            )
+            return [DocumentControlEventView(
+                id=event.id, document_id=event.document_id, document_name=name, version_number=version,
+                actor_name=actor, event_type=event.event_type, occurred_at=event.occurred_at,
+                comment=event.comment,
+            ) for event, name, version, actor in rows]
+
     async def inbox(self, scope: ResourceScope) -> DocumentControlInbox:
         """以本人会话读取当前工作空间的审核与签收任务。"""
         async with self.factory() as session:
@@ -370,8 +393,8 @@ class DocumentControlService:
                     raise self._invalid_state()
             elif revision is not None and revision.status != "returned":
                 raise self._invalid_state()
-            if doc.status != "ready" or doc.active_run_id is None:
-                raise ApplicationError("DOCUMENT_VERSION_NOT_READY", "解析完成后才能送审", 409)
+            if doc.status != "failed" and (doc.status != "ready" or doc.active_run_id is None):
+                raise ApplicationError("DOCUMENT_VERSION_NOT_READY", "原件尚未保存，暂不能送审", 409)
             await self._validate_people(session, scope, kb, doc, {reviewer_id}, reviewers=True)
             current = await self._current(session, doc)
             current_id = current.id if current is not None else None
@@ -438,8 +461,8 @@ class DocumentControlService:
                 raise self._invalid_state()
             if revision.status != "approved" or doc.published_at is not None or doc.is_current:
                 raise self._invalid_state()
-            if not doc.active_run_id or doc.status != "ready":
-                raise ApplicationError("DOCUMENT_VERSION_NOT_READY", "索引完成后才能发布", 409)
+            if doc.status != "failed" and (doc.status != "ready" or doc.active_run_id is None):
+                raise ApplicationError("DOCUMENT_VERSION_NOT_READY", "原件尚未保存，暂不能发布", 409)
             if not recipients:
                 raise ApplicationError("DOCUMENT_CONTROL_MEMBERS_INVALID", "请指定至少一位有效收件人", 422)
             await self._validate_people(session, scope, kb, doc, recipients)

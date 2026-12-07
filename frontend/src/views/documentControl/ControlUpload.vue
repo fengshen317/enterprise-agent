@@ -4,7 +4,7 @@ import { uploadDocumentVersion, uploadKnowledgeDocument, type KnowledgeDocument 
 import DocumentReadersDialog from '../knowledge/DocumentReadersDialog.vue'
 import ControlDialog from './ControlDialog.vue'
 
-const props = defineProps<{ kbId: string; parent?: KnowledgeDocument; accessUserId?: string }>()
+const props = defineProps<{ kbId: string; parent?: KnowledgeDocument; accessUserId?: string; folderId?: string | null }>()
 const emit = defineEmits<{ close: []; uploaded: [document: KnowledgeDocument] }>()
 const file = ref<File>()
 const summary = ref('')
@@ -36,7 +36,7 @@ async function upload(): Promise<void> {
     const options = { idempotencyKey: uploadId, onProgress: (fraction: number) => { progress.value = fraction } }
     const uploaded = props.parent
       ? await uploadDocumentVersion(props.parent.id, file.value, summary.value.trim(), options)
-      : await uploadKnowledgeDocument(props.kbId, file.value, readers.value, options)
+      : await uploadKnowledgeDocument(props.kbId, file.value, readers.value, options, props.folderId)
     emit('uploaded', uploaded)
   } catch (value) {
     error.value = value instanceof Error ? value.message : '文件上传失败'

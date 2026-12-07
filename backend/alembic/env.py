@@ -32,7 +32,7 @@ from app.models.document_control import (
     DocumentControlRevision,
 )
 from app.models.identity import AuthSession, LoginLimit, User, Workspace, WorkspaceMembership
-from app.models.knowledge import KnowledgeBase, KnowledgeDocument
+from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeFolder
 from app.models.knowledge_editing import KnowledgeEditCheckpoint, KnowledgeEditDraft
 from app.models.schedule import ScheduledTask
 from app.models.skill import Skill, SkillVersion
@@ -63,6 +63,7 @@ assert all(
         ScheduledTask,
         KnowledgeBase,
         KnowledgeDocument,
+        KnowledgeFolder,
         KnowledgeEditCheckpoint,
         KnowledgeEditDraft,
         DocumentControlRevision,

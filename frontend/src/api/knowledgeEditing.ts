@@ -5,6 +5,7 @@ import type { PermissionUser } from './knowledgePermissions'
 export interface KnowledgeDraft {
   id: string
   kb_id: string
+  folder_id?: string | null
   name: string
   source_document_id: string | null
   base_document_id: string | null
@@ -23,6 +24,7 @@ export interface KnowledgeDraft {
 export interface DraftInput {
   name?: string
   source_document_id?: string
+  folder_id?: string | null
   change_summary?: string
 }
 
@@ -79,9 +81,10 @@ export async function createKnowledgeDraft(kbId: string, input: DraftInput): Pro
   return parseDraft(await requestJson(libraryDraftPath(kbId), json('POST', input), 30_000))
 }
 
-export async function uploadKnowledgeDraft(kbId: string, file: File): Promise<KnowledgeDraft> {
+export async function uploadKnowledgeDraft(kbId: string, file: File, folderId?: string | null): Promise<KnowledgeDraft> {
   const form = new FormData()
   form.set('file', file)
+  if (folderId) form.set('folder_id', folderId)
   return parseDraft(await requestForm(`${libraryDraftPath(kbId)}/upload`, form))
 }
 

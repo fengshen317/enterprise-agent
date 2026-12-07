@@ -18,6 +18,10 @@ vi.mock('../../api/knowledge', async importOriginal => ({
   ...await importOriginal<typeof knowledge>(),
   getKnowledgeBase: vi.fn(),
   getKnowledgeDocument: vi.fn(),
+  listKnowledgeFolders: vi.fn(),
+  listAllKnowledgeBases: vi.fn(),
+  createKnowledgeFolder: vi.fn(),
+  moveKnowledgeDocument: vi.fn(),
   listDocumentVersions: vi.fn(),
   listKnowledgeDocuments: vi.fn(),
   parseKnowledgeDocument: vi.fn(),
@@ -79,7 +83,49 @@ beforeEach(() => {
   vi.mocked(knowledge.getKnowledgeDocument).mockImplementation(async id => id === 'v3' ? draft : published)
   vi.mocked(knowledge.listDocumentVersions).mockResolvedValue([draft, published])
   vi.mocked(knowledge.listKnowledgeDocuments).mockResolvedValue([published])
+  vi.mocked(knowledge.listKnowledgeFolders).mockResolvedValue([])
+  vi.mocked(knowledge.listAllKnowledgeBases).mockResolvedValue([library])
   vi.mocked(listKnowledgeDrafts).mockResolvedValue({ items: [], editor_available: true })
+})
+
+it('真实目录归档的文件仅在所属目录显示，并在当前目录创建子目录', async () => {
+  const folder: knowledge.KnowledgeFolder = {
+    id: 'f1', kb_id: 'quality', parent_id: null, name: '制度', created_at: timestamp, updated_at: timestamp,
+  }
+  vi.mocked(knowledge.listKnowledgeFolders).mockResolvedValue([folder])
+  vi.mocked(knowledge.listKnowledgeDocuments).mockResolvedValue([{ ...published, folder_id: folder.id }])
+  vi.mocked(knowledge.createKnowledgeFolder).mockResolvedValue({
+    ...folder, id: 'f2', parent_id: folder.id, name: '质量记录',
+  })
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    expect(view.find('tbody').exists()).toBe(false)
+    await view.findAll('.document-control__folder-list button').find(button => button.text().includes('制度'))!.trigger('click')
+    expect(view.get('tbody').text()).toContain(published.name)
+    await view.get('input[aria-label="目录名称"]').setValue('质量记录')
+    await view.get('.document-control__folder-form').trigger('submit')
+    await flushPromises()
+    expect(knowledge.createKnowledgeFolder).toHaveBeenCalledExactlyOnceWith('quality', '质量记录', 'f1')
+    expect(view.text()).toContain('质量记录')
+  } finally {
+    view.unmount()
+  }
+})
+
+it('原件已保存但解析失败的草稿仍可送审', async () => {
+  vi.mocked(knowledge.getKnowledgeDocument).mockResolvedValue({
+    ...draft, status: 'failed', error_code: 'PARSER_FAILED', original_available: true,
+  })
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text().startsWith('待处理版本'))!.trigger('click')
+    expect(view.get('tbody tr').text()).toContain('解析失败')
+    expect(view.findAll('tbody button').some(button => button.text() === '提交审批')).toBe(true)
+  } finally {
+    view.unmount()
+  }
 })
 
 it('库管理员独立启用在线编辑后刷新入口，无需改写成员授权', async () => {
@@ -240,7 +286,7 @@ it('上传可指定读者，库管理员可从受限文件行调整读取名单'
     await upload.get('form').trigger('submit')
     await flushPromises()
     expect(knowledge.uploadKnowledgeDocument).toHaveBeenCalledExactlyOnceWith('quality', file, ['admin', 'reader'],
-      expect.objectContaining({ idempotencyKey: expect.any(String) }))
+      expect.objectContaining({ idempotencyKey: expect.any(String) }), null)
 
     await view.findAll('button').find(button => button.text() === '现行文件')!.trigger('click')
     await view.findAll('tbody button').find(button => button.text() === '读取权限')!.trigger('click')

@@ -88,9 +88,11 @@ const reviewers = computed(() => (props.workflow?.reviewers ?? members.value).fi
   member.user_id !== props.actorId && !revision.value?.ineligible_reviewer_ids?.includes(member.user_id)))
 const filteredMembers = computed(() => members.value.filter(item => item.display_name.toLowerCase().includes(recipientSearch.value.trim().toLowerCase())))
 const canSubmit = computed(() => (revision.value?.can_submit ?? props.canContribute ?? props.canManage)
+  && selected.value?.original_available !== false
   && canSubmitControlRevision(selected.value?.status, activeStatus.value, revision.value?.can_reassign))
 const canCompare = computed(() => !!comparisonTarget.value && !!baseline.value && comparisonTarget.value.id !== baseline.value)
-const canReview = computed(() => props.review && selected.value?.id === props.review.document_id && selected.value.status === 'ready')
+const canReview = computed(() => props.review && selected.value?.id === props.review.document_id
+  && selected.value.original_available !== false && ['ready', 'failed'].includes(selected.value.status))
 const canRevise = computed(() => (props.canContribute ?? props.canManage) && (selected.value?.is_current || ['draft', 'returned'].includes(activeStatus.value)))
 const canEdit = computed(() => props.editorAvailable && (props.canContribute ?? props.canManage) && !props.review && !props.receipt
   && selected.value?.original_available !== false && /\.(docx|xlsx)$/i.test(selected.value?.name ?? '')

@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { retrievalTest, type KnowledgeBase, type KnowledgeDocument, type RetrievalTestResult } from '../../api/knowledge'
+import { computed, ref, watch } from 'vue'
+import { retrievalTest, saveKnowledgeRetrievalSettings, type KnowledgeBase, type KnowledgeDocument, type RetrievalTestResult } from '../../api/knowledge'
 import { knowledgeLocation } from '../../utils/knowledgeLocation'
 
 const props = defineProps<{ kb: KnowledgeBase; currentDocuments: KnowledgeDocument[] }>()
 const emit = defineEmits<{ open: [id: string, page?: number] }>()
 const query = ref('')
-const topK = ref(5)
-const threshold = ref(0.2)
+const topK = ref(props.kb.retrieval_top_k ?? 5)
+const threshold = ref(props.kb.retrieval_threshold ?? 0.2)
+const saving = ref(false)
+const saved = ref(false)
 const result = ref<RetrievalTestResult>()
 const loading = ref(false)
 const error = ref('')
@@ -17,6 +19,25 @@ const matches = computed(() => result.value?.chunks.map(item => ({
   version: item.version_number ?? versions.value.get(item.document_id),
   location: knowledgeLocation(item.positions),
 })) ?? [])
+watch(() => props.kb.id, () => {
+  topK.value = props.kb.retrieval_top_k ?? 5
+  threshold.value = props.kb.retrieval_threshold ?? 0.2
+})
+
+async function saveDefaults(): Promise<void> {
+  if (saving.value || topK.value < 1 || topK.value > 50 || threshold.value < 0 || threshold.value > 1) return
+  saving.value = true
+  saved.value = false
+  error.value = ''
+  try {
+    await saveKnowledgeRetrievalSettings(props.kb.id, topK.value, threshold.value)
+    saved.value = true
+  } catch (value) {
+    error.value = value instanceof Error ? value.message : '无法保存检索设置'
+  } finally {
+    saving.value = false
+  }
+}
 
 async function search(): Promise<void> {
   const question = query.value.trim()
@@ -96,7 +117,21 @@ async function search(): Promise<void> {
         >
           {{ loading ? '检索中…' : '开始检索' }}
         </button>
+        <button
+          type="button"
+          :disabled="saving || loading"
+          @click="saveDefaults"
+        >
+          {{ saving ? '保存中…' : '保存为本库默认值' }}
+        </button>
       </div>
+      <p
+        v-if="saved"
+        class="document-control__notice"
+        role="status"
+      >
+        本库检索默认值已保存，后续单库问答也使用这些参数。
+      </p>
     </form>
     <p
       v-if="error"

@@ -20,15 +20,20 @@ from app.schemas.knowledge import (
     KnowledgeBaseInput,
     KnowledgeBaseView,
     KnowledgeChunkPage,
+    KnowledgeDocumentFolder,
     KnowledgeDocumentPage,
     KnowledgeDocumentVersionView,
     KnowledgeDocumentView,
+    KnowledgeFolderInput,
+    KnowledgeFolderRename,
+    KnowledgeFolderView,
     KnowledgeLibraryPermissions,
     KnowledgeLibraryPermissionsView,
     KnowledgeOnlineEditing,
     KnowledgePermissionGroupInput,
     KnowledgePermissionGroupView,
     KnowledgePermissionSubjects,
+    KnowledgeRetrievalSettings,
     KnowledgeVersionActivation,
     KnowledgeVersionDiff,
     RetrievalTestInput,
@@ -175,6 +180,35 @@ async def get_knowledge_base(kb_id: UUID, request: Request, scope: ScopeDependen
     return await service(request).get(scope, kb_id)
 
 
+@router.get("/knowledge-bases/{kb_id}/folders", response_model=list[KnowledgeFolderView])
+async def list_folders(kb_id: UUID, request: Request, scope: ScopeDependency) -> list[KnowledgeFolderView]:
+    """列出当前库可见的目录结构。"""
+    return await service(request).list_folders(scope, kb_id)
+
+
+@router.post("/knowledge-bases/{kb_id}/folders", response_model=KnowledgeFolderView, status_code=201)
+async def create_folder(
+    kb_id: UUID, body: KnowledgeFolderInput, request: Request, scope: ScopeDependency,
+) -> KnowledgeFolderView:
+    """在受控库内创建目录。"""
+    return await service(request).create_folder(scope, kb_id, body)
+
+
+@router.patch("/knowledge-bases/{kb_id}/folders/{folder_id}", response_model=KnowledgeFolderView)
+async def rename_folder(
+    kb_id: UUID, folder_id: UUID, body: KnowledgeFolderRename, request: Request, scope: ScopeDependency,
+) -> KnowledgeFolderView:
+    """重命名目录。"""
+    return await service(request).rename_folder(scope, kb_id, folder_id, body.name)
+
+
+@router.delete("/knowledge-bases/{kb_id}/folders/{folder_id}", status_code=204)
+async def delete_folder(kb_id: UUID, folder_id: UUID, request: Request, scope: ScopeDependency) -> Response:
+    """删除空目录。"""
+    await service(request).delete_folder(scope, kb_id, folder_id)
+    return Response(status_code=204)
+
+
 @router.post("/knowledge-bases/{kb_id}", response_model=KnowledgeBaseView)
 async def update_knowledge_base(
     kb_id: UUID, body: KnowledgeBaseInput, request: Request, scope: ScopeDependency
@@ -191,6 +225,14 @@ async def update_knowledge_base(
         更新后的知识库。
     """
     return await service(request).update(scope, kb_id, body)
+
+
+@router.patch("/knowledge-bases/{kb_id}/retrieval-settings", response_model=KnowledgeBaseView)
+async def update_retrieval_settings(
+    kb_id: UUID, body: KnowledgeRetrievalSettings, request: Request, scope: ScopeDependency,
+) -> KnowledgeBaseView:
+    """管理者保存单库检索默认值。"""
+    return await service(request).set_retrieval_settings(scope, kb_id, body)
 
 
 @router.post("/knowledge-bases/{kb_id}/delete", status_code=204)
@@ -230,6 +272,7 @@ async def upload_document(
     scope: ScopeDependency,
     file: Annotated[UploadFile, File(description="待上传文档")],
     readers: Annotated[str | None, Form(max_length=4000)] = None,
+    folder_id: Annotated[UUID | None, Form()] = None,
     idempotency_key: Annotated[str | None, Header(max_length=100)] = None,
 ) -> KnowledgeDocumentView:
     """上传文件，随后写入解析配置并触发解析。
@@ -260,6 +303,7 @@ async def upload_document(
         content,
         file.content_type or "application/octet-stream",
         access,
+        folder_id=folder_id,
         idempotency_key=idempotency_key,
     )
 
@@ -331,6 +375,14 @@ async def get_document(document_id: UUID, request: Request, scope: ScopeDependen
         文档公开视图。
     """
     return await service(request).get_document(scope, document_id)
+
+
+@router.patch("/knowledge-documents/{document_id}/folder", response_model=KnowledgeDocumentView)
+async def move_document_folder(
+    document_id: UUID, body: KnowledgeDocumentFolder, request: Request, scope: ScopeDependency,
+) -> KnowledgeDocumentView:
+    """把同一文件的全部版本移动到一个目录。"""
+    return await service(request).move_document_folder(scope, document_id, body.folder_id)
 
 
 @router.head("/knowledge-documents/{document_id}/file")

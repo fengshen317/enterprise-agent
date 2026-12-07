@@ -67,7 +67,8 @@ class KnowledgeEditingService:
     def _view(draft: KnowledgeEditDraft, eligible: list[DraftMember] | None = None) -> DraftView:
         """仅返回公开状态和已持久化的保存时间。"""
         return DraftView(
-            id=draft.id, kb_id=draft.kb_id, name=draft.name, status=draft.status, epoch=draft.epoch,
+            id=draft.id, kb_id=draft.kb_id, folder_id=draft.folder_id,
+            name=draft.name, status=draft.status, epoch=draft.epoch,
             source_document_id=draft.source_document_id, root_document_id=draft.root_document_id,
             base_document_id=draft.base_document_id, document_id=draft.document_id, saved_at=draft.saved_at,
             updated_at=draft.updated_at, owner_user_id=draft.owner_user_id, error=draft.error,
@@ -205,6 +206,7 @@ class KnowledgeEditingService:
             kb = await self._control_library(session, scope, kb_id, lock=True)
             self._require_editing_enabled(kb)
             source_id = body.source_document_id
+            folder_id = body.folder_id
             root: UUID | None = None
             current: KnowledgeDocument | None = None
             name = (body.name or "").strip()
@@ -216,6 +218,9 @@ class KnowledgeEditingService:
                 if source.kb_id != kb.id:
                     raise self._not_found()
                 await self.knowledge._require_document_read(session, scope, kb, source)
+                if folder_id is not None and folder_id != source.folder_id:
+                    raise ApplicationError("KNOWLEDGE_FOLDER_CONFLICT", "修订版须沿用原文件目录", 422)
+                folder_id = source.folder_id
                 source_type = OfficeFileType.detect(source.name)
                 if source_type is None:
                     raise ApplicationError("KNOWLEDGE_EDITOR_FORMAT", "当前支持在线编辑 DOCX 和 XLSX", 422)
@@ -235,6 +240,8 @@ class KnowledgeEditingService:
                 content = await self._read_object(source.object_key, source.sha256)
                 name = name or source.name
             else:
+                if folder_id is not None:
+                    await self.knowledge._folder(session, kb, folder_id)
                 file_type = file_type or OfficeFileType.DOCX
                 content = file_type.blank() if upload is None else upload
             filename = PurePosixPath(name.replace("\\", "/")).name
@@ -245,7 +252,8 @@ class KnowledgeEditingService:
             filename = f"{stem[:250 - len(suffix)]}{suffix}"
             now = datetime.now(UTC)
             draft = KnowledgeEditDraft(
-                id=uuid4(), workspace_id=scope.workspace_id, kb_id=kb.id, owner_user_id=scope.user_id,
+                id=uuid4(), workspace_id=scope.workspace_id, kb_id=kb.id, folder_id=folder_id,
+                owner_user_id=scope.user_id,
                 base_document_id=current.id if current is not None else None, source_document_id=source_id,
                 root_document_id=root, name=filename,
                 status="editing", epoch=1, collaborator_ids=[], participant_ids=[], epoch_participant_ids=[],
@@ -646,6 +654,7 @@ class KnowledgeEditingService:
                 change_summary=draft.change_summary, idempotency_key=str(draft.id),
                 enforce_expected_current=True, expected_current_id=draft.base_document_id,
                 editor_user_ids=tuple(UUID(user_id) for user_id in draft.participant_ids),
+                folder_id=draft.folder_id,
             )
         except ApplicationError as exc:
             async with self.factory.begin() as session:

@@ -42,6 +42,8 @@ class KnowledgeBase(Base):
         ),
         CheckConstraint("length(trim(name)) > 0", name="name_nonempty"),
         CheckConstraint("config_version > 0", name="config_version_positive"),
+        CheckConstraint("retrieval_top_k BETWEEN 1 AND 50", name="retrieval_top_k"),
+        CheckConstraint("retrieval_threshold BETWEEN 0 AND 1", name="retrieval_threshold"),
         CheckConstraint(
             "(control_kind IS NULL AND control_owner = '') OR "
             "(control_kind IS NOT NULL AND control_kind IN ('department', 'project') AND backend = 'native' "
@@ -96,6 +98,8 @@ class KnowledgeBase(Base):
     parser_id: Mapped[str] = mapped_column(String(64), default="general", server_default="general")
     parse_type: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     parser_config: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    retrieval_top_k: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
+    retrieval_threshold: Mapped[float] = mapped_column(Float, default=0.2, server_default="0.2")
     config_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     error_code: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -203,6 +207,11 @@ class KnowledgeDocument(Base):
             name="fk_knowledge_documents_kb_workspace",
             ondelete="CASCADE",
         ),
+        ForeignKeyConstraint(
+            ["folder_id", "kb_id", "workspace_id"],
+            ["knowledge_folders.id", "knowledge_folders.kb_id", "knowledge_folders.workspace_id"],
+            name="fk_knowledge_documents_folder_scope", ondelete="RESTRICT",
+        ),
         UniqueConstraint("id", "workspace_id", name="uq_knowledge_documents_id_workspace"),
         ForeignKeyConstraint(
             ["version_root_id", "workspace_id"], ["knowledge_documents.id", "knowledge_documents.workspace_id"],
@@ -215,10 +224,12 @@ class KnowledgeDocument(Base):
         ),
         Index("ix_knowledge_documents_restricted_kb", "kb_id", postgresql_where=text("restricted")),
         Index("ix_knowledge_documents_kb_created", "kb_id", "created_at", "id"),
+        Index("ix_knowledge_documents_kb_folder", "kb_id", "folder_id"),
         Index("ix_knowledge_documents_workspace_status", "workspace_id", "status", "updated_at"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     kb_id: Mapped[UUID] = mapped_column()
+    folder_id: Mapped[UUID | None] = mapped_column()
     workspace_id: Mapped[UUID] = mapped_column()
     # 独立索引进程也会更新文档，声明外键时确保上传者表已注册。
     uploaded_by_user_id: Mapped[UUID] = mapped_column(ForeignKey(User.__table__.c.id))
@@ -255,6 +266,37 @@ class KnowledgeDocument(Base):
     parse_config_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     token_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class KnowledgeFolder(Base):
+    """库内目录只负责组织文件，不改变库和文件的读取权限。"""
+
+    __tablename__ = "knowledge_folders"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["kb_id", "workspace_id"], ["knowledge_bases.id", "knowledge_bases.workspace_id"],
+            name="fk_knowledge_folders_library", ondelete="CASCADE",
+        ),
+        UniqueConstraint("id", "kb_id", "workspace_id", name="uq_knowledge_folders_scope"),
+        ForeignKeyConstraint(
+            ["parent_id", "kb_id", "workspace_id"],
+            ["knowledge_folders.id", "knowledge_folders.kb_id", "knowledge_folders.workspace_id"],
+            name="fk_knowledge_folders_parent", ondelete="RESTRICT",
+        ),
+        CheckConstraint("length(trim(name)) > 0", name="name_nonempty"),
+        Index(
+            "uq_knowledge_folders_sibling", "kb_id", text("coalesce(parent_id::text, '')"), text("lower(name)"),
+            unique=True,
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    kb_id: Mapped[UUID] = mapped_column()
+    workspace_id: Mapped[UUID] = mapped_column()
+    parent_id: Mapped[UUID | None] = mapped_column()
+    name: Mapped[str] = mapped_column(String(100))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

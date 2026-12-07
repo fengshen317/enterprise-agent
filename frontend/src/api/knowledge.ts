@@ -39,6 +39,8 @@ export interface KnowledgeBase {
   parser_id: string
   embedding_model: string
   embedding_revision?: string
+  retrieval_top_k?: number
+  retrieval_threshold?: number
   document_count: number
   chunk_count: number
   created_at: string
@@ -60,6 +62,7 @@ export interface KnowledgeBaseInput {
 export interface KnowledgeDocument {
   id: string
   kb_id: string
+  folder_id?: string | null
   restricted?: boolean
   version_number?: number | null
   version_root_id?: string | null
@@ -80,6 +83,14 @@ export interface KnowledgeDocument {
   error_message: string | null
   chunk_count: number
   token_count: number
+  created_at: string
+  updated_at: string
+}
+export interface KnowledgeFolder {
+  id: string
+  kb_id: string
+  parent_id: string | null
+  name: string
   created_at: string
   updated_at: string
 }
@@ -309,12 +320,58 @@ function documentUploadOptions(options?: DocumentUploadOptions): Parameters<type
 }
 
 export async function uploadKnowledgeDocument(
-  kbId: string, file: File, readers?: string[], options?: DocumentUploadOptions,
+  kbId: string, file: File, readers?: string[], options?: DocumentUploadOptions, folderId?: string | null,
 ): Promise<KnowledgeDocument> {
   const form = new FormData()
   form.append('file', file)
   if (readers) form.append('readers', JSON.stringify({ user_ids: readers }))
+  if (folderId) form.append('folder_id', folderId)
   return parseDocument(await requestForm('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/documents', form, documentUploadOptions(options)))
+}
+
+function parseFolder(value: unknown): KnowledgeFolder {
+  if (!record(value) || typeof value.id !== 'string' || typeof value.kb_id !== 'string'
+    || !nullableString(value.parent_id) || typeof value.name !== 'string'
+    || typeof value.created_at !== 'string' || typeof value.updated_at !== 'string') return invalid()
+  return value as unknown as KnowledgeFolder
+}
+
+export async function listKnowledgeFolders(kbId: string): Promise<KnowledgeFolder[]> {
+  const data = await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/folders')
+  if (!Array.isArray(data)) return invalid()
+  return data.map(parseFolder)
+}
+
+export async function createKnowledgeFolder(kbId: string, name: string, parentId: string | null): Promise<KnowledgeFolder> {
+  return parseFolder(await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/folders', {
+    method: 'POST', body: JSON.stringify({ name, parent_id: parentId }),
+  }))
+}
+
+export async function renameKnowledgeFolder(kbId: string, folderId: string, name: string): Promise<KnowledgeFolder> {
+  return parseFolder(await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/folders/' + encodeURIComponent(folderId), {
+    method: 'PATCH', body: JSON.stringify({ name }),
+  }))
+}
+
+export async function deleteKnowledgeFolder(kbId: string, folderId: string): Promise<void> {
+  await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/folders/' + encodeURIComponent(folderId), {
+    method: 'DELETE',
+  })
+}
+
+export async function moveKnowledgeDocument(id: string, folderId: string | null): Promise<KnowledgeDocument> {
+  return parseDocument(await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/folder', {
+    method: 'PATCH', body: JSON.stringify({ folder_id: folderId }),
+  }))
+}
+
+export async function saveKnowledgeRetrievalSettings(
+  kbId: string, topK: number, threshold: number,
+): Promise<KnowledgeBase> {
+  return parseBase(await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/retrieval-settings', {
+    method: 'PATCH', body: JSON.stringify({ top_k: topK, threshold }),
+  }))
 }
 
 export async function listDocumentVersions(id: string): Promise<KnowledgeDocument[]> {

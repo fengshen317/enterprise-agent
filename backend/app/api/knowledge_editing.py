@@ -46,6 +46,7 @@ async def create_draft(kb_id: UUID, body: DraftInput, request: Request, scope: S
 async def upload_draft(
     kb_id: UUID, request: Request, scope: ScopeDependency, file: Annotated[UploadFile, File()],
     change_summary: Annotated[str, Form(max_length=1000)] = "",
+    folder_id: Annotated[UUID | None, Form()] = None,
 ) -> DraftView:
     """把上传的 DOCX 或 XLSX 作为新文档工作稿。"""
     editing = service(request)
@@ -57,7 +58,7 @@ async def upload_draft(
         if len(filename) > 250:
             filename = filename[:245] + filename[-5:]
         return await editing.create(
-            scope, kb_id, DraftInput(name=filename, change_summary=change_summary),
+            scope, kb_id, DraftInput(name=filename, change_summary=change_summary, folder_id=folder_id),
             upload=content,
         )
     finally:

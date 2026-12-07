@@ -2,8 +2,8 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { ApiError } from '../../api/client'
-import { canSubmitControlRevision, getLibraryWorkflow, revisionLabels, submitControlledVersion, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
-import { getKnowledgeBase, getKnowledgeDocument, listKnowledgeDocuments, type KnowledgeBase, type KnowledgeDocument } from '../../api/knowledge'
+import { canSubmitControlRevision, getLibraryWorkflow, listControlEvents, revisionLabels, submitControlledVersion, type ControlEvent, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
+import { createKnowledgeFolder, deleteKnowledgeFolder, getKnowledgeBase, getKnowledgeDocument, listAllKnowledgeBases, listKnowledgeDocuments, listKnowledgeFolders, moveKnowledgeDocument, renameKnowledgeFolder, type KnowledgeBase, type KnowledgeDocument, type KnowledgeFolder } from '../../api/knowledge'
 import { createKnowledgeDraft, listKnowledgeDrafts, uploadKnowledgeDraft, type KnowledgeDraft } from '../../api/knowledgeEditing'
 import type { LibraryCapability } from '../../api/knowledgePermissions'
 import { useAuthStore } from '../../stores/auth'
@@ -23,10 +23,20 @@ const props = defineProps<{ kbId: string }>()
 const auth = useAuthStore()
 const kb = ref<KnowledgeBase>()
 const documents = ref<KnowledgeDocument[]>([])
+const libraries = ref<KnowledgeBase[]>([])
+const folders = ref<KnowledgeFolder[]>([])
+const selectedFolder = ref<string | null>(null)
+const folderName = ref('')
+const folderBusy = ref(false)
+const folderError = ref('')
 const working = ref<KnowledgeDocument[]>([])
 const workflow = ref<LibraryWorkflow>()
 const query = ref('')
-const workflowTab = ref<'current' | 'working' | 'issues' | 'retrieval'>('current')
+const workflowTab = ref<'current' | 'working' | 'issues' | 'retrieval' | 'parsing' | 'access' | 'logs'>('current')
+const events = ref<ControlEvent[]>([])
+const eventsOffset = ref(0)
+const eventsBusy = ref(false)
+const eventsError = ref('')
 const loading = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -60,8 +70,29 @@ const pendingDocuments = computed(() => working.value.filter(item => {
 const filtered = computed(() => {
   const search = query.value.trim().toLowerCase()
   const rows = workflowTab.value === 'working' ? pendingDocuments.value : documents.value
-  return rows.filter(item => item.name.toLowerCase().includes(search))
+  return rows.filter(item => item.folder_id === selectedFolder.value || (!item.folder_id && selectedFolder.value === null))
+    .filter(item => item.name.toLowerCase().includes(search))
 })
+const selectedFolderName = computed(() => folders.value.find(item => item.id === selectedFolder.value)?.name ?? '根目录')
+const visibleFolders = computed(() => {
+  const result: { folder: KnowledgeFolder; depth: number }[] = []
+  const visit = (parentId: string | null, depth: number): void => {
+    folders.value.filter(item => item.parent_id === parentId).forEach(folder => {
+      result.push({ folder, depth })
+      visit(folder.id, depth + 1)
+    })
+  }
+  visit(null, 0)
+  return result
+})
+const childFolders = computed(() => folders.value.filter(item => item.parent_id === selectedFolder.value))
+const visibleDrafts = computed(() => drafts.value.filter(item => (item.folder_id ?? null) === selectedFolder.value
+  && item.name.toLowerCase().includes(query.value.trim().toLowerCase())))
+const failedDocuments = computed(() => [...documents.value, ...working.value].filter(item => item.status === 'failed'))
+const eventLabels: Record<string, string> = {
+  submitted: '提交审批', approved: '批准', returned: '退回', released: '发布',
+  replaced: '替版', acknowledged: '签收',
+}
 const reviewTarget = computed(() => pendingDocuments.value.find(file => file.id === reviewDocumentId.value && canSubmitReview(file)))
 const reassignReview = computed(() => revisions.value.get(reviewDocumentId.value ?? '')?.can_reassign === true)
 const canContribute = computed(() => hasCapability('contribute'))
@@ -98,20 +129,28 @@ async function load(quiet = false): Promise<void> {
     kb.value = library
     if ((workflowTab.value === 'working' && !canSeeWorking.value)
       || (workflowTab.value === 'issues' && !canPublish.value)
-      || (workflowTab.value === 'retrieval' && !canManage.value)) switchTab('current')
+      || (['retrieval', 'parsing', 'access', 'logs'].includes(workflowTab.value) && !canManage.value)) switchTab('current')
     // 正式库能力由服务端返回，避免在仅有旧版权限字段时请求新的编辑端点。
     const draftsRequest = library.capabilities?.includes('contribute')
       ? listKnowledgeDrafts(props.kbId).then(data => ({ data, error: '' })).catch((value: unknown) => ({
         data: undefined,
         error: value instanceof Error ? value.message : '暂时无法读取在线工作稿。',
       })) : Promise.resolve({ data: undefined, error: '' })
-    const [docs, flow, draftResult] = await Promise.all([
+    const folderRequest = listKnowledgeFolders(props.kbId)
+      .then(data => ({ data, error: '' }))
+      .catch((value: unknown) => ({ data: [] as KnowledgeFolder[], error: value instanceof Error ? value.message : '目录暂时不可用' }))
+    const libraryRequest = listAllKnowledgeBases().catch(() => [] as KnowledgeBase[])
+    const [docs, flow, draftResult, folderResult, libraryRows] = await Promise.all([
       listKnowledgeDocuments(props.kbId), getLibraryWorkflow(props.kbId),
-      draftsRequest,
+      draftsRequest, folderRequest, libraryRequest,
     ])
     if (!current()) return
     workflow.value = flow
     documents.value = docs
+    folders.value = folderResult.data
+    folderError.value = folderResult.error
+    libraries.value = libraryRows.filter(item => item.control_kind)
+    if (selectedFolder.value && !folderResult.data.some(item => item.id === selectedFolder.value)) selectedFolder.value = null
     drafts.value = draftResult.data?.items ?? []
     editorAvailable.value = draftResult.data?.editor_available ?? false
     draftError.value = draftResult.error
@@ -156,9 +195,85 @@ async function load(quiet = false): Promise<void> {
   }
 }
 
+async function createFolder(): Promise<void> {
+  const name = folderName.value.trim()
+  if (!name || folderBusy.value) return
+  folderBusy.value = true
+  folderError.value = ''
+  try {
+    const created = await createKnowledgeFolder(props.kbId, name, selectedFolder.value)
+    folders.value = [...folders.value, created]
+    folderName.value = ''
+    selectedFolder.value = created.id
+  } catch (value) {
+    folderError.value = value instanceof Error ? value.message : '无法新建目录'
+  } finally {
+    folderBusy.value = false
+  }
+}
+
+async function renameSelectedFolder(): Promise<void> {
+  if (!selectedFolder.value || !folderName.value.trim() || folderBusy.value) return
+  folderBusy.value = true
+  folderError.value = ''
+  try {
+    const changed = await renameKnowledgeFolder(props.kbId, selectedFolder.value, folderName.value.trim())
+    folders.value = folders.value.map(item => item.id === changed.id ? changed : item)
+    folderName.value = ''
+  } catch (value) {
+    folderError.value = value instanceof Error ? value.message : '无法重命名目录'
+  } finally {
+    folderBusy.value = false
+  }
+}
+
+async function deleteSelectedFolder(): Promise<void> {
+  if (!selectedFolder.value || folderBusy.value) return
+  folderBusy.value = true
+  folderError.value = ''
+  try {
+    const folderId = selectedFolder.value
+    await deleteKnowledgeFolder(props.kbId, folderId)
+    selectedFolder.value = folders.value.find(item => item.id === folderId)?.parent_id ?? null
+    folders.value = folders.value.filter(item => item.id !== folderId)
+  } catch (value) {
+    folderError.value = value instanceof Error ? value.message : '无法删除目录'
+  } finally {
+    folderBusy.value = false
+  }
+}
+
+async function moveFile(file: KnowledgeDocument, event: Event): Promise<void> {
+  const target = (event.target as HTMLSelectElement).value || null
+  folderError.value = ''
+  try {
+    await moveKnowledgeDocument(file.id, target)
+    await load(true)
+  } catch (value) {
+    folderError.value = value instanceof Error ? value.message : '无法移动文件'
+    ;(event.target as HTMLSelectElement).value = file.folder_id ?? ''
+  }
+}
+
 function switchTab(tab: typeof workflowTab.value): void {
   workflowTab.value = tab
   query.value = ''
+  if (tab === 'logs' && !events.value.length) void loadEvents(0)
+}
+
+async function loadEvents(offset: number): Promise<void> {
+  if (eventsBusy.value || !canManage.value) return
+  eventsBusy.value = true
+  eventsError.value = ''
+  try {
+    const rows = await listControlEvents(props.kbId, offset)
+    events.value = offset === 0 ? rows : [...events.value, ...rows]
+    eventsOffset.value = offset + rows.length
+  } catch (value) {
+    eventsError.value = value instanceof Error ? value.message : '无法读取操作日志'
+  } finally {
+    eventsBusy.value = false
+  }
 }
 
 function uploaded(document: KnowledgeDocument): void {
@@ -180,7 +295,7 @@ function openVersion(id: string, page?: number): void {
 
 function canSubmitReview(file: KnowledgeDocument): boolean {
   const revision = revisions.value.get(file.id)
-  return (revision?.can_submit ?? canContribute.value)
+  return file.original_available !== false && (revision?.can_submit ?? canContribute.value)
     && canSubmitControlRevision(file.status, revision?.status, revision?.can_reassign)
 }
 
@@ -234,9 +349,9 @@ async function startDraft(source?: KnowledgeDocument): Promise<void> {
   draftBusy.value = true
   try {
     const result = !source && draftFile.value
-      ? await uploadKnowledgeDraft(props.kbId, draftFile.value)
+      ? await uploadKnowledgeDraft(props.kbId, draftFile.value, selectedFolder.value)
       : await createKnowledgeDraft(props.kbId, source ? { source_document_id: source.id }
-        : { name: `${name.replace(/\.(docx|xlsx)$/i, '')}.${draftFormat.value}` })
+        : { name: `${name.replace(/\.(docx|xlsx)$/i, '')}.${draftFormat.value}`, folder_id: selectedFolder.value })
     if (!alive) return
     selection.value = undefined
     draftForm.value = false
@@ -340,6 +455,95 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     >
       知识库状态为{{ statusLabel(kb.status) }}。
     </p>
+    <section
+      class="document-control__explorer"
+      aria-label="文件库和目录"
+    >
+      <nav
+        class="document-control__explorer-libraries"
+        aria-label="受控文件库"
+      >
+        <h2>受控文件库</h2>
+        <RouterLink
+          v-for="library in libraries"
+          :key="library.id"
+          :to="{ name: 'controlled-library', params: { kbId: library.id } }"
+          :aria-current="library.id === kbId ? 'page' : undefined"
+        >{{ library.name }} <small>{{ library.control_kind === 'project' ? '项目' : '部门' }}</small></RouterLink>
+      </nav>
+      <div class="document-control__explorer-folders">
+        <h2>文件目录</h2>
+        <div
+          class="document-control__folder-list"
+          role="group"
+          aria-label="目录树"
+        >
+          <button
+            type="button"
+            :aria-pressed="selectedFolder === null"
+            @click="selectedFolder = null"
+          >
+            全部根目录
+          </button>
+          <button
+            v-for="entry in visibleFolders"
+            :key="entry.folder.id"
+            type="button"
+            :aria-pressed="selectedFolder === entry.folder.id"
+            :style="{ paddingLeft: `${12 + entry.depth * 20}px` }"
+            @click="selectedFolder = entry.folder.id"
+          >
+            📁 {{ entry.folder.name }}
+          </button>
+        </div>
+        <form
+          v-if="canContribute"
+          class="document-control__folder-form"
+          @submit.prevent="createFolder"
+        >
+          <input
+            v-model="folderName"
+            aria-label="目录名称"
+            placeholder="新目录名称"
+            maxlength="100"
+            :disabled="folderBusy"
+          />
+          <button
+            type="submit"
+            :disabled="folderBusy || !folderName.trim()"
+          >
+            在此新建
+          </button>
+          <button
+            v-if="canManage && selectedFolder && folderName.trim()"
+            type="button"
+            :disabled="folderBusy"
+            @click="renameSelectedFolder"
+          >
+            重命名
+          </button>
+          <button
+            v-if="canManage && selectedFolder"
+            type="button"
+            :disabled="folderBusy"
+            @click="deleteSelectedFolder"
+          >
+            删除空目录
+          </button>
+        </form>
+        <p
+          v-if="folderError"
+          class="document-control__error"
+          role="alert"
+        >
+          {{ folderError }}
+        </p>
+      </div>
+    </section>
+    <div class="document-control__folder-heading">
+      <strong>{{ selectedFolderName }}</strong>
+      <span>{{ childFolders.length }} 个子目录 · {{ filtered.length }} 份文件</span>
+    </div>
     <div class="document-control__toolbar">
       <div
         class="document-control__segments"
@@ -376,9 +580,33 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         >
           检索测试
         </button>
+        <button
+          v-if="canManage"
+          type="button"
+          :aria-pressed="workflowTab === 'parsing'"
+          @click="switchTab('parsing')"
+        >
+          解析配置
+        </button>
+        <button
+          v-if="canManage"
+          type="button"
+          :aria-pressed="workflowTab === 'access'"
+          @click="switchTab('access')"
+        >
+          权限设置
+        </button>
+        <button
+          v-if="canManage"
+          type="button"
+          :aria-pressed="workflowTab === 'logs'"
+          @click="switchTab('logs')"
+        >
+          操作日志
+        </button>
       </div>
       <div
-        v-if="workflowTab !== 'retrieval'"
+        v-if="!['retrieval', 'parsing', 'access', 'logs'].includes(workflowTab)"
         class="document-control__actions"
       >
         <input
@@ -427,6 +655,116 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     @open="openVersion"
   />
   <section
+    v-if="kb && canManage && workflowTab === 'parsing'"
+    class="document-control__panel document-control__settings"
+    aria-label="解析配置"
+  >
+    <h2>解析与索引</h2>
+    <p>引擎：{{ kb.engine === 'native' ? '原生文档解析与向量索引' : kb.engine }} · 解析器：{{ kb.parser_id }}</p>
+    <p>嵌入模型：{{ kb.embedding_model || '部署配置中的模型' }} <span v-if="kb.embedding_revision">· {{ kb.embedding_revision }}</span></p>
+    <p class="document-control__muted">
+      原生库按文件格式提取正文，分块策略可在文件详情的“分块明细”中查看。解析与索引不影响原件和审批记录。
+    </p>
+    <h3>解析失败文件（{{ failedDocuments.length }}）</h3>
+    <ul
+      v-if="failedDocuments.length"
+      class="document-control__receipt-list"
+    >
+      <li
+        v-for="file in failedDocuments"
+        :key="file.id"
+      >
+        <div><strong>{{ file.name }}</strong><small>{{ file.error_message || file.error_code || '解析失败' }}</small></div>
+        <button
+          type="button"
+          @click="openVersion(file.id)"
+        >
+          查看原文与重试
+        </button>
+      </li>
+    </ul>
+    <p
+      v-else
+      class="document-control__empty"
+    >
+      当前没有解析失败的可见文件。
+    </p>
+  </section>
+  <section
+    v-if="kb && canManage && workflowTab === 'access'"
+    class="document-control__panel document-control__settings"
+    aria-label="权限设置"
+  >
+    <h2>库与文件权限</h2>
+    <p>库权限决定成员能否读取、编制、审核、发行与管理。文件可以在库权限之内进一步指定读者。</p>
+    <p class="document-control__muted">
+      目录只负责归档，不改变库角色或文件读者名单。文件读取权限请在文件行中设置。
+    </p>
+    <button
+      type="button"
+      class="document-control__primary"
+      @click="permissionsOpen = true"
+    >
+      管理成员与库权限
+    </button>
+  </section>
+  <section
+    v-if="kb && canManage && workflowTab === 'logs'"
+    class="document-control__panel document-control__settings"
+    aria-label="操作日志"
+  >
+    <div class="document-control__toolbar">
+      <h2>文控操作日志</h2><button
+        type="button"
+        :disabled="eventsBusy"
+        @click="loadEvents(0)"
+      >
+        刷新
+      </button>
+    </div>
+    <p
+      v-if="eventsError"
+      class="document-control__error"
+      role="alert"
+    >
+      {{ eventsError }}
+    </p>
+    <ul
+      v-if="events.length"
+      class="document-control__receipt-list"
+    >
+      <li
+        v-for="event in events"
+        :key="event.id"
+      >
+        <div>
+          <strong>{{ eventLabels[event.event_type] ?? event.event_type }} · {{ event.document_name }} V{{ event.version_number }}</strong>
+          <small>{{ event.actor_name }} · {{ timeLabel(event.occurred_at) }} <span v-if="event.comment">· {{ event.comment }}</span></small>
+        </div>
+        <button
+          type="button"
+          @click="openVersion(event.document_id)"
+        >
+          查看版本
+        </button>
+      </li>
+    </ul>
+    <p
+      v-else-if="!eventsBusy && !eventsError"
+      class="document-control__empty"
+    >
+      暂无操作记录。
+    </p>
+    <button
+      v-if="events.length && eventsOffset % 50 === 0"
+      type="button"
+      :disabled="eventsBusy"
+      @click="loadEvents(eventsOffset)"
+    >
+      加载更多
+    </button>
+  </section>
+  <section
     v-if="workflowTab === 'working' && canContribute && (drafts.length || draftError)"
     class="document-control__panel"
     aria-label="在线工作稿"
@@ -446,7 +784,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     </p>
     <ul class="document-control__receipt-list">
       <li
-        v-for="draft in drafts.filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()))"
+        v-for="draft in visibleDrafts"
         :key="draft.id"
       >
         <strong>{{ draft.name }}</strong>
@@ -461,7 +799,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       </li>
     </ul>
   </section>
-  <template v-if="kb && !loading && workflowTab !== 'retrieval'">
+  <template v-if="kb && !loading && ['current', 'working', 'issues'].includes(workflowTab)">
     <section
       v-if="workflowTab === 'issues'"
       class="document-control__panel"
@@ -580,6 +918,23 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                 >
                   {{ listRevisionStatus(file) === 'needs-reassignment' ? '改派审批人' : '提交审批' }}
                 </button>
+                <label
+                  v-if="canManage"
+                  class="document-control__move"
+                >目录
+                  <select
+                    :value="file.folder_id ?? ''"
+                    :aria-label="`移动 ${file.name} 到目录`"
+                    @change="moveFile(file, $event)"
+                  >
+                    <option value="">根目录</option>
+                    <option
+                      v-for="entry in visibleFolders"
+                      :key="entry.folder.id"
+                      :value="entry.folder.id"
+                    >{{ '—'.repeat(entry.depth) }}{{ entry.folder.name }}</option>
+                  </select>
+                </label>
               </div>
             </td>
           </tr>
@@ -604,6 +959,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     v-if="upload"
     :kb-id="kbId"
     :parent="upload.parent"
+    :folder-id="selectedFolder"
     :access-user-id="kb?.visibility === 'workspace' ? auth.session?.user.id : undefined"
     @close="upload = undefined"
     @uploaded="uploaded"

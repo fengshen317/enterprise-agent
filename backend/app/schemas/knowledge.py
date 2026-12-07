@@ -304,6 +304,14 @@ class KnowledgeBaseInput(BaseModel):
         return cleaned
 
 
+class KnowledgeRetrievalSettings(BaseModel):
+    """单库检索默认参数，作用于受控问答和检索测试。"""
+
+    model_config = ConfigDict(extra="forbid")
+    top_k: int = Field(ge=1, le=50)
+    threshold: float = Field(ge=0, le=1)
+
+
 class KnowledgeBaseView(BaseModel):
     """知识库公开视图，不包含 RAGFlow dataset/tenant ID。"""
 
@@ -324,6 +332,8 @@ class KnowledgeBaseView(BaseModel):
     parser_id: str
     embedding_model: str
     embedding_revision: str = ""
+    retrieval_top_k: int = 5
+    retrieval_threshold: float = 0.2
     document_count: int = 0
     chunk_count: int = 0
     created_at: datetime
@@ -335,6 +345,7 @@ class KnowledgeDocumentView(BaseModel):
 
     id: UUID
     kb_id: UUID
+    folder_id: UUID | None = None
     restricted: bool = False
     name: str
     version_number: int = 1
@@ -356,6 +367,57 @@ class KnowledgeDocumentView(BaseModel):
     token_count: int
     created_at: datetime
     updated_at: datetime
+
+
+class KnowledgeFolderInput(BaseModel):
+    """创建或重命名目录的请求。"""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+    parent_id: UUID | None = None
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, value: str) -> str:
+        """去掉无意义空格并拒绝路径分隔符。"""
+        cleaned = value.strip()
+        if not cleaned or any(character in cleaned for character in "/\\"):
+            raise ValueError("目录名称不能为空或包含路径分隔符")
+        return cleaned
+
+
+class KnowledgeFolderRename(BaseModel):
+    """重命名时不改变目录父级。"""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, value: str) -> str:
+        """沿用新建目录的名称约束。"""
+        cleaned = value.strip()
+        if not cleaned or any(character in cleaned for character in "/\\"):
+            raise ValueError("目录名称不能为空或包含路径分隔符")
+        return cleaned
+
+
+class KnowledgeFolderView(BaseModel):
+    """库内目录公开视图。"""
+
+    id: UUID
+    kb_id: UUID
+    parent_id: UUID | None
+    name: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class KnowledgeDocumentFolder(BaseModel):
+    """把逻辑文件的全部版本放入同一目录。"""
+
+    model_config = ConfigDict(extra="forbid")
+    folder_id: UUID | None
 
 
 class KnowledgeDocumentPage(BaseModel):

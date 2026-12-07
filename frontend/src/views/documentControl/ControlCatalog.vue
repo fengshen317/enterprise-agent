@@ -132,8 +132,8 @@ onBeforeUnmount(() => { alive = false })
 <template>
   <header class="document-control__heading document-control__heading--catalog">
     <div>
-      <h1>知识库</h1>
-      <p>按部门或项目查阅现行文件。</p>
+      <h1>文控中心</h1>
+      <p>按部门或项目管理受控文件，知识检索只使用获准的现行版本。</p>
     </div>
     <button
       v-if="canCreate"

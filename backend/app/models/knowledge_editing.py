@@ -26,6 +26,11 @@ class KnowledgeEditDraft(Base):
             name="fk_knowledge_edit_drafts_library", ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
+            ["folder_id", "kb_id", "workspace_id"],
+            ["knowledge_folders.id", "knowledge_folders.kb_id", "knowledge_folders.workspace_id"],
+            name="fk_knowledge_edit_drafts_folder", ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
             ["workspace_id", "owner_user_id"], ["workspace_memberships.workspace_id", "workspace_memberships.user_id"],
             name="fk_knowledge_edit_drafts_owner",
         ),
@@ -39,6 +44,7 @@ class KnowledgeEditDraft(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     workspace_id: Mapped[UUID] = mapped_column()
     kb_id: Mapped[UUID] = mapped_column()
+    folder_id: Mapped[UUID | None] = mapped_column()
     owner_user_id: Mapped[UUID] = mapped_column()
     root_document_id: Mapped[UUID | None] = mapped_column()
     base_document_id: Mapped[UUID | None] = mapped_column()

@@ -84,6 +84,19 @@ class DocumentControlWorkflow(BaseModel):
     issues: list[DocumentControlIssueView]
 
 
+class DocumentControlEventView(BaseModel):
+    """管理者可查看的单库文控操作记录。"""
+
+    id: UUID
+    document_id: UUID
+    document_name: str
+    version_number: int
+    actor_name: str
+    event_type: str
+    occurred_at: datetime
+    comment: str | None = None
+
+
 class DocumentControlReviewTask(BaseModel):
     """当前用户的一条审核任务。"""
 

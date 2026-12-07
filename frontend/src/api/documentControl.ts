@@ -14,7 +14,7 @@ export type RevisionStatus = keyof typeof revisionLabels
 export function canSubmitControlRevision(
   documentStatus?: string, revisionStatus?: RevisionStatus, canReassign = false,
 ): boolean {
-  return documentStatus === 'ready'
+  return (documentStatus === 'ready' || documentStatus === 'failed')
     && (revisionStatus === 'draft' || revisionStatus === 'returned' || (revisionStatus === 'review' && canReassign))
 }
 
@@ -46,6 +46,28 @@ export interface LibraryWorkflow {
   revisions: ControlledRevision[]
   members: ControlMember[]
   issues: ControlIssue[]
+}
+
+export interface ControlEvent {
+  id: string
+  document_id: string
+  document_name: string
+  version_number: number
+  actor_name: string
+  event_type: string
+  occurred_at: string
+  comment: string | null
+}
+
+export async function listControlEvents(kbId: string, offset = 0): Promise<ControlEvent[]> {
+  const data = await requestJson('/api/document-control/libraries/' + encodeURIComponent(kbId)
+    + '/events?' + new URLSearchParams({ offset: String(offset), limit: '50' }))
+  if (!Array.isArray(data) || !data.every(item => record(item) && typeof item.id === 'string'
+    && typeof item.document_id === 'string' && typeof item.document_name === 'string'
+    && typeof item.version_number === 'number' && typeof item.actor_name === 'string'
+    && typeof item.event_type === 'string' && typeof item.occurred_at === 'string'
+    && nullableText(item.comment))) return invalid()
+  return data as ControlEvent[]
 }
 
 interface InboxDocument {

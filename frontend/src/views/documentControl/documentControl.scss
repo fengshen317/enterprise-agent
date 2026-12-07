@@ -55,6 +55,22 @@
   &__toolbar, &__actions, &__segments { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
   &__toolbar { justify-content: space-between; gap: 10px; margin: 0 0 16px; }
   &__toolbar input[type='search'] { width: min(100%, 260px); }
+  &__explorer { display: grid; grid-template-columns: minmax(190px, 1fr) minmax(0, 2fr); gap: 12px; margin-bottom: 16px; }
+  &__explorer-libraries, &__explorer-folders { @include knowledge.desktop-surface; padding: 14px; }
+  &__explorer h2 { margin: 0 0 9px; font-size: 15px; }
+  &__explorer-libraries a, &__folder-list button { display: flex; justify-content: space-between; width: 100%; padding: 8px 10px; border-radius: $control-radius; color: $ink; text-align: left; text-decoration: none; }
+  &__explorer-libraries a[aria-current='page'], &__folder-list button[aria-pressed='true'] { background: $selection; color: $green; font-weight: 700; }
+  &__explorer-libraries small { color: $muted; }
+  &__folder-list { max-height: 230px; overflow-y: auto; }
+  &__folder-list button { border: 0; background: transparent; cursor: pointer; }
+  &__folder-form { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 11px; }
+  &__folder-form input { flex: 1 1 130px; }
+  &__folder-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 12px; }
+  &__folder-heading span, &__settings small { display: block; color: $muted; font-size: 12px; }
+  &__settings { padding: 18px; margin-bottom: 16px; }
+  &__settings h2 { margin-top: 0; }
+  &__settings .document-control__receipt-list li { padding-inline: 0; }
+  &__move { display: grid; gap: 3px; color: $muted; font-size: 12px; }
   &__actions { justify-content: flex-end; }
   &__row-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
   &__row-actions button { white-space: nowrap; }
@@ -179,6 +195,7 @@
   .document-preview__reader { height: clamp(180px, 43dvh, 570px); }
 
   @media (max-width: 600px) {
+    &__explorer { grid-template-columns: minmax(0, 1fr); }
     &__compare-originals { grid-template-columns: minmax(0, 1fr); }
     &__heading { flex-wrap: wrap; }
     &__form-grid { grid-template-columns: 1fr; }

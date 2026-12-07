@@ -1,14 +1,16 @@
 """受控文档的审批、发行与签收接口。"""
 
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 
 from app.api.auth import ScopeDependency
 from app.api.knowledge import service as knowledge_service
 from app.schemas.document_control import (
     DocumentControlAcknowledgment,
     DocumentControlDecision,
+    DocumentControlEventView,
     DocumentControlInbox,
     DocumentControlRelease,
     DocumentControlSubmit,
@@ -28,6 +30,15 @@ def service(request: Request) -> DocumentControlService:
 async def get_library_workflow(kb_id: UUID, request: Request, scope: ScopeDependency) -> DocumentControlWorkflow:
     """查询当前用户在该受控库可见的工作流。"""
     return await service(request).library_workflow(scope, kb_id)
+
+
+@router.get("/libraries/{kb_id}/events", response_model=list[DocumentControlEventView])
+async def get_library_events(
+    kb_id: UUID, request: Request, scope: ScopeDependency,
+    offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> list[DocumentControlEventView]:
+    """分页读取单库真实文控操作日志。"""
+    return await service(request).library_events(scope, kb_id, offset, limit)
 
 
 @router.get("/inbox", response_model=DocumentControlInbox)

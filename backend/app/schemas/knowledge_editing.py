@@ -16,6 +16,7 @@ class DraftInput(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=250)
     source_document_id: UUID | None = None
+    folder_id: UUID | None = None
     change_summary: str = Field(default="", max_length=1000)
 
 
@@ -59,6 +60,7 @@ class DraftView(BaseModel):
 
     id: UUID
     kb_id: UUID
+    folder_id: UUID | None = None
     name: str
     source_document_id: UUID | None
     root_document_id: UUID | None
