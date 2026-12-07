@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { ApiError } from '../../api/client'
-import { canSubmitControlRevision, getLibraryWorkflow, listControlEvents, revisionLabels, submitControlledVersion, type ControlEvent, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
-import { createKnowledgeFolder, deleteKnowledgeFolder, getKnowledgeBase, getKnowledgeDocument, listAllKnowledgeBases, listKnowledgeDocuments, listKnowledgeFolders, moveKnowledgeDocument, renameKnowledgeFolder, type KnowledgeBase, type KnowledgeDocument, type KnowledgeFolder } from '../../api/knowledge'
+import { canSubmitControlRevision, getLibraryWorkflow, listControlActivity, revisionLabels, submitControlledVersion, type ControlActivity, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
+import { createKnowledgeFolder, deleteKnowledgeFolder, getKnowledgeBase, getKnowledgeDocument, listAllKnowledgeBases, listKnowledgeDocuments, listKnowledgeFolders, moveKnowledgeDocument, moveKnowledgeDocuments, renameKnowledgeFolder, reparseAllDocuments, saveNativeParseSettings, type KnowledgeBase, type KnowledgeDocument, type KnowledgeFolder } from '../../api/knowledge'
 import { createKnowledgeDraft, listKnowledgeDrafts, uploadKnowledgeDraft, type KnowledgeDraft } from '../../api/knowledgeEditing'
 import type { LibraryCapability } from '../../api/knowledgePermissions'
 import { useAuthStore } from '../../stores/auth'
@@ -33,10 +33,21 @@ const working = ref<KnowledgeDocument[]>([])
 const workflow = ref<LibraryWorkflow>()
 const query = ref('')
 const workflowTab = ref<'current' | 'working' | 'issues' | 'retrieval' | 'parsing' | 'access' | 'logs'>('current')
-const events = ref<ControlEvent[]>([])
+const events = ref<ControlActivity[]>([])
 const eventsOffset = ref(0)
 const eventsBusy = ref(false)
 const eventsError = ref('')
+const selectedFiles = ref<string[]>([])
+watch(selectedFolder, () => { selectedFiles.value = [] })
+const batchTarget = ref('')
+const batchBusy = ref(false)
+const batchError = ref('')
+const parseCharacters = ref(512)
+const parseOverlap = ref(64)
+const parseSettingsLibraryId = ref('')
+const parseBusy = ref(false)
+const reparseBusy = ref(false)
+const parseError = ref('')
 const loading = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -73,6 +84,10 @@ const filtered = computed(() => {
   return rows.filter(item => item.folder_id === selectedFolder.value || (!item.folder_id && selectedFolder.value === null))
     .filter(item => item.name.toLowerCase().includes(search))
 })
+const folderFileCount = computed(() => new Set([...documents.value, ...working.value]
+  .filter(item => (item.folder_id ?? null) === selectedFolder.value)
+  .map(item => item.version_root_id ?? item.id)).size)
+const batchDocumentIds = computed(() => filtered.value.filter(item => selectedFiles.value.includes(item.id)).map(item => item.id))
 const selectedFolderName = computed(() => folders.value.find(item => item.id === selectedFolder.value)?.name ?? '根目录')
 const visibleFolders = computed(() => {
   const result: { folder: KnowledgeFolder; depth: number }[] = []
@@ -92,6 +107,9 @@ const failedDocuments = computed(() => [...documents.value, ...working.value].fi
 const eventLabels: Record<string, string> = {
   submitted: '提交审批', approved: '批准', returned: '退回', released: '发布',
   replaced: '替版', acknowledged: '签收',
+  policy_updated: '库权限已更新', readers_updated: '文件读者已更新', editor_toggled: '在线编辑设置已更新',
+  group_created: '成员组已创建', group_updated: '成员组已更新',
+  running: '索引运行中', succeeded: '索引完成', failed: '索引失败', superseded: '索引运行已接管',
 }
 const reviewTarget = computed(() => pendingDocuments.value.find(file => file.id === reviewDocumentId.value && canSubmitReview(file)))
 const reassignReview = computed(() => revisions.value.get(reviewDocumentId.value ?? '')?.can_reassign === true)
@@ -108,6 +126,7 @@ const pollDelay = 5000
 const detailBatchSize = 12
 let alive = true
 let loadStamp = 0
+let eventsStamp = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 
 function hasCapability(action: LibraryCapability): boolean {
@@ -127,6 +146,16 @@ async function load(quiet = false): Promise<void> {
     if (!current()) return
     if (!library.control_kind) throw new Error('所选知识库没有启用文控。')
     kb.value = library
+    if (parseSettingsLibraryId.value !== library.id) {
+      parseCharacters.value = library.native_parse_settings?.max_chunk_characters ?? 512
+      parseOverlap.value = library.native_parse_settings?.long_span_overlap_characters ?? 64
+      parseSettingsLibraryId.value = library.id
+      selectedFiles.value = []
+      events.value = []
+      eventsOffset.value = 0
+      eventsStamp++
+      eventsBusy.value = false
+    }
     if ((workflowTab.value === 'working' && !canSeeWorking.value)
       || (workflowTab.value === 'issues' && !canPublish.value)
       || (['retrieval', 'parsing', 'access', 'logs'].includes(workflowTab.value) && !canManage.value)) switchTab('current')
@@ -255,24 +284,80 @@ async function moveFile(file: KnowledgeDocument, event: Event): Promise<void> {
   }
 }
 
+function toggleSelectedFile(id: string, checked: boolean): void {
+  selectedFiles.value = checked ? [...selectedFiles.value, id].slice(0, 100) : selectedFiles.value.filter(item => item !== id)
+}
+
+async function moveSelectedFiles(): Promise<void> {
+  if (!batchDocumentIds.value.length || batchBusy.value) return
+  batchBusy.value = true
+  batchError.value = ''
+  try {
+    const count = await moveKnowledgeDocuments(props.kbId, batchDocumentIds.value, batchTarget.value || null)
+    selectedFiles.value = []
+    notice.value = `已归档 ${count} 份文件及其全部版本。`
+    await load(true)
+  } catch (value) {
+    batchError.value = value instanceof Error ? value.message : '批量归档失败'
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+async function saveParseSettings(): Promise<void> {
+  if (parseBusy.value || !kb.value) return
+  parseBusy.value = true
+  parseError.value = ''
+  try {
+    kb.value = await saveNativeParseSettings(props.kbId, {
+      max_chunk_characters: parseCharacters.value,
+      long_span_overlap_characters: parseOverlap.value,
+    })
+    notice.value = '解析策略已保存；新索引和手动重试使用新参数。'
+  } catch (value) {
+    parseError.value = value instanceof Error ? value.message : '解析策略保存失败'
+  } finally {
+    parseBusy.value = false
+  }
+}
+
+async function reparseCurrentDocuments(): Promise<void> {
+  if (reparseBusy.value || parseBusy.value || !kb.value) return
+  reparseBusy.value = true
+  parseError.value = ''
+  try {
+    // 只请求服务端授权范围内的现行原件；每份新索引仍由后台任务独立处理。
+    const rows = await reparseAllDocuments(props.kbId)
+    notice.value = `已为 ${rows.filter(item => item.status === 'uploaded').length} 份现行文件安排重新解析。`
+    await load(true)
+  } catch (value) {
+    parseError.value = value instanceof Error ? value.message : '批量重新解析失败'
+  } finally {
+    reparseBusy.value = false
+  }
+}
+
 function switchTab(tab: typeof workflowTab.value): void {
   workflowTab.value = tab
+  selectedFiles.value = []
   query.value = ''
-  if (tab === 'logs' && !events.value.length) void loadEvents(0)
+  if (tab === 'logs') void loadEvents(0)
 }
 
 async function loadEvents(offset: number): Promise<void> {
-  if (eventsBusy.value || !canManage.value) return
+  if ((eventsBusy.value && offset !== 0) || !canManage.value) return
+  const stamp = ++eventsStamp
   eventsBusy.value = true
   eventsError.value = ''
   try {
-    const rows = await listControlEvents(props.kbId, offset)
+    const rows = await listControlActivity(props.kbId, offset)
+    if (!alive || stamp !== eventsStamp) return
     events.value = offset === 0 ? rows : [...events.value, ...rows]
     eventsOffset.value = offset + rows.length
   } catch (value) {
-    eventsError.value = value instanceof Error ? value.message : '无法读取操作日志'
+    if (alive && stamp === eventsStamp) eventsError.value = value instanceof Error ? value.message : '无法读取操作日志'
   } finally {
-    eventsBusy.value = false
+    if (alive && stamp === eventsStamp) eventsBusy.value = false
   }
 }
 
@@ -542,7 +627,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     </section>
     <div class="document-control__folder-heading">
       <strong>{{ selectedFolderName }}</strong>
-      <span>{{ childFolders.length }} 个子目录 · {{ filtered.length }} 份文件</span>
+      <span>{{ childFolders.length }} 个子目录 · {{ folderFileCount }} 份文件</span>
     </div>
     <div class="document-control__toolbar">
       <div
@@ -663,7 +748,52 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     <p>引擎：{{ kb.engine === 'native' ? '原生文档解析与向量索引' : kb.engine }} · 解析器：{{ kb.parser_id }}</p>
     <p>嵌入模型：{{ kb.embedding_model || '部署配置中的模型' }} <span v-if="kb.embedding_revision">· {{ kb.embedding_revision }}</span></p>
     <p class="document-control__muted">
-      原生库按文件格式提取正文，分块策略可在文件详情的“分块明细”中查看。解析与索引不影响原件和审批记录。
+      原生库按文件格式提取正文。以下设置仅作用于之后的索引；已有索引保持原参数，可在文件详情的分块明细查看。可批量重解析有原件的现行文件，历史版本与待审稿请在文件详情单独重试。解析与索引不影响原件和审批记录。
+    </p>
+    <form
+      class="document-control__folder-form"
+      @submit.prevent="saveParseSettings"
+    >
+      <label>最大分块字符数
+        <input
+          v-model.number="parseCharacters"
+          type="number"
+          min="256"
+          max="2048"
+          required
+          :disabled="parseBusy"
+        />
+      </label>
+      <label>长段重叠字符数
+        <input
+          v-model.number="parseOverlap"
+          type="number"
+          min="0"
+          max="128"
+          required
+          :disabled="parseBusy"
+        />
+      </label>
+      <button
+        type="submit"
+        :disabled="parseBusy"
+      >
+        保存解析策略
+      </button>
+    </form>
+    <button
+      type="button"
+      :disabled="parseBusy || reparseBusy || !documents.length"
+      @click="reparseCurrentDocuments"
+    >
+      {{ reparseBusy ? '正在安排重新解析…' : '重新解析全部现行文件' }}
+    </button>
+    <p
+      v-if="parseError"
+      class="document-control__error"
+      role="alert"
+    >
+      {{ parseError }}
     </p>
     <h3>解析失败文件（{{ failedDocuments.length }}）</h3>
     <ul
@@ -714,7 +844,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     aria-label="操作日志"
   >
     <div class="document-control__toolbar">
-      <h2>文控操作日志</h2><button
+      <h2>文控与索引日志</h2><button
         type="button"
         :disabled="eventsBusy"
         @click="loadEvents(0)"
@@ -738,12 +868,13 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         :key="event.id"
       >
         <div>
-          <strong>{{ eventLabels[event.event_type] ?? event.event_type }} · {{ event.document_name }} V{{ event.version_number }}</strong>
+          <strong>{{ eventLabels[event.event_type] ?? event.event_type }} · {{ event.subject }}</strong>
           <small>{{ event.actor_name }} · {{ timeLabel(event.occurred_at) }} <span v-if="event.comment">· {{ event.comment }}</span></small>
         </div>
         <button
+          v-if="event.document_id"
           type="button"
-          @click="openVersion(event.document_id)"
+          @click="openVersion(event.document_id!)"
         >
           查看版本
         </button>
@@ -840,6 +971,46 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       class="document-control__panel document-control__table-wrap"
       :aria-label="workflowTab === 'working' ? '待处理版本' : '现行文件'"
     >
+      <div
+        v-if="canManage && filtered.length"
+        class="document-control__folder-form"
+      >
+        <span>已选 {{ batchDocumentIds.length }} 份文件（最多 100）</span>
+        <button
+          type="button"
+          :disabled="filtered.length > 100"
+          @click="selectedFiles = filtered.map(file => file.id)"
+        >
+          全选当前目录
+        </button>
+        <label>归档到
+          <select
+            v-model="batchTarget"
+            aria-label="批量归档目标目录"
+          >
+            <option value="">根目录</option>
+            <option
+              v-for="entry in visibleFolders"
+              :key="entry.folder.id"
+              :value="entry.folder.id"
+            >{{ '—'.repeat(entry.depth) }}{{ entry.folder.name }}</option>
+          </select>
+        </label>
+        <button
+          type="button"
+          :disabled="!batchDocumentIds.length || batchBusy"
+          @click="moveSelectedFiles"
+        >
+          批量移动
+        </button>
+      </div>
+      <p
+        v-if="batchError"
+        class="document-control__error"
+        role="alert"
+      >
+        {{ batchError }}
+      </p>
       <table
         v-if="filtered.length"
         class="document-control__table"
@@ -847,6 +1018,12 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       >
         <thead>
           <tr>
+            <th
+              v-if="canManage"
+              scope="col"
+            >
+              选择
+            </th>
             <th scope="col">
               文件名称
             </th>
@@ -875,6 +1052,15 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             v-for="file in filtered"
             :key="file.id"
           >
+            <td v-if="canManage">
+              <input
+                type="checkbox"
+                :aria-label="`选择 ${file.name}`"
+                :checked="selectedFiles.includes(file.id)"
+                :disabled="selectedFiles.length >= 100 && !selectedFiles.includes(file.id)"
+                @change="toggleSelectedFile(file.id, ($event.target as HTMLInputElement).checked)"
+              />
+            </td>
             <td><strong>{{ file.name }}</strong></td>
             <td>V{{ file.version_number ?? 1 }}</td>
             <td>

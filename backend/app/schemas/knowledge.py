@@ -312,6 +312,14 @@ class KnowledgeRetrievalSettings(BaseModel):
     threshold: float = Field(ge=0, le=1)
 
 
+class NativeParseSettings(BaseModel):
+    """原生索引实际使用的库级分块参数。"""
+
+    model_config = ConfigDict(extra="forbid")
+    max_chunk_characters: int = Field(ge=256, le=2048)
+    long_span_overlap_characters: int = Field(ge=0, le=128)
+
+
 class KnowledgeBaseView(BaseModel):
     """知识库公开视图，不包含 RAGFlow dataset/tenant ID。"""
 
@@ -334,6 +342,9 @@ class KnowledgeBaseView(BaseModel):
     embedding_revision: str = ""
     retrieval_top_k: int = 5
     retrieval_threshold: float = 0.2
+    native_parse_settings: NativeParseSettings = Field(default_factory=lambda: NativeParseSettings(
+        max_chunk_characters=512, long_span_overlap_characters=64,
+    ))
     document_count: int = 0
     chunk_count: int = 0
     created_at: datetime
@@ -418,6 +429,22 @@ class KnowledgeDocumentFolder(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     folder_id: UUID | None
+
+
+class KnowledgeDocumentBatchFolder(BaseModel):
+    """同一事务移动一组逻辑文件。"""
+
+    model_config = ConfigDict(extra="forbid")
+    document_ids: list[UUID] = Field(min_length=1, max_length=100)
+    folder_id: UUID | None
+
+    @field_validator("document_ids")
+    @classmethod
+    def unique_documents(cls, value: list[UUID]) -> list[UUID]:
+        """拒绝重复标识，避免同一版本根被重复处理。"""
+        if len(value) != len(set(value)):
+            raise ValueError("文档不能重复选择")
+        return value
 
 
 class KnowledgeDocumentPage(BaseModel):

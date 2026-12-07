@@ -44,6 +44,8 @@ class KnowledgeBase(Base):
         CheckConstraint("config_version > 0", name="config_version_positive"),
         CheckConstraint("retrieval_top_k BETWEEN 1 AND 50", name="retrieval_top_k"),
         CheckConstraint("retrieval_threshold BETWEEN 0 AND 1", name="retrieval_threshold"),
+        CheckConstraint("native_chunk_characters BETWEEN 256 AND 2048", name="native_chunk_characters"),
+        CheckConstraint("native_overlap_characters BETWEEN 0 AND 128", name="native_overlap_characters"),
         CheckConstraint(
             "(control_kind IS NULL AND control_owner = '') OR "
             "(control_kind IS NOT NULL AND control_kind IN ('department', 'project') AND backend = 'native' "
@@ -100,6 +102,8 @@ class KnowledgeBase(Base):
     parser_config: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     retrieval_top_k: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
     retrieval_threshold: Mapped[float] = mapped_column(Float, default=0.2, server_default="0.2")
+    native_chunk_characters: Mapped[int] = mapped_column(Integer, default=512, server_default="512")
+    native_overlap_characters: Mapped[int] = mapped_column(Integer, default=64, server_default="64")
     config_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     error_code: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -163,7 +167,10 @@ class KnowledgePermissionAudit(Base):
     """记录授权操作当时的对象、身份和完整策略。"""
 
     __tablename__ = "knowledge_permission_audits"
-    __table_args__ = (Index("ix_knowledge_permission_audits_workspace", "workspace_id", "created_at", "id"),)
+    __table_args__ = (
+        Index("ix_knowledge_permission_audits_workspace", "workspace_id", "created_at", "id"),
+        Index("ix_knowledge_permission_audits_target", "workspace_id", "target_id", "created_at", "id"),
+    )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     workspace_id: Mapped[UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
     actor_id: Mapped[UUID] = mapped_column()
@@ -171,6 +178,27 @@ class KnowledgePermissionAudit(Base):
     action: Mapped[str] = mapped_column(String(16))
     details: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class KnowledgeIndexRun(Base):
+    """原生索引每次领取的持久化状态和解析配置快照。"""
+
+    __tablename__ = "knowledge_index_runs"
+    __table_args__ = (
+        Index("ix_knowledge_index_runs_library", "workspace_id", "kb_id", "started_at", "id"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
+    kb_id: Mapped[UUID] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"))
+    document_id: Mapped[UUID] = mapped_column(ForeignKey("knowledge_documents.id", ondelete="CASCADE"))
+    attempt: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16))
+    max_chunk_characters: Mapped[int] = mapped_column(Integer)
+    overlap_characters: Mapped[int] = mapped_column(Integer)
+    chunk_count: Mapped[int | None] = mapped_column(Integer)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class KnowledgeMigrationChange(Base):

@@ -24,6 +24,7 @@ from app.models.knowledge import (
     KnowledgeDocumentGrant,
     KnowledgeFolder,
     KnowledgeIndexedChunk,
+    KnowledgeIndexRun,
     KnowledgeMemberGroup,
     KnowledgePermissionAudit,
 )
@@ -38,6 +39,7 @@ from app.schemas.knowledge import (
     KnowledgeChunk,
     KnowledgeChunkItem,
     KnowledgeChunkPage,
+    KnowledgeDocumentBatchFolder,
     KnowledgeDocumentPage,
     KnowledgeDocumentVersionView,
     KnowledgeDocumentView,
@@ -53,6 +55,7 @@ from app.schemas.knowledge import (
     KnowledgeSearchArgs,
     KnowledgeSearchResult,
     KnowledgeVersionDiff,
+    NativeParseSettings,
     ParserSettings,
     RetrievalTestChunk,
     RetrievalTestInput,
@@ -202,6 +205,10 @@ class KnowledgeService:
             embedding_revision=kb.embedding_revision,
             retrieval_top_k=kb.retrieval_top_k,
             retrieval_threshold=kb.retrieval_threshold,
+            native_parse_settings=NativeParseSettings(
+                max_chunk_characters=kb.native_chunk_characters,
+                long_span_overlap_characters=kb.native_overlap_characters,
+            ),
             document_count=document_count,
             chunk_count=chunk_count,
             created_at=kb.created_at,
@@ -504,6 +511,24 @@ class KnowledgeService:
             return self._kb_view(kb, *stats.get(kb.id, (0, 0)),
                                  actions=await library_actions(session, kb, scope.user_id, role))
 
+    async def set_native_parse_settings(
+        self, scope: ResourceScope, kb_id: UUID, body: NativeParseSettings,
+    ) -> KnowledgeBaseView:
+        """保存之后索引任务使用的单库解析参数，不更改已有索引。"""
+        async with self.factory.begin() as session:
+            kb = await self._kb(session, scope, kb_id, lock=True)
+            self._require_controlled_folder(kb)
+            await self.require_library_action(session, scope, kb, "manage")
+            self._require_content_write(kb, controlled_draft=True)
+            kb.native_chunk_characters = body.max_chunk_characters
+            kb.native_overlap_characters = body.long_span_overlap_characters
+            kb.updated_at = datetime.now(UTC)
+            await session.flush()
+            role = await self._role(session, scope)
+            stats = await self._kb_stats(session, scope, [kb.id])
+            return self._kb_view(kb, *stats.get(kb.id, (0, 0)),
+                                 actions=await library_actions(session, kb, scope.user_id, role))
+
     async def create_folder(
         self, scope: ResourceScope, kb_id: UUID, body: KnowledgeFolderInput,
     ) -> KnowledgeFolderView:
@@ -598,6 +623,39 @@ class KnowledgeService:
             ).values(folder_id=folder_id))
             await session.refresh(doc)
             return self._document_view(doc)
+
+    async def move_documents_folder(
+        self, scope: ResourceScope, kb_id: UUID, body: KnowledgeDocumentBatchFolder,
+    ) -> int:
+        """先验证整批文件，再原子移动每个版本链及其未冻结工作稿。"""
+        async with self.factory.begin() as session:
+            kb = await self._kb(session, scope, kb_id, lock=True)
+            self._require_controlled_folder(kb)
+            await self.require_library_action(session, scope, kb, "manage")
+            self._require_content_write(kb, controlled_draft=True)
+            if body.folder_id is not None:
+                await self._folder(session, kb, body.folder_id)
+            roots: set[UUID] = set()
+            for document_id in body.document_ids:
+                doc = await self._document(session, scope, document_id)
+                if doc.kb_id != kb_id:
+                    raise ApplicationError("DOCUMENT_NOT_FOUND", "文档不存在", 404)
+                await self._require_document_read(session, scope, kb, doc)
+                roots.add(doc.version_root_id or doc.id)
+            if len(roots) != len(body.document_ids):
+                raise ApplicationError("KNOWLEDGE_BATCH_DUPLICATE", "不能重复选择同一文件的不同版本", 422)
+            await session.execute(update(KnowledgeDocument).where(
+                KnowledgeDocument.kb_id == kb_id,
+                KnowledgeDocument.workspace_id == scope.workspace_id,
+                or_(KnowledgeDocument.id.in_(roots), KnowledgeDocument.version_root_id.in_(roots)),
+            ).values(folder_id=body.folder_id))
+            await session.execute(update(KnowledgeEditDraft).where(
+                KnowledgeEditDraft.kb_id == kb_id,
+                KnowledgeEditDraft.workspace_id == scope.workspace_id,
+                KnowledgeEditDraft.root_document_id.in_(roots),
+                KnowledgeEditDraft.status != "frozen",
+            ).values(folder_id=body.folder_id))
+            return len(roots)
 
     async def _kb_stats(
         self, session: AsyncSession, scope: ResourceScope, kb_ids: list[UUID]
@@ -1720,13 +1778,18 @@ class KnowledgeService:
                 chunks = await session.scalars(
                     query.order_by(KnowledgeIndexedChunk.ordinal).offset(offset).limit(limit)
                 )
+                run = await session.get(KnowledgeIndexRun, doc.active_run_id) if doc.active_run_id else None
                 return KnowledgeChunkPage(
                     total=doc.chunk_count if doc.active_run_id else 0,
                     offset=offset,
                     limit=limit,
                     version_number=doc.version_number,
                     index_run_id=doc.active_run_id,
-                    strategy=native_chunk_strategy(doc.name),
+                    strategy=native_chunk_strategy(
+                        doc.name,
+                        (run.max_chunk_characters if run else 512),
+                        (run.overlap_characters if run else 64),
+                    ),
                     chunks=[KnowledgeChunkItem(
                         content=chunk.content,
                         ordinal=chunk.ordinal,

@@ -72,6 +72,20 @@ def test_plain_text_uses_bom_fallback_and_overlapping_limits() -> None:
     assert parse_knowledge_document("说明.txt", "确认编码".encode("utf-16"))[0].text == "确认编码"
 
 
+def test_native_chunk_settings_change_actual_output_without_leaking_to_next_run() -> None:
+    """同一原件使用库级配置实际改变分块，下一次解析恢复默认值。"""
+    source = ("设备点检记录。" * 120).encode()
+    short = parse_knowledge_document("点检.txt", source, max_chunk_characters=256,
+                                     long_span_overlap_characters=16)
+    long = parse_knowledge_document("点检.txt", source, max_chunk_characters=1024,
+                                    long_span_overlap_characters=32)
+    default = parse_knowledge_document("点检.txt", source)
+    assert len(short) > len(long)
+    assert max(len(chunk.text) for chunk in short) <= 256
+    assert max(len(chunk.text) for chunk in long) <= 1024
+    assert max(len(chunk.text) for chunk in default) <= 512
+
+
 def test_pdf_keeps_page_numbers_and_allows_blank_pages() -> None:
     """跨页文本按照实际页码定位，空白页不进入索引。"""
     content = _pdf(b"BT /F1 12 Tf 50 250 Td (Page one) Tj ET", b"", b"BT /F1 12 Tf 50 250 Td (Page three) Tj ET")

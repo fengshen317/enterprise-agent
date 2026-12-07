@@ -15,7 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import ApplicationError
-from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentGrant, KnowledgeIndexedChunk
+from app.models.knowledge import (
+    KnowledgeBase,
+    KnowledgeDocument,
+    KnowledgeDocumentGrant,
+    KnowledgeIndexedChunk,
+    KnowledgeIndexRun,
+)
 from app.schemas.auth import ResourceScope
 from app.schemas.knowledge import KnowledgeChunk
 from app.services.embedding_profiles import EmbeddingProfiles
@@ -73,6 +79,8 @@ class KnowledgeBuild:
     revision: str
     attempt: int
     shadow: bool = False
+    max_chunk_characters: int = 512
+    overlap_characters: int = 64
 
 
 async def has_retirement_blockers(session: AsyncSession) -> bool:
@@ -324,15 +332,27 @@ class NativeKnowledge:
                 return None
             doc, kb = row
             if doc.index_attempt >= MAX_ATTEMPTS:
+                previous_run_id = doc.pending_run_id
                 doc.status = "failed"
                 doc.error_code = "KNOWLEDGE_INDEX_TIMEOUT"
                 doc.error_message = "多次处理未在期限内完成，可手动重试"
                 doc.pending_run_id = None
                 doc.index_lease_until = None
+                if previous_run_id:
+                    previous = await session.get(KnowledgeIndexRun, previous_run_id)
+                    if previous and previous.status == "running":
+                        previous.status = "failed"
+                        previous.error_code = "KNOWLEDGE_INDEX_TIMEOUT"
+                        previous.finished_at = now
                 return None
             if doc.object_key is None:
                 return None
             run_id = uuid4()
+            if doc.pending_run_id:
+                previous = await session.get(KnowledgeIndexRun, doc.pending_run_id)
+                if previous and previous.status == "running":
+                    previous.status = "superseded"
+                    previous.finished_at = now
             doc.pending_run_id = run_id
             doc.index_lease_until = now + timedelta(seconds=LEASE_SECONDS)
             doc.index_attempt += 1
@@ -340,9 +360,15 @@ class NativeKnowledge:
             doc.progress = CLAIMED_PROGRESS
             doc.error_code = doc.error_message = None
             doc.updated_at = now
+            session.add(KnowledgeIndexRun(
+                id=run_id, workspace_id=kb.workspace_id, kb_id=kb.id, document_id=doc.id,
+                attempt=doc.index_attempt, status="running", max_chunk_characters=kb.native_chunk_characters,
+                overlap_characters=kb.native_overlap_characters,
+            ))
             return KnowledgeBuild(
                 run_id, doc.id, kb.id, kb.workspace_id, doc.name, doc.object_key, doc.sha256,
                 kb.embedding_model, kb.embedding_revision, doc.index_attempt,
+                max_chunk_characters=kb.native_chunk_characters, overlap_characters=kb.native_overlap_characters,
             )
 
     async def stage(self, document_id: UUID, object_key: str, digest: str) -> str:
@@ -394,6 +420,8 @@ class NativeKnowledge:
             tesseract_command=self.settings.knowledge_tesseract_command or None,
             pdftoppm_command=self.settings.knowledge_pdftoppm_command or None,
             ocr_language=self.settings.knowledge_ocr_language,
+            max_chunk_characters=work.max_chunk_characters,
+            long_span_overlap_characters=work.overlap_characters,
         )
         if not chunks:
             raise ApplicationError("KNOWLEDGE_NO_TEXT", "文件中没有可检索正文", 422)
@@ -465,6 +493,11 @@ class NativeKnowledge:
             doc.error_code = None
             doc.error_message = None
             doc.updated_at = now
+            run = await session.get(KnowledgeIndexRun, work.id)
+            if run:
+                run.status = "succeeded"
+                run.chunk_count = len(chunks)
+                run.finished_at = now
             return True
 
     async def _mark_failure(self, work: KnowledgeBuild, code: str, message: str, retry: bool) -> None:
@@ -477,6 +510,11 @@ class NativeKnowledge:
             doc.updated_at = now
             doc.error_code = code
             doc.error_message = message
+            run = await session.get(KnowledgeIndexRun, work.id)
+            if run:
+                run.status = "failed"
+                run.error_code = code
+                run.finished_at = now
             if retry and work.attempt < MAX_ATTEMPTS:
                 doc.index_lease_until = now + timedelta(seconds=10 * work.attempt)
             else:

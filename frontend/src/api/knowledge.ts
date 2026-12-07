@@ -41,10 +41,15 @@ export interface KnowledgeBase {
   embedding_revision?: string
   retrieval_top_k?: number
   retrieval_threshold?: number
+  native_parse_settings?: NativeParseSettings
   document_count: number
   chunk_count: number
   created_at: string
   updated_at: string
+}
+export interface NativeParseSettings {
+  max_chunk_characters: number
+  long_span_overlap_characters: number
 }
 export interface KnowledgeBaseInput {
   name: string
@@ -363,6 +368,22 @@ export async function deleteKnowledgeFolder(kbId: string, folderId: string): Pro
 export async function moveKnowledgeDocument(id: string, folderId: string | null): Promise<KnowledgeDocument> {
   return parseDocument(await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/folder', {
     method: 'PATCH', body: JSON.stringify({ folder_id: folderId }),
+  }))
+}
+
+export async function moveKnowledgeDocuments(
+  kbId: string, documentIds: string[], folderId: string | null,
+): Promise<number> {
+  const result = await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/documents/batch-folder', {
+    method: 'PATCH', body: JSON.stringify({ document_ids: documentIds, folder_id: folderId }),
+  })
+  if (!record(result) || !integerAtLeast(result.moved, 0)) return invalid()
+  return result.moved
+}
+
+export async function saveNativeParseSettings(kbId: string, settings: NativeParseSettings): Promise<KnowledgeBase> {
+  return parseBase(await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/native-parse-settings', {
+    method: 'PATCH', body: JSON.stringify(settings),
   }))
 }
 

@@ -9,6 +9,7 @@ from app.api.auth import ScopeDependency
 from app.api.knowledge import service as knowledge_service
 from app.schemas.document_control import (
     DocumentControlAcknowledgment,
+    DocumentControlActivityView,
     DocumentControlDecision,
     DocumentControlEventView,
     DocumentControlInbox,
@@ -39,6 +40,15 @@ async def get_library_events(
 ) -> list[DocumentControlEventView]:
     """分页读取单库真实文控操作日志。"""
     return await service(request).library_events(scope, kb_id, offset, limit)
+
+
+@router.get("/libraries/{kb_id}/activity", response_model=list[DocumentControlActivityView])
+async def get_library_activity(
+    kb_id: UUID, request: Request, scope: ScopeDependency,
+    offset: Annotated[int, Query(ge=0, le=10000)] = 0, limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> list[DocumentControlActivityView]:
+    """管理者分页查看文控、授权及索引时间线。"""
+    return await service(request).library_activity(scope, kb_id, offset, limit)
 
 
 @router.get("/inbox", response_model=DocumentControlInbox)

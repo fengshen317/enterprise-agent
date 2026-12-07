@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import ColumnElement, Select, and_, false, or_, select
+from sqlalchemy import ColumnElement, Select, and_, false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ApplicationError
@@ -17,9 +17,17 @@ from app.models.document_control import (
     DocumentControlRevision,
 )
 from app.models.identity import User, WorkspaceMembership
-from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeDocumentGrant
+from app.models.knowledge import (
+    KnowledgeBase,
+    KnowledgeDocument,
+    KnowledgeDocumentGrant,
+    KnowledgeIndexRun,
+    KnowledgeLibraryGrant,
+    KnowledgePermissionAudit,
+)
 from app.schemas.auth import ResourceScope
 from app.schemas.document_control import (
+    DocumentControlActivityView,
     DocumentControlEventView,
     DocumentControlInbox,
     DocumentControlIssueView,
@@ -240,6 +248,64 @@ class DocumentControlService:
                 actor_name=actor, event_type=event.event_type, occurred_at=event.occurred_at,
                 comment=event.comment,
             ) for event, name, version, actor in rows]
+
+    async def library_activity(
+        self, scope: ResourceScope, kb_id: UUID, offset: int, limit: int,
+    ) -> list[DocumentControlActivityView]:
+        """按全局时间顺序聚合三类真实记录，服务端裁剪授权详情。"""
+        async with self.factory() as session:
+            kb = await self._controlled_library(session, scope, kb_id)
+            await self.knowledge.require_library_action(session, scope, kb, "manage")
+            ceiling = offset + limit
+            controls = await session.execute(
+                select(DocumentControlEvent, KnowledgeDocument.name, User.display_name)
+                .join(KnowledgeDocument, KnowledgeDocument.id == DocumentControlEvent.document_id)
+                .join(User, User.id == DocumentControlEvent.actor_id)
+                .where(DocumentControlEvent.workspace_id == scope.workspace_id, KnowledgeDocument.kb_id == kb_id)
+                .order_by(DocumentControlEvent.occurred_at.desc(), DocumentControlEvent.id.desc()).limit(ceiling)
+            )
+            documents = select(KnowledgeDocument.id).where(
+                KnowledgeDocument.kb_id == kb_id, KnowledgeDocument.workspace_id == scope.workspace_id,
+            )
+            group_ids = set(await session.scalars(select(KnowledgeLibraryGrant.subject_id).where(
+                KnowledgeLibraryGrant.kb_id == kb_id, KnowledgeLibraryGrant.subject_type == "group",
+            )))
+            if kb.control_group_id:
+                group_ids.add(kb.control_group_id)
+            audits = await session.execute(
+                select(KnowledgePermissionAudit, User.display_name, KnowledgeDocument.name)
+                .join(User, User.id == KnowledgePermissionAudit.actor_id)
+                .outerjoin(KnowledgeDocument, KnowledgeDocument.id == KnowledgePermissionAudit.target_id)
+                .where(KnowledgePermissionAudit.workspace_id == scope.workspace_id,
+                       or_(KnowledgePermissionAudit.target_id.in_([kb_id, *group_ids]),
+                           KnowledgePermissionAudit.target_id.in_(documents)))
+                .order_by(KnowledgePermissionAudit.created_at.desc(), KnowledgePermissionAudit.id.desc())
+                .limit(ceiling)
+            )
+            runs = await session.execute(
+                select(KnowledgeIndexRun, KnowledgeDocument.name)
+                .join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeIndexRun.document_id)
+                .where(KnowledgeIndexRun.workspace_id == scope.workspace_id, KnowledgeIndexRun.kb_id == kb_id)
+                .order_by(func.coalesce(KnowledgeIndexRun.finished_at, KnowledgeIndexRun.started_at).desc(),
+                          KnowledgeIndexRun.id.desc()).limit(ceiling)
+            )
+            rows = [DocumentControlActivityView(
+                id=event.id, category="control", document_id=event.document_id, subject=name,
+                actor_name=actor, event_type=event.event_type, occurred_at=event.occurred_at,
+                comment=event.comment,
+            ) for event, name, actor in controls]
+            rows.extend(DocumentControlActivityView(
+                id=audit.id, category="permission", document_id=(audit.target_id if name else None),
+                subject=name or kb.name, actor_name=actor, event_type=audit.action,
+                occurred_at=audit.created_at,
+            ) for audit, actor, name in audits)
+            rows.extend(DocumentControlActivityView(
+                id=run.id, category="index", document_id=run.document_id, subject=name,
+                actor_name="索引服务", event_type=run.status, occurred_at=run.finished_at or run.started_at,
+                comment=run.error_code,
+            ) for run, name in runs)
+            rows.sort(key=lambda item: (item.occurred_at, item.id), reverse=True)
+            return rows[offset:ceiling]
 
     async def inbox(self, scope: ResourceScope) -> DocumentControlInbox:
         """以本人会话读取当前工作空间的审核与签收任务。"""

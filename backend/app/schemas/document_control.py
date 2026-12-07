@@ -97,6 +97,19 @@ class DocumentControlEventView(BaseModel):
     comment: str | None = None
 
 
+class DocumentControlActivityView(BaseModel):
+    """裁剪后的文控、授权与索引统一管理时间线。"""
+
+    id: UUID
+    category: Literal["control", "permission", "index"]
+    document_id: UUID | None = None
+    subject: str
+    actor_name: str
+    event_type: str
+    occurred_at: datetime
+    comment: str | None = None
+
+
 class DocumentControlReviewTask(BaseModel):
     """当前用户的一条审核任务。"""
 

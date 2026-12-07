@@ -59,6 +59,28 @@ export interface ControlEvent {
   comment: string | null
 }
 
+export interface ControlActivity {
+  id: string
+  category: 'control' | 'permission' | 'index'
+  document_id: string | null
+  subject: string
+  actor_name: string
+  event_type: string
+  occurred_at: string
+  comment: string | null
+}
+
+export async function listControlActivity(kbId: string, offset = 0): Promise<ControlActivity[]> {
+  const data = await requestJson('/api/document-control/libraries/' + encodeURIComponent(kbId)
+    + '/activity?' + new URLSearchParams({ offset: String(offset), limit: '50' }))
+  if (!Array.isArray(data) || !data.every(item => record(item) && typeof item.id === 'string'
+    && ['control', 'permission', 'index'].includes(String(item.category))
+    && nullableText(item.document_id) && typeof item.subject === 'string'
+    && typeof item.actor_name === 'string' && typeof item.event_type === 'string'
+    && typeof item.occurred_at === 'string' && nullableText(item.comment))) return invalid()
+  return data as ControlActivity[]
+}
+
 export async function listControlEvents(kbId: string, offset = 0): Promise<ControlEvent[]> {
   const data = await requestJson('/api/document-control/libraries/' + encodeURIComponent(kbId)
     + '/events?' + new URLSearchParams({ offset: String(offset), limit: '50' }))

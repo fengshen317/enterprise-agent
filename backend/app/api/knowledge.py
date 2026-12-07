@@ -20,6 +20,7 @@ from app.schemas.knowledge import (
     KnowledgeBaseInput,
     KnowledgeBaseView,
     KnowledgeChunkPage,
+    KnowledgeDocumentBatchFolder,
     KnowledgeDocumentFolder,
     KnowledgeDocumentPage,
     KnowledgeDocumentVersionView,
@@ -36,6 +37,7 @@ from app.schemas.knowledge import (
     KnowledgeRetrievalSettings,
     KnowledgeVersionActivation,
     KnowledgeVersionDiff,
+    NativeParseSettings,
     RetrievalTestInput,
     RetrievalTestResult,
 )
@@ -233,6 +235,22 @@ async def update_retrieval_settings(
 ) -> KnowledgeBaseView:
     """管理者保存单库检索默认值。"""
     return await service(request).set_retrieval_settings(scope, kb_id, body)
+
+
+@router.patch("/knowledge-bases/{kb_id}/native-parse-settings", response_model=KnowledgeBaseView)
+async def update_native_parse_settings(
+    kb_id: UUID, body: NativeParseSettings, request: Request, scope: ScopeDependency,
+) -> KnowledgeBaseView:
+    """管理者配置后续原生索引运行的真实分块参数。"""
+    return await service(request).set_native_parse_settings(scope, kb_id, body)
+
+
+@router.patch("/knowledge-bases/{kb_id}/documents/batch-folder")
+async def batch_move_document_folder(
+    kb_id: UUID, body: KnowledgeDocumentBatchFolder, request: Request, scope: ScopeDependency,
+) -> dict[str, int]:
+    """原子移动所选逻辑文件。"""
+    return {"moved": await service(request).move_documents_folder(scope, kb_id, body)}
 
 
 @router.post("/knowledge-bases/{kb_id}/delete", status_code=204)

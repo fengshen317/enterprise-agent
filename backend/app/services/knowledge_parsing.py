@@ -7,6 +7,7 @@ import re
 import subprocess
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass
 from email import policy
 from email.message import EmailMessage
@@ -59,6 +60,8 @@ _CHUNK_CHARS = 512
 _OVERLAP_CHARS = 64
 _MAX_CONTEXT_CHARS = 128
 _CHUNK_STRATEGY_ID = "native-structure-v1"
+_chunk_characters: ContextVar[int] = ContextVar("knowledge_chunk_characters", default=_CHUNK_CHARS)
+_overlap_characters: ContextVar[int] = ContextVar("knowledge_overlap_characters", default=_OVERLAP_CHARS)
 _CHUNK_RULES = {
     "pdf": "按原件物理页切分。扫描页和带图页面的补充 OCR 单独记录，保留原件页码。",
     "docx": "按章节、正文段落和表格行切分。插图 OCR 单独成块，保留原件段落或表格行位置。",
@@ -153,7 +156,9 @@ def _recognize_image(commands: _OcrCommands, image: Path, label: str, deadline: 
     return _OCR_CJK_SPACES.sub("", text)
 
 
-def native_chunk_strategy(filename: str) -> KnowledgeChunkStrategy:
+def native_chunk_strategy(
+    filename: str, max_chunk_characters: int = _CHUNK_CHARS, long_span_overlap_characters: int = _OVERLAP_CHARS,
+) -> KnowledgeChunkStrategy:
     """从文件格式和解析器常量生成当前策略说明。"""
     suffix = PurePath(filename).suffix.removeprefix(".").lower()
     format_name = {"md": "markdown", "htm": "html"}.get(suffix, suffix or "unknown")
@@ -161,8 +166,8 @@ def native_chunk_strategy(filename: str) -> KnowledgeChunkStrategy:
         id=_CHUNK_STRATEGY_ID,
         format=format_name,
         description=_CHUNK_RULES.get(format_name, "当前原生解析器暂未为此格式定义分块规则。"),
-        max_chunk_characters=_CHUNK_CHARS,
-        long_span_overlap_characters=_OVERLAP_CHARS,
+        max_chunk_characters=max_chunk_characters,
+        long_span_overlap_characters=long_span_overlap_characters,
         max_context_characters=_MAX_CONTEXT_CHARS,
     )
 
@@ -194,7 +199,7 @@ def _split_long_text(text: str, limit: int) -> Iterator[str]:
                 end = boundary + 1
                 break
         yield text[offset:end].strip()
-        offset = end - _OVERLAP_CHARS
+        offset = end - min(_overlap_characters.get(), limit // 2)
     if remainder := text[offset:].strip():
         yield remainder
 
@@ -208,7 +213,7 @@ def _pack_spans(
 ) -> Iterator[ParsedKnowledgeChunk]:
     """合并相邻小单元，保持章节、页面与非连续表格行的边界。"""
     prefix = f"{context[:_MAX_CONTEXT_CHARS]}\n" if context else ""
-    limit = _CHUNK_CHARS - len(prefix)
+    limit = _chunk_characters.get() - len(prefix)
     pieces: list[str] = []
     size = first = last = last_column = 0
 
@@ -982,6 +987,8 @@ def parse_knowledge_document(
     tesseract_command: str | None = None,
     pdftoppm_command: str | None = None,
     ocr_language: str = "chi_sim+eng",
+    max_chunk_characters: int = _CHUNK_CHARS,
+    long_span_overlap_characters: int = _OVERLAP_CHARS,
 ) -> list[ParsedKnowledgeChunk]:
     """从知识库原件生成文本及真实位置，遇到解析缺口时终止本次构建。
 
@@ -1010,6 +1017,11 @@ def parse_knowledge_document(
         if not re.fullmatch(r"\w+(?:\+\w+)*", ocr_language):
             raise KnowledgeParsingError("Word OCR 需要有效的语言配置")
         ocr = _OcrCommands("", tesseract_command, ocr_language)
+    if not 256 <= max_chunk_characters <= 2048 or not 0 <= long_span_overlap_characters <= 128:
+        raise KnowledgeParsingError("无效的原生分块配置")
+    # 解析在线程中运行；ContextVar 使不同知识库的分块配置不会相互串用。
+    chunk_token = _chunk_characters.set(max_chunk_characters)
+    overlap_token = _overlap_characters.set(long_span_overlap_characters)
     chunks: list[ParsedKnowledgeChunk] = []
     source = _document_chunks(extension, content, ocr)
     try:
@@ -1026,6 +1038,8 @@ def parse_knowledge_document(
         raise KnowledgeParsingError(f"文件内容无法读取或与 {extension or '文件扩展名'} 格式不符") from exc
     finally:
         source.close()
+        _chunk_characters.reset(chunk_token)
+        _overlap_characters.reset(overlap_token)
     if not chunks:
         raise KnowledgeParsingError("文件没有可用于建立索引的正文")
     return chunks

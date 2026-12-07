@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { beforeEach, expect, it, vi } from 'vitest'
-import { type LibraryWorkflow, getLibraryWorkflow, submitControlledVersion } from '../../api/documentControl'
+import { type LibraryWorkflow, getLibraryWorkflow, listControlActivity, submitControlledVersion } from '../../api/documentControl'
 import * as knowledge from '../../api/knowledge'
 import { listKnowledgeDrafts } from '../../api/knowledgeEditing'
 import { getLibraryPermissions, setLibraryOnlineEditing, updateLibraryPermissions } from '../../api/knowledgePermissions'
@@ -12,6 +12,7 @@ import ControlledLibrary from './ControlledLibrary.vue'
 vi.mock('../../api/documentControl', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/documentControl')>(),
   getLibraryWorkflow: vi.fn(),
+  listControlActivity: vi.fn(),
   submitControlledVersion: vi.fn(),
 }))
 vi.mock('../../api/knowledge', async importOriginal => ({
@@ -22,6 +23,9 @@ vi.mock('../../api/knowledge', async importOriginal => ({
   listAllKnowledgeBases: vi.fn(),
   createKnowledgeFolder: vi.fn(),
   moveKnowledgeDocument: vi.fn(),
+  moveKnowledgeDocuments: vi.fn(),
+  saveNativeParseSettings: vi.fn(),
+  reparseAllDocuments: vi.fn(),
   listDocumentVersions: vi.fn(),
   listKnowledgeDocuments: vi.fn(),
   parseKnowledgeDocument: vi.fn(),
@@ -86,6 +90,71 @@ beforeEach(() => {
   vi.mocked(knowledge.listKnowledgeFolders).mockResolvedValue([])
   vi.mocked(knowledge.listAllKnowledgeBases).mockResolvedValue([library])
   vi.mocked(listKnowledgeDrafts).mockResolvedValue({ items: [], editor_available: true })
+  vi.mocked(listControlActivity).mockResolvedValue([])
+})
+
+it('管理员批量归档当前目录文件，刷新后清除勾选', async () => {
+  vi.mocked(knowledge.moveKnowledgeDocuments).mockResolvedValue(1)
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.get('input[aria-label="选择 来料验收.pdf"]').setValue(true)
+    await view.findAll('button').find(button => button.text() === '批量移动')!.trigger('click')
+    await flushPromises()
+    expect(knowledge.moveKnowledgeDocuments).toHaveBeenCalledExactlyOnceWith('quality', ['v2'], null)
+    expect(view.text()).toContain('已归档 1 份文件')
+    expect(view.get('input[aria-label="选择 来料验收.pdf"]').element).toHaveProperty('checked', false)
+  } finally {
+    view.unmount()
+  }
+})
+
+it('库级解析策略保存后，日志页读取真实时间线', async () => {
+  vi.mocked(knowledge.getKnowledgeBase).mockResolvedValue({ ...library, native_parse_settings: {
+    max_chunk_characters: 768, long_span_overlap_characters: 32,
+  } })
+  vi.mocked(knowledge.saveNativeParseSettings).mockResolvedValue(library)
+  vi.mocked(listControlActivity).mockResolvedValue([{
+    id: 'run1', category: 'index', document_id: 'v2', subject: '来料验收.pdf', actor_name: '索引服务',
+    event_type: 'succeeded', occurred_at: timestamp, comment: null,
+  }])
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text() === '解析配置')!.trigger('click')
+    expect((view.get('input[min="256"]').element as HTMLInputElement).value).toBe('768')
+    await view.get('input[min="256"]').setValue('1024')
+    await view.get('[aria-label="解析配置"] form').trigger('submit')
+    await flushPromises()
+    expect(knowledge.saveNativeParseSettings).toHaveBeenCalledExactlyOnceWith('quality', {
+      max_chunk_characters: 1024, long_span_overlap_characters: 32,
+    })
+    await view.findAll('button').find(button => button.text() === '操作日志')!.trigger('click')
+    await flushPromises()
+    expect(listControlActivity).toHaveBeenCalledWith('quality', 0)
+    expect(view.get('[aria-label="操作日志"]').text()).toContain('索引完成')
+    await view.findAll('button').find(button => button.text() === '解析配置')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '操作日志')!.trigger('click')
+    await flushPromises()
+    expect(listControlActivity).toHaveBeenCalledTimes(2)
+  } finally {
+    view.unmount()
+  }
+})
+
+it('管理员可从解析配置批量重解析现行原件', async () => {
+  vi.mocked(knowledge.reparseAllDocuments).mockResolvedValue([{ ...published, status: 'uploaded' }])
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text() === '解析配置')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '重新解析全部现行文件')!.trigger('click')
+    await flushPromises()
+    expect(knowledge.reparseAllDocuments).toHaveBeenCalledExactlyOnceWith('quality')
+    expect(view.text()).toContain('已为 1 份现行文件安排重新解析')
+  } finally {
+    view.unmount()
+  }
 })
 
 it('真实目录归档的文件仅在所属目录显示，并在当前目录创建子目录', async () => {
