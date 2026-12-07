@@ -86,6 +86,22 @@ async def test_url_returns_before_process_exit_and_reuses_session(monkeypatch: p
     callback.assert_not_awaited()
 
 
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+async def test_complete_url_is_published_before_eof_for_both_line_endings(
+    monkeypatch: pytest.MonkeyPatch, line_ending: str,
+) -> None:
+    """CLI 输出 LF 或 CRLF 后，读取线程无需等待进程退出就能发布完整链接。"""
+    payload = (AUTH_URL + line_ending).encode()
+    script = f"import sys,time; sys.stdout.buffer.write({payload!r}); sys.stdout.buffer.flush(); time.sleep(30)"
+    session, _, _ = make_session(monkeypatch, script)
+    try:
+        result = await session.start()
+        assert result["state"] == "awaiting_user"
+        assert result["auth_url"] == AUTH_URL
+    finally:
+        await session.close()
+
+
 async def test_success_finishes_and_calls_health_check_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """扫码完成只回调一次，公开结果清除短期授权链接。
 

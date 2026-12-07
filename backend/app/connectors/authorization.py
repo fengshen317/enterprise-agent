@@ -215,7 +215,8 @@ class CliAuthorization:
             while chunk := stream.read1(4096):
                 buffered = (buffered + chunk.decode("utf-8", errors="replace"))[-_OUTPUT_LIMIT:]
                 # 管道可在授权码中间分块，只有完整结束的输出片段才能用于发布链接。
-                complete = re.sub(r"\S+$", "", buffered)
+                # $ 会在末尾换行前匹配，导致 LF 结尾的完整链接被误删；\Z 只匹配绝对末尾。
+                complete = re.sub(r"\S+\Z", "", buffered)
                 if not found_url and (url := _authorization_url(complete)):
                     self._events.put(("url", url))
                     found_url = True
