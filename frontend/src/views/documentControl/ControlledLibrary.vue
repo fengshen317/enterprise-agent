@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import { ApiError } from '../../api/client'
 import { canSubmitControlRevision, getLibraryWorkflow, listControlActivity, revisionLabels, submitControlledVersion, type ControlActivity, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
 import { createKnowledgeFolder, deleteKnowledgeFolder, getKnowledgeBase, getKnowledgeDocument, listAllKnowledgeBases, listKnowledgeDocuments, listKnowledgeFolders, moveKnowledgeDocument, moveKnowledgeDocuments, renameKnowledgeFolder, reparseAllDocuments, saveNativeParseSettings, type KnowledgeBase, type KnowledgeDocument, type KnowledgeFolder } from '../../api/knowledge'
@@ -21,17 +21,20 @@ import ControlVersion from './ControlVersion.vue'
 
 const props = defineProps<{ kbId: string }>()
 const auth = useAuthStore()
+const router = useRouter()
 const kb = ref<KnowledgeBase>()
 const documents = ref<KnowledgeDocument[]>([])
 const libraries = ref<KnowledgeBase[]>([])
 const folders = ref<KnowledgeFolder[]>([])
 const selectedFolder = ref<string | null>(null)
 const folderName = ref('')
+const folderAction = ref<'create' | 'rename' | null>(null)
 const folderBusy = ref(false)
 const folderError = ref('')
 const working = ref<KnowledgeDocument[]>([])
 const workflow = ref<LibraryWorkflow>()
 const query = ref('')
+const controlFilter = ref<'all' | 'review' | 'approved' | 'published' | 'draft'>('all')
 const workflowTab = ref<'current' | 'working' | 'issues' | 'retrieval' | 'parsing' | 'access' | 'logs'>('current')
 const inFileWorkspace = computed(() => ['current', 'working', 'issues'].includes(workflowTab.value))
 const events = ref<ControlActivity[]>([])
@@ -69,7 +72,10 @@ const draftName = ref('')
 const draftFormat = ref<'docx' | 'xlsx'>('docx')
 const draftFile = ref<File>()
 const draftBusy = ref(false)
-const listRevisionLabels = { ...revisionLabels, 'ready-for-review': '待送审', 'needs-reassignment': '待改派' }
+const listRevisionLabels = {
+  ...revisionLabels, review: '待审核', approved: '已批准', released: '已发布',
+  'ready-for-review': '待送审', 'needs-reassignment': '待改派',
+}
 const revisions = computed(() => new Map(workflow.value?.revisions.map(item => [item.document_id, item])))
 const allDocuments = computed(() => new Map([...documents.value, ...working.value].map(item => [item.id, item])))
 const publishedVersionByRoot = computed(() => new Map(documents.value.map(item => [item.version_root_id ?? item.id, item.version_number ?? 1])))
@@ -79,17 +85,60 @@ const pendingDocuments = computed(() => working.value.filter(item => {
   return status && status !== 'released' && status !== 'superseded'
     && (!published || (item.version_number ?? 1) > published)
 }))
+const scopedFolderIds = computed(() => {
+  if (!selectedFolder.value) return null
+  const ids = new Set([selectedFolder.value])
+  // 目录筛选包含所有子目录，与左侧树和原型中的“包含下级目录”一致。
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const folder of folders.value) {
+      if (folder.parent_id && ids.has(folder.parent_id) && !ids.has(folder.id)) {
+        ids.add(folder.id)
+        changed = true
+      }
+    }
+  }
+  return ids
+})
+const scopedDocuments = computed(() => {
+  const rows = workflowTab.value === 'working' ? pendingDocuments.value
+    : [...documents.value, ...(canSeeWorking.value ? pendingDocuments.value : [])]
+  return rows.filter(item => !scopedFolderIds.value || (item.folder_id && scopedFolderIds.value.has(item.folder_id)))
+})
+function controlCategory(file: KnowledgeDocument): 'review' | 'approved' | 'published' | 'draft' {
+  const status = listRevisionStatus(file)
+  if (status === 'released') return 'published'
+  if (status === 'approved') return 'approved'
+  if (status === 'review') return 'review'
+  return 'draft'
+}
+const controlCounts = computed(() => ({
+  all: scopedDocuments.value.length,
+  review: scopedDocuments.value.filter(file => controlCategory(file) === 'review').length,
+  approved: scopedDocuments.value.filter(file => controlCategory(file) === 'approved').length,
+  published: scopedDocuments.value.filter(file => controlCategory(file) === 'published').length,
+  draft: scopedDocuments.value.filter(file => controlCategory(file) === 'draft').length,
+}))
 const filtered = computed(() => {
   const search = query.value.trim().toLowerCase()
-  const rows = workflowTab.value === 'working' ? pendingDocuments.value : documents.value
-  return rows.filter(item => item.folder_id === selectedFolder.value || (!item.folder_id && selectedFolder.value === null))
+  return scopedDocuments.value.filter(item => controlFilter.value === 'all' || controlCategory(item) === controlFilter.value)
     .filter(item => item.name.toLowerCase().includes(search))
 })
 const folderFileCount = computed(() => new Set([...documents.value, ...working.value]
-  .filter(item => (item.folder_id ?? null) === selectedFolder.value)
+  .filter(item => !scopedFolderIds.value || (item.folder_id && scopedFolderIds.value.has(item.folder_id)))
   .map(item => item.version_root_id ?? item.id)).size)
 const batchDocumentIds = computed(() => filtered.value.filter(item => selectedFiles.value.includes(item.id)).map(item => item.id))
-const selectedFolderName = computed(() => folders.value.find(item => item.id === selectedFolder.value)?.name ?? '根目录')
+const selectedFolderName = computed(() => folders.value.find(item => item.id === selectedFolder.value)?.name ?? '全部文件')
+const folderTrail = computed(() => {
+  const result: KnowledgeFolder[] = []
+  let current = folders.value.find(item => item.id === selectedFolder.value)
+  while (current) {
+    result.unshift(current)
+    current = folders.value.find(item => item.id === current?.parent_id)
+  }
+  return result
+})
 const visibleFolders = computed(() => {
   const result: { folder: KnowledgeFolder; depth: number }[] = []
   const visit = (parentId: string | null, depth: number): void => {
@@ -102,7 +151,7 @@ const visibleFolders = computed(() => {
   return result
 })
 const childFolders = computed(() => folders.value.filter(item => item.parent_id === selectedFolder.value))
-const visibleDrafts = computed(() => drafts.value.filter(item => (item.folder_id ?? null) === selectedFolder.value
+const visibleDrafts = computed(() => drafts.value.filter(item => (!scopedFolderIds.value || (item.folder_id && scopedFolderIds.value.has(item.folder_id)))
   && item.name.toLowerCase().includes(query.value.trim().toLowerCase())))
 const failedDocuments = computed(() => [...documents.value, ...working.value].filter(item => item.status === 'failed'))
 const eventLabels: Record<string, string> = {
@@ -132,6 +181,34 @@ let timer: ReturnType<typeof setTimeout> | undefined
 
 function hasCapability(action: LibraryCapability): boolean {
   return kb.value?.capabilities?.includes(action) ?? !!kb.value?.can_manage
+}
+
+async function changeWorkspace(event: Event): Promise<void> {
+  auth.selectWorkspace((event.target as HTMLSelectElement).value)
+  await router.replace({ name: 'document-control' })
+}
+
+function openFolderDialog(action: 'create' | 'rename'): void {
+  folderName.value = action === 'rename' ? selectedFolderName.value : ''
+  folderError.value = ''
+  folderAction.value = action
+}
+
+function selectFolder(id: string | null): void {
+  selectedFolder.value = id
+  switchTab('current')
+  controlFilter.value = 'all'
+}
+
+function folderPath(folderId: string | null | undefined): string {
+  if (!folderId) return '根目录'
+  const names: string[] = []
+  let current = folders.value.find(item => item.id === folderId)
+  while (current) {
+    names.unshift(current.name)
+    current = folders.value.find(item => item.id === current?.parent_id)
+  }
+  return names.join(' / ') || '根目录'
 }
 
 async function load(quiet = false): Promise<void> {
@@ -235,6 +312,7 @@ async function createFolder(): Promise<void> {
     folders.value = [...folders.value, created]
     folderName.value = ''
     selectedFolder.value = created.id
+    folderAction.value = null
   } catch (value) {
     folderError.value = value instanceof Error ? value.message : '无法新建目录'
   } finally {
@@ -250,6 +328,7 @@ async function renameSelectedFolder(): Promise<void> {
     const changed = await renameKnowledgeFolder(props.kbId, selectedFolder.value, folderName.value.trim())
     folders.value = folders.value.map(item => item.id === changed.id ? changed : item)
     folderName.value = ''
+    folderAction.value = null
   } catch (value) {
     folderError.value = value instanceof Error ? value.message : '无法重命名目录'
   } finally {
@@ -479,29 +558,45 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
 </script>
 
 <template>
-  <RouterLink
-    class="document-control__back"
-    :to="{ name: 'document-control', query: { view: 'all' } }"
-  >← 管理受控库</RouterLink>
+  <div class="document-control__topbar">
+    <div class="document-control__breadcrumb">
+      <span>文控中心</span><span aria-hidden="true">›</span>
+      <button
+        type="button"
+        @click="selectFolder(null)"
+      >
+        {{ kb?.name ?? '受控文件库' }}
+      </button>
+      <template
+        v-for="folder in folderTrail"
+        :key="folder.id"
+      >
+        <span aria-hidden="true">›</span>
+        <button
+          type="button"
+          @click="selectFolder(folder.id)"
+        >
+          {{ folder.name }}
+        </button>
+      </template>
+    </div>
+    <RouterLink :to="{ name: 'document-control', query: { view: 'all' } }">管理受控库</RouterLink>
+  </div>
   <template v-if="kb">
     <header class="document-control__heading">
       <div>
-        <p class="document-control__eyebrow">
-          文控为主 · 知识增强 · {{ kb.control_kind === 'project' ? '项目库' : '部门库' }} · {{ kb.control_owner }}
-        </p>
-        <h1>{{ kb.name }}</h1>
-        <p v-if="kb.description">
-          {{ kb.description }}
-        </p>
+        <h1>文控中心</h1>
+        <p>按目录归档受控文件。原文、审批、版本与知识检索归属同一份文件。</p>
       </div>
       <div class="document-control__actions">
         <button
+          v-if="canContribute"
           type="button"
-          :disabled="kb.status !== 'ready'"
-          @click="questionOpen = true"
+          @click="openFolderDialog('create')"
         >
-          在此库提问
+          新建目录
         </button>
+        <RouterLink :to="{ name: 'document-control-inbox' }">我的待办</RouterLink>
         <button
           v-if="canContribute"
           type="button"
@@ -509,22 +604,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           :disabled="kb.status !== 'ready'"
           @click="upload = {}"
         >
-          上传入库
-        </button>
-        <button
-          v-if="canContribute && editorAvailable"
-          type="button"
-          :disabled="kb.status !== 'ready'"
-          @click="openDraftForm"
-        >
-          新建在线文档
-        </button>
-        <button
-          v-if="canManage"
-          type="button"
-          @click="permissionsOpen = true"
-        >
-          成员与权限
+          上传到目录
         </button>
       </div>
     </header>
@@ -532,55 +612,12 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       class="document-control__summary"
       aria-label="当前库概况"
     >
+      <span>{{ kb.name }} · {{ kb.control_kind === 'project' ? '项目库' : '部门库' }} · {{ kb.control_owner }}</span>
       <span>库权限：{{ kb.visibility === 'workspace' ? '工作空间' : '受限成员' }}</span>
       <span>现行文件 {{ documents.length }}</span>
       <span>可检索 {{ documents.filter(file => file.searchable).length }}</span>
       <span>目录 {{ folders.length }}</span>
     </div>
-    <nav
-      class="document-control__workspace-tabs"
-      aria-label="知识库工作区"
-    >
-      <button
-        type="button"
-        :aria-current="inFileWorkspace ? 'page' : undefined"
-        @click="switchTab('current')"
-      >
-        文件与文控
-      </button>
-      <button
-        v-if="canManage"
-        type="button"
-        :aria-current="workflowTab === 'retrieval' ? 'page' : undefined"
-        @click="switchTab('retrieval')"
-      >
-        检索配置
-      </button>
-      <button
-        v-if="canManage"
-        type="button"
-        :aria-current="workflowTab === 'parsing' ? 'page' : undefined"
-        @click="switchTab('parsing')"
-      >
-        解析配置
-      </button>
-      <button
-        v-if="canManage"
-        type="button"
-        :aria-current="workflowTab === 'access' ? 'page' : undefined"
-        @click="switchTab('access')"
-      >
-        权限
-      </button>
-      <button
-        v-if="canManage"
-        type="button"
-        :aria-current="workflowTab === 'logs' ? 'page' : undefined"
-        @click="switchTab('logs')"
-      >
-        运行日志
-      </button>
-    </nav>
     <p
       v-if="notice"
       class="document-control__notice"
@@ -598,11 +635,28 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       class="document-control__explorer"
       aria-label="文件库和目录"
     >
+      <label class="document-control__workspace-select">工作空间
+        <select
+          :value="auth.selectedWorkspaceId"
+          aria-label="切换工作空间"
+          @change="changeWorkspace"
+        >
+          <option
+            v-for="space in auth.session?.workspaces"
+            :key="space.id"
+            :value="space.id"
+          >{{ space.name }}</option>
+        </select>
+      </label>
+      <h2 class="document-control__tree-title">
+        文控中心
+      </h2>
       <nav
+        v-if="libraries.length > 1"
         class="document-control__explorer-libraries"
         aria-label="受控文件库"
       >
-        <h2>文控与知识库</h2>
+        <h3>受控库</h3>
         <RouterLink
           v-for="library in libraries"
           :key="library.id"
@@ -611,7 +665,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         >{{ library.name }} <small>{{ library.control_kind === 'project' ? '项目' : '部门' }}</small></RouterLink>
       </nav>
       <div class="document-control__explorer-folders">
-        <h2>{{ kb.name }} · 目录</h2>
+        <h3>文控目录 · 分类 / 部门 / 主题</h3>
         <div
           class="document-control__folder-list"
           role="group"
@@ -620,56 +674,39 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           <button
             type="button"
             :aria-pressed="selectedFolder === null"
-            @click="selectedFolder = null"
+            @click="selectFolder(null)"
           >
-            根目录
+            全部文件
           </button>
           <button
             v-for="entry in visibleFolders"
             :key="entry.folder.id"
             type="button"
             :aria-pressed="selectedFolder === entry.folder.id"
-            :style="{ paddingLeft: `${12 + entry.depth * 20}px` }"
-            @click="selectedFolder = entry.folder.id"
+            :style="{ paddingLeft: `${12 + entry.depth * 12}px` }"
+            @click="selectFolder(entry.folder.id)"
           >
             📁 {{ entry.folder.name }}
           </button>
         </div>
-        <form
-          v-if="canContribute"
-          class="document-control__folder-form"
-          @submit.prevent="createFolder"
+        <div
+          v-if="canManage && selectedFolder"
+          class="document-control__folder-tools"
         >
-          <input
-            v-model="folderName"
-            aria-label="目录名称"
-            placeholder="新目录名称"
-            maxlength="100"
-            :disabled="folderBusy"
-          />
           <button
-            type="submit"
-            :disabled="folderBusy || !folderName.trim()"
-          >
-            在此新建
-          </button>
-          <button
-            v-if="canManage && selectedFolder && folderName.trim()"
             type="button"
-            :disabled="folderBusy"
-            @click="renameSelectedFolder"
+            @click="openFolderDialog('rename')"
           >
             重命名
           </button>
           <button
-            v-if="canManage && selectedFolder"
             type="button"
             :disabled="folderBusy"
             @click="deleteSelectedFolder"
           >
             删除空目录
           </button>
-        </form>
+        </div>
         <p
           v-if="folderError"
           class="document-control__error"
@@ -678,58 +715,153 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           {{ folderError }}
         </p>
       </div>
+      <div class="document-control__tree-views">
+        <h3>工作视图</h3>
+        <RouterLink :to="{ name: 'document-control-inbox' }">我的待办</RouterLink>
+        <button
+          v-if="canManage"
+          type="button"
+          @click="switchTab('retrieval')"
+        >
+          检索就绪
+        </button>
+        <details class="document-control__tree-settings">
+          <summary>更多工作视图</summary>
+          <nav aria-label="更多文控操作">
+            <button
+              type="button"
+              @click="switchTab('current')"
+            >
+              文件与文控
+            </button>
+            <button
+              v-if="canSeeWorking"
+              type="button"
+              @click="switchTab('working'); controlFilter = 'all'"
+            >
+              待处理版本
+            </button>
+            <button
+              v-if="canPublish"
+              type="button"
+              @click="switchTab('issues')"
+            >
+              分发与签收
+            </button>
+            <button
+              v-if="canContribute && editorAvailable"
+              type="button"
+              @click="openDraftForm"
+            >
+              新建在线文档
+            </button>
+            <button
+              type="button"
+              @click="questionOpen = true"
+            >
+              在此库提问
+            </button>
+          </nav>
+        </details>
+        <details
+          v-if="canManage"
+          class="document-control__tree-settings"
+        >
+          <summary>知识库配置</summary>
+          <nav aria-label="知识库配置">
+            <button
+              type="button"
+              @click="switchTab('retrieval')"
+            >
+              检索配置
+            </button>
+            <button
+              type="button"
+              @click="switchTab('parsing')"
+            >
+              解析配置
+            </button>
+            <button
+              type="button"
+              @click="switchTab('access')"
+            >
+              权限
+            </button>
+            <button
+              type="button"
+              @click="permissionsOpen = true"
+            >
+              成员与权限
+            </button>
+            <button
+              type="button"
+              @click="switchTab('logs')"
+            >
+              运行日志
+            </button>
+          </nav>
+        </details>
+      </div>
+      <p class="document-control__tree-bottom">
+        <strong>一个文件，一条完整记录</strong>原文、版本、审批、检索都在这里
+      </p>
     </section>
     <div
       v-if="inFileWorkspace"
-      class="document-control__folder-heading"
+      class="document-control__workflow-strip"
+      aria-label="受控文件流程"
     >
-      <strong>{{ selectedFolderName }}</strong>
-      <span>{{ childFolders.length }} 个子目录 · {{ folderFileCount }} 份文件</span>
+      <span>草稿</span><span>送审</span><span>审核</span><span>批准</span><span>发布</span><span>版本留痕</span>
     </div>
-    <div
-      v-if="childFolders.length && ['current', 'working'].includes(workflowTab)"
-      class="document-control__folder-cards"
-      aria-label="下级目录"
-    >
-      <button
-        v-for="folder in childFolders"
-        :key="folder.id"
-        type="button"
-        @click="selectedFolder = folder.id"
+    <template v-if="inFileWorkspace">
+      <div
+        v-if="childFolders.length"
+        class="document-control__folder-heading"
       >
-        📁 <span>{{ folder.name }}</span> <span aria-hidden="true">›</span>
-      </button>
-    </div>
+        <h2>下级目录</h2><span>点击继续进入</span>
+      </div>
+      <div
+        v-if="childFolders.length"
+        class="document-control__folder-cards"
+        aria-label="下级目录"
+      >
+        <button
+          v-for="folder in childFolders"
+          :key="folder.id"
+          type="button"
+          @click="selectFolder(folder.id)"
+        >
+          📁 <span>{{ folder.name }}</span> <span aria-hidden="true">›</span>
+        </button>
+      </div>
+      <div class="document-control__folder-heading">
+        <h2>{{ selectedFolderName }} · 文件</h2>
+        <span>包含下级目录 · {{ folderFileCount }} 份文件</span>
+      </div>
+      <p
+        v-if="scopedDocuments.some(file => file.status === 'failed')"
+        class="document-control__parse-notice"
+        role="status"
+      >
+        该目录有文件解析失败，原文和文控记录仍可查。
+      </p>
+    </template>
     <div
       v-if="inFileWorkspace"
       class="document-control__toolbar"
     >
       <div
         class="document-control__segments"
-        aria-label="库内工作区"
+        aria-label="按文控状态筛选"
       >
         <button
+          v-for="filter in ([['all', '全部'], ['review', '待审核'], ['approved', '已批准'], ['published', '已发布'], ['draft', '草稿']] as const)"
+          :key="filter[0]"
           type="button"
-          :aria-pressed="workflowTab === 'current'"
-          @click="switchTab('current')"
+          :aria-pressed="controlFilter === filter[0]"
+          @click="controlFilter = filter[0]; switchTab('current')"
         >
-          现行文件
-        </button>
-        <button
-          v-if="canSeeWorking"
-          type="button"
-          :aria-pressed="workflowTab === 'working'"
-          @click="switchTab('working')"
-        >
-          待处理版本 <span v-if="pendingDocuments.length + drafts.length">{{ pendingDocuments.length + drafts.length }}</span>
-        </button>
-        <button
-          v-if="canPublish"
-          type="button"
-          :aria-pressed="workflowTab === 'issues'"
-          @click="switchTab('issues')"
-        >
-          分发与签收
+          {{ filter[1] }} <span>{{ controlCounts[filter[0]] }}</span>
         </button>
       </div>
       <div
@@ -741,7 +873,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           v-model="query"
           type="search"
           aria-label="搜索文件名称"
-          placeholder="搜索文件名称"
+          placeholder="当前目录内搜索"
         />
         <button
           type="button"
@@ -1011,10 +1143,10 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     <section
       v-else
       class="document-control__panel document-control__table-wrap"
-      :aria-label="workflowTab === 'working' ? '待处理版本' : '现行文件'"
+      :aria-label="workflowTab === 'working' ? '待处理版本' : '当前目录文控文件'"
     >
       <div
-        v-if="canManage && filtered.length"
+        v-if="canManage && filtered.length && selectedFiles.length"
         class="document-control__folder-form"
       >
         <span>已选 {{ batchDocumentIds.length }} 份文件（最多 100）</span>
@@ -1023,7 +1155,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           :disabled="filtered.length > 100"
           @click="selectedFiles = filtered.map(file => file.id)"
         >
-          全选当前目录
+          全选当前结果
         </button>
         <label>归档到
           <select
@@ -1060,29 +1192,20 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       >
         <thead>
           <tr>
-            <th
-              v-if="canManage"
-              scope="col"
-            >
-              选择
-            </th>
             <th scope="col">
-              文件名称
-            </th>
-            <th scope="col">
-              版本
+              文件名称 / 归档路径
             </th>
             <th scope="col">
               文控状态
             </th>
             <th scope="col">
-              解析状态
+              版本
             </th>
             <th scope="col">
-              访问权限
+              责任部门
             </th>
             <th scope="col">
-              {{ workflowTab === 'working' ? '更新时间' : '生效时间' }}
+              知识能力
             </th>
             <th scope="col">
               操作
@@ -1094,84 +1217,116 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             v-for="file in filtered"
             :key="file.id"
           >
-            <td v-if="canManage">
-              <input
-                type="checkbox"
-                :aria-label="`选择 ${file.name}`"
-                :checked="selectedFiles.includes(file.id)"
-                :disabled="selectedFiles.length >= 100 && !selectedFiles.includes(file.id)"
-                @change="toggleSelectedFile(file.id, ($event.target as HTMLInputElement).checked)"
-              />
-            </td>
             <td>
-              <button
-                type="button"
-                class="document-control__file-link"
-                @click="openVersion(file.id)"
-              >
-                {{ file.name }}
-              </button>
+              <div class="document-control__file-cell">
+                <input
+                  v-if="canManage"
+                  type="checkbox"
+                  :aria-label="`选择 ${file.name}`"
+                  :checked="selectedFiles.includes(file.id)"
+                  :disabled="selectedFiles.length >= 100 && !selectedFiles.includes(file.id)"
+                  @change="toggleSelectedFile(file.id, ($event.target as HTMLInputElement).checked)"
+                />
+                <span
+                  class="document-control__file-icon"
+                  aria-hidden="true"
+                >▤</span>
+                <div>
+                  <button
+                    type="button"
+                    class="document-control__file-link"
+                    @click="openVersion(file.id)"
+                  >
+                    {{ file.name }}
+                  </button>
+                  <small>{{ folderPath(file.folder_id) }} · {{ file.restricted ? '指定读者' : '继承库权限' }}</small>
+                </div>
+              </div>
             </td>
-            <td>V{{ file.version_number ?? 1 }}</td>
             <td>
               <span
                 class="document-control__badge"
                 :data-status="listRevisionStatus(file)"
               >{{ listRevisionLabels[listRevisionStatus(file)] }}</span>
             </td>
+            <td>V{{ file.version_number ?? 1 }}</td>
+            <td>{{ kb?.control_owner || '未设置' }}</td>
             <td>
               <span
+                v-if="file.original_available === false"
+                class="document-control__parse-stage"
+                data-status="failed"
+              >原件保存失败</span>
+              <span
+                v-else-if="controlCategory(file) !== 'published' && file.status !== 'failed'"
+                class="document-control__muted"
+              >发布后检索</span>
+              <span
+                v-else
                 class="document-control__parse-stage"
                 :data-status="file.status"
               >{{ parseStage(file) }}</span>
               <small
-                v-if="documentProcessing(file.status)"
+                v-if="file.status === 'failed'"
+                class="document-control__file-meta"
+              >原文可查看</small>
+              <small
+                v-if="controlCategory(file) === 'published' && documentProcessing(file.status)"
                 class="document-control__meta"
               >{{ progressLabel(file.progress) }}</small>
             </td>
-            <td>{{ file.restricted ? '指定读者' : '继承库权限' }}</td>
-            <td>{{ timeLabel(file.published_at || file.updated_at) }}</td>
             <td>
               <div class="document-control__row-actions">
                 <button
                   type="button"
+                  class="document-control__open-original"
                   @click="openVersion(file.id)"
                 >
-                  {{ workflowTab === 'working' ? '版本详情' : '查看原文' }}
+                  查看原文
                 </button>
-                <button
-                  v-if="canManage && kb?.visibility === 'workspace' && file.original_available && auth.session?.user.id"
-                  type="button"
-                  @click="readersDocument = file"
+                <details
+                  v-if="canManage || canSubmitReview(file)"
+                  class="document-control__row-more"
                 >
-                  读取权限
-                </button>
-                <button
-                  v-if="workflowTab === 'working' && canSubmitReview(file)"
-                  type="button"
-                  class="document-control__primary"
-                  :disabled="reviewBusy || loading"
-                  @click="openReview(file)"
-                >
-                  {{ listRevisionStatus(file) === 'needs-reassignment' ? '改派审批人' : '提交审批' }}
-                </button>
-                <label
-                  v-if="canManage"
-                  class="document-control__move"
-                >目录
-                  <select
-                    :value="file.folder_id ?? ''"
-                    :aria-label="`移动 ${file.name} 到目录`"
-                    @change="moveFile(file, $event)"
-                  >
-                    <option value="">根目录</option>
-                    <option
-                      v-for="entry in visibleFolders"
-                      :key="entry.folder.id"
-                      :value="entry.folder.id"
-                    >{{ '—'.repeat(entry.depth) }}{{ entry.folder.name }}</option>
-                  </select>
-                </label>
+                  <summary :aria-label="`${file.name} 更多操作`">
+                    ···
+                  </summary>
+                  <div>
+                    <button
+                      v-if="canManage && kb?.visibility === 'workspace' && file.original_available && auth.session?.user.id"
+                      type="button"
+                      @click="readersDocument = file"
+                    >
+                      读取权限
+                    </button>
+                    <button
+                      v-if="canSubmitReview(file)"
+                      type="button"
+                      class="document-control__primary"
+                      :disabled="reviewBusy || loading"
+                      @click="openReview(file)"
+                    >
+                      {{ listRevisionStatus(file) === 'needs-reassignment' ? '改派审批人' : '提交审批' }}
+                    </button>
+                    <label
+                      v-if="canManage"
+                      class="document-control__move"
+                    >目录
+                      <select
+                        :value="file.folder_id ?? ''"
+                        :aria-label="`移动 ${file.name} 到目录`"
+                        @change="moveFile(file, $event)"
+                      >
+                        <option value="">根目录</option>
+                        <option
+                          v-for="entry in visibleFolders"
+                          :key="entry.folder.id"
+                          :value="entry.folder.id"
+                        >{{ '—'.repeat(entry.depth) }}{{ entry.folder.name }}</option>
+                      </select>
+                    </label>
+                  </div>
+                </details>
               </div>
             </td>
           </tr>
@@ -1181,11 +1336,70 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         v-else
         class="document-control__empty"
       >
-        {{ query.trim() ? '没有匹配的文件。' : workflowTab === 'working' ? '暂无待处理版本。' : '暂无已发布的现行文件。' }}
+        {{ query.trim() ? '没有匹配的文件。' : workflowTab === 'working' ? '暂无待处理版本。' : '该目录当前没有匹配文件；可切换目录或筛选条件。' }}
       </p>
     </section>
+    <div
+      v-if="workflowTab !== 'issues'"
+      class="document-control__table-footer"
+    >
+      <span>{{ scopedDocuments.length }} 份文件 · {{ controlCounts.review }} 份待审核</span>
+      <span>上传保存原文；发布后生成检索分块</span>
+    </div>
+    <p
+      v-if="workflowTab !== 'issues'"
+      class="document-control__bottom-note"
+    >
+      目录决定归档位置；审批流程和检索状态跟随文件，不会因解析失败丢失原文。
+    </p>
   </template>
 
+  <ControlDialog
+    v-if="folderAction"
+    :title="folderAction === 'create' ? '新建目录' : '重命名目录'"
+    :busy="folderBusy"
+    compact
+    @close="folderAction = null"
+  >
+    <form
+      class="document-control__form"
+      @submit.prevent="folderAction === 'create' ? createFolder() : renameSelectedFolder()"
+    >
+      <p>所属库：{{ kb?.name }} · 上级目录：{{ selectedFolderName }}</p>
+      <label>目录名称
+        <input
+          v-model="folderName"
+          aria-label="目录名称"
+          maxlength="100"
+          required
+          :disabled="folderBusy"
+        />
+      </label>
+      <p
+        v-if="folderError"
+        class="document-control__error"
+        role="alert"
+      >
+        {{ folderError }}
+      </p>
+      <div class="document-control__actions">
+        <button
+          type="button"
+          :disabled="folderBusy"
+          @click="folderAction = null"
+        >
+          取消
+        </button>
+        <button
+          type="submit"
+          class="document-control__primary"
+          :disabled="folderBusy || !folderName.trim()"
+        >
+          {{ folderAction === 'create' ? '创建目录' : '保存名称' }}
+        </button>
+      </div>
+    </form>
+  </ControlDialog>
   <ControlQuestion
     v-if="kb && questionOpen"
     :kb-id="kb.id"

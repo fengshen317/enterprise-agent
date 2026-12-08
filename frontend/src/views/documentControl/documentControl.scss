@@ -6,25 +6,25 @@
   max-width: 1260px;
   color: $ink;
 
-  // 文控库工作区将库和目录常驻左侧，文件与配置共用右侧工作台。
-  &--library { position: relative; max-width: 1500px; padding-left: clamp(230px, 18vw, 270px); }
+  // 文档工作台以原型的 174px 目录树和 27px 内容边距为基准。
+  &--library { position: relative; max-width: none; min-height: 100dvh; padding: 0 27px 40px 201px; background: #f7f9f6; }
   &--library &__explorer {
-    position: absolute; top: 53px; left: 0; display: block;
-    width: clamp(210px, 17vw, 245px); margin: 0;
-    padding: 12px; border: 1px solid $line; border-radius: $panel-radius;
-    background: $surface;
+    position: absolute; inset: 0 auto 0 0; display: flex; flex-direction: column; gap: 6px;
+    width: 174px; min-height: 100%; margin: 0; padding: 25px 12px 18px;
+    border: 0; border-right: 1px solid #e0e7dc; border-radius: 0;
+    background: #edf2eb;
   }
   &--library &__explorer-libraries, &--library &__explorer-folders {
-    padding: 10px 4px; border: 0; border-radius: 0; background: transparent; box-shadow: none;
+    padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none;
   }
-  &--library &__explorer-libraries { border-bottom: 1px solid $line; }
-  &--library &__explorer h2 { margin-bottom: 10px; color: $muted; font-size: 12px; }
-  &--library &__folder-list { max-height: min(48dvh, 450px); }
-  &--library &__explorer &__folder-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  &--library &__explorer &__folder-form input { grid-column: 1 / -1; width: 100%; }
-  &--library &__heading { align-items: flex-start; margin-bottom: 13px; }
-  &--library &__heading h1 { font-size: clamp(25px, 2vw, 35px); }
-  &--library &__toolbar { align-items: flex-start; }
+  &--library &__explorer h3 { margin: 0; padding: 20px 10px 5px; color: #687b6e; font-size: 11px; font-weight: 500; letter-spacing: 1px; }
+  &--library &__folder-list { max-height: 455px; }
+  &--library &__heading { margin: 0 0 18px; padding-top: 27px; }
+  &--library &__heading h1 { font: 650 26px/1.3 'Segoe UI', 'PingFang SC', sans-serif; letter-spacing: -.6px; }
+  &--library &__heading p { max-width: 460px; margin-top: 8px; font-size: 12px; }
+  &--library &__heading &__actions { align-items: center; }
+  &--library &__heading &__actions a { display: inline-flex; align-items: center; min-height: 35px; padding: 7px 11px; border: 1px solid #e0e7dc; border-radius: 7px; background: white; color: #203c32; font-size: 12px; text-decoration: none; }
+  &--library &__heading button { min-height: 35px; font-size: 12px; }
   &__workspace-tabs { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 20px; border-bottom: 1px solid $line; }
   & &__workspace-tabs button {
     padding: 10px 3px; border: 0; border-bottom: 2px solid transparent;
@@ -38,6 +38,59 @@
   &__folder-cards button span:last-child { margin-left: auto; color: $green; }
   & button.document-control__file-link { padding: 0; border: 0; background: transparent; color: $ink; text-align: left; font-weight: 650; }
   & button.document-control__file-link:hover { color: $green; text-decoration: underline; }
+
+  &__topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 61px; margin: 0 -27px; padding: 0 27px; border-bottom: 1px solid #e0e7dc; color: #687b6e; font-size: 12px; }
+  &__topbar > a { flex: none; color: #17664f; text-decoration: none; }
+  &__breadcrumb { display: flex; align-items: center; gap: 8px; min-width: 0; overflow-x: auto; white-space: nowrap; }
+  & &__breadcrumb button { padding: 0; border: 0; background: transparent; color: inherit; font-size: 12px; }
+  & &__breadcrumb button:last-child { color: #203c32; font-weight: 600; }
+  &__workspace-select { display: grid; gap: 4px; padding: 0 8px 15px; border-bottom: 1px solid #e0e7dc; color: #687b6e; font-size: 12px; }
+  &__workspace-select select { width: 100%; padding: 0 1px; border: 0; background: transparent; color: #203c32; font-size: 12px; }
+  &__tree-title { padding: 10px; font-size: 17px !important; font-weight: 650; }
+  &__explorer-libraries a, &__tree-views > a, &__tree-views > button, &__tree-settings summary, &__tree-settings nav button {
+    display: flex; align-items: center; width: 100%; min-height: 31px; padding: 7px 10px; border: 0; border-radius: 7px;
+    background: transparent; color: #203c32; font-size: 12px; text-align: left; text-decoration: none;
+  }
+  &__explorer-libraries a[aria-current='page'], &__tree-views > button[aria-current='page'] { background: #fff; color: #17664f; box-shadow: 0 1px 3px #163a2926; font-weight: 600; }
+  &__explorer-libraries small { font-size: 10px; }
+  &--library &__folder-list button { min-height: 31px; padding-block: 7px; font-size: 12px; }
+  &__tree-settings summary { cursor: pointer; }
+  &__tree-settings nav { padding-left: 8px; }
+  &__tree-settings nav button { font-size: 11px; }
+  &__tree-bottom { margin-top: auto; padding: 16px 9px 0; border-top: 1px solid #e0e7dc; color: #687b6e; font-size: 11px; }
+  &__tree-bottom strong { display: block; margin-bottom: 5px; color: #203c32; font-size: 12px; font-weight: 500; }
+  &__folder-tools { display: flex; flex-wrap: wrap; gap: 4px; }
+  & &__folder-tools button { padding: 4px; font-size: 10px; }
+  &--library &__summary { display: none; }
+  &__workflow-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding: 12px 14px; margin: 18px 0 20px; border: 1px solid #e0e7dc; border-radius: 8px; background: #fff; color: #687b6e; font-size: 11px; }
+  &__workflow-strip span + span::before { content: '›'; margin-right: 7px; color: #687b6e; }
+  &__workflow-strip span:nth-child(3) { color: #17664f; font-weight: 600; }
+  &--library &__folder-heading { justify-content: space-between; margin-bottom: 11px; }
+  &--library &__folder-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  &--library &__folder-heading span { font-size: 11px; }
+  &--library &__folder-cards { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); margin-bottom: 20px; }
+  &--library &__folder-cards button { min-height: 54px; padding: 10px 12px; border: 1px solid #e0e7dc; border-radius: 7px; background: #fff; font-size: 12px; }
+  &__parse-notice { padding: 11px 12px; margin: 0 0 17px; border-radius: 7px; background: #faf3e1; color: #8d651b; font-size: 12px; }
+  &--library &__toolbar { align-items: center; margin-bottom: 10px; }
+  &--library &__segments { gap: 3px; }
+  &--library &__segments button { padding: 5px 9px; border: 0; border-radius: 5px; background: transparent; color: #687b6e; font-size: 12px; }
+  &--library &__segments button[aria-pressed='true'] { background: #e2ece1; color: #17664f; font-weight: 600; }
+  &--library &__toolbar input[type='search'] { width: 168px; min-height: 32px; font-size: 12px; }
+  &__secondary-actions { display: flex; gap: 7px; margin-bottom: 9px; }
+  & &__secondary-actions button { padding: 3px 6px; border: 0; background: transparent; color: #687b6e; font-size: 11px; }
+  &--library &__table-wrap { border: 1px solid #e0e7dc; border-radius: 9px; background: #fff; }
+  &--library &__table { min-width: 720px; font-size: 12px; }
+  &--library &__table th { padding: 11px 12px; background: #edf2eb; color: #687b6e; font-size: 11px; font-weight: 500; }
+  &--library &__table td { padding: 18px 12px; border-top: 1px solid #e0e7dc; }
+  &--library &__table th:first-child { width: 33%; }
+  &--library &__table th:nth-child(2) { width: 12%; }
+  &--library &__table th:nth-child(4) { width: 12%; }
+  &--library &__table th:last-child { width: 20%; }
+  &__file-cell { display: flex; align-items: center; gap: 10px; min-width: 190px; }
+  &__file-cell small, &__file-meta { display: block; margin-top: 4px; color: #687b6e; font-size: 11px; }
+  &__file-icon { display: grid; flex: none; place-items: center; width: 31px; height: 36px; border: 1px solid #e0e7dc; border-radius: 7px; background: #f7f9f6; color: #687b6e; }
+  &__table-footer { display: flex; justify-content: space-between; gap: 10px; padding: 14px 1px; color: #687b6e; font-size: 11px; }
+  &__bottom-note { margin-top: 15px; padding-top: 14px; border-top: 1px solid #e0e7dc; color: #687b6e; font-size: 11px; }
 
   p { line-height: 1.65; }
   h1 { @include page-title; margin: 0; }
@@ -235,9 +288,31 @@
     &__heading &__actions { justify-content: flex-start; }
   }
 
-  @media (max-width: 1100px) {
-    &--library { padding-left: clamp(16px, 3vw, 32px); }
-    &--library &__explorer { position: static; width: auto; margin-bottom: 18px; }
-    &--library &__explorer-libraries, &--library &__explorer-folders { padding: 8px 4px; }
+  @media (max-width: 760px) {
+    &--library { padding: 0 16px 28px; }
+    &--library &__explorer { position: static; width: auto; min-height: 0; padding: 12px; margin: 0 -16px 14px; border-right: 0; border-bottom: 1px solid #e0e7dc; }
+    &--library &__folder-list { display: flex; gap: 4px; max-height: none; overflow-x: auto; }
+    &--library &__folder-list button { flex: none; width: auto; white-space: nowrap; }
+    &--library &__tree-bottom { display: none; }
+    &--library &__topbar { margin: 0 -16px; padding-inline: 16px; }
+    &--library &__table-footer { flex-wrap: wrap; }
   }
+}
+
+.document-control--library {
+  .document-control__table { table-layout: auto; }
+  .document-control__table td { padding-block: 13px; }
+  button.document-control__file-link, button.document-control__open-original {
+    min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; font-size: 12px;
+  }
+  button.document-control__file-link { color: #203c32; }
+  button.document-control__open-original { color: #17664f; white-space: nowrap; }
+  button.document-control__open-original::after { content: '↗'; margin-left: 4px; }
+  .document-control__segments button { border: 0; box-shadow: none; }
+  .document-control__segments button[aria-pressed='true'] { border: 0; background: #e2ece1; color: #17664f; }
+  .document-control__row-actions { align-items: center; gap: 9px; flex-wrap: nowrap; }
+  .document-control__row-more { position: relative; }
+  .document-control__row-more summary { display: grid; place-items: center; width: 22px; min-height: 22px; border-radius: 5px; color: #687b6e; list-style: none; font-size: 16px; }
+  .document-control__row-more[open] > div { position: absolute; z-index: 3; right: 0; display: grid; gap: 5px; min-width: 160px; padding: 8px; border: 1px solid #e0e7dc; border-radius: 7px; background: #fff; box-shadow: 0 5px 18px #163a2926; }
+  .document-control__row-more .document-control__move { min-width: 140px; }
 }

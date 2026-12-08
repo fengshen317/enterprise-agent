@@ -16,6 +16,7 @@ const inInbox = computed(() => route.name === 'document-control-inbox')
     :class="{ 'document-control--library': Boolean(kbId) && !inInbox }"
   >
     <nav
+      v-if="!kbId"
       class="document-control__nav"
       aria-label="知识库导航"
     >

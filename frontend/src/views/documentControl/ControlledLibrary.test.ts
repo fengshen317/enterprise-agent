@@ -9,6 +9,11 @@ import { useAuthStore } from '../../stores/auth'
 import { settingsFromForm, defaultParserForm } from '../knowledge/knowledgeUi'
 import ControlledLibrary from './ControlledLibrary.vue'
 
+vi.mock('vue-router', async importOriginal => ({
+  ...await importOriginal<typeof import('vue-router')>(),
+  useRouter: () => ({ replace: vi.fn() }),
+}))
+
 vi.mock('../../api/documentControl', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/documentControl')>(),
   getLibraryWorkflow: vi.fn(),
@@ -157,7 +162,7 @@ it('管理员可从解析配置批量重解析现行原件', async () => {
   }
 })
 
-it('真实目录归档的文件仅在所属目录显示，并在当前目录创建子目录', async () => {
+it('全部文件包含子目录归档，并能在当前目录创建子目录', async () => {
   const folder: knowledge.KnowledgeFolder = {
     id: 'f1', kb_id: 'quality', parent_id: null, name: '制度', created_at: timestamp, updated_at: timestamp,
   }
@@ -169,14 +174,39 @@ it('真实目录归档的文件仅在所属目录显示，并在当前目录创�
   const view = openLibrary(true)
   try {
     await flushPromises()
-    expect(view.find('tbody').exists()).toBe(false)
+    expect(view.get('tbody').text()).toContain(published.name)
     await view.findAll('.document-control__folder-list button').find(button => button.text().includes('制度'))!.trigger('click')
     expect(view.get('tbody').text()).toContain(published.name)
+    await view.findAll('button').find(button => button.text() === '新建目录')!.trigger('click')
     await view.get('input[aria-label="目录名称"]').setValue('质量记录')
-    await view.get('.document-control__folder-form').trigger('submit')
+    await view.get('dialog form').trigger('submit')
     await flushPromises()
     expect(knowledge.createKnowledgeFolder).toHaveBeenCalledExactlyOnceWith('quality', '质量记录', 'f1')
     expect(view.text()).toContain('质量记录')
+  } finally {
+    view.unmount()
+  }
+})
+
+it('文档工作台按原型展示六列与真实文控状态筛选', async () => {
+  vi.mocked(getLibraryWorkflow).mockResolvedValue({
+    ...workflow, revisions: [{ ...workflow.revisions[0]!, status: 'review' }],
+  })
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    expect(view.findAll('thead th').map(cell => cell.text())).toEqual([
+      '文件名称 / 归档路径', '文控状态', '版本', '责任部门', '知识能力', '操作',
+    ])
+    expect(view.findAll('tbody tr')).toHaveLength(2)
+    expect(view.get('[aria-label="按文控状态筛选"]').text()).toContain('待审核 1')
+    await view.findAll('[aria-label="按文控状态筛选"] button')
+      .find(button => button.text().startsWith('待审核'))!.trigger('click')
+    expect(view.findAll('tbody tr')).toHaveLength(1)
+    expect(view.get('tbody').text()).toContain('V3')
+    await view.findAll('[aria-label="按文控状态筛选"] button')
+      .find(button => button.text().startsWith('已发布'))!.trigger('click')
+    expect(view.get('tbody').text()).toContain('V2')
   } finally {
     view.unmount()
   }
@@ -237,7 +267,7 @@ it('对解析完成的草稿发起重解析后留在详情中查看待处理状�
   try {
     await flushPromises()
     await view.findAll('button').find(button => button.text().startsWith('待处理版本'))!.trigger('click')
-    await view.findAll('tbody button').find(button => button.text() === '版本详情')!.trigger('click')
+    await view.findAll('tbody button').find(button => button.text() === '查看原文')!.trigger('click')
     await flushPromises()
     expect(view.get('dialog').text()).toContain('提交审批')
     await view.findAll('dialog button').find(button => button.text() === '重新解析')!.trigger('click')
@@ -288,7 +318,7 @@ it('解析完成后从待处理列表直接选择审批人并送审', async () =
     await flushPromises()
     expect(submitControlledVersion).toHaveBeenCalledExactlyOnceWith(draft.id, 'reviewer')
     expect(view.find('dialog').exists()).toBe(false)
-    expect(view.get('tbody tr').text()).toContain('待审批')
+    expect(view.get('tbody tr').text()).toContain('待审核')
     expect(view.get('tbody tr').text()).not.toContain('提交审批')
   } finally {
     view.unmount()
@@ -321,7 +351,7 @@ it('待处理列表根据服务端资格显示改派，并排除已失去权限�
     await dialog.get('form').trigger('submit')
     await flushPromises()
     expect(submitControlledVersion).toHaveBeenCalledExactlyOnceWith(draft.id, 'reviewer')
-    expect(view.get('tbody tr').text()).toContain('待审批')
+    expect(view.get('tbody tr').text()).toContain('待审核')
     expect(view.get('tbody tr').text()).not.toContain('改派审批人')
   } finally {
     view.unmount()
@@ -340,7 +370,7 @@ it('上传可指定读者，库管理员可从受限文件行调整读取名单'
   const view = openLibrary(true)
   try {
     await flushPromises()
-    await view.findAll('button').find(button => button.text() === '上传入库')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '上传到目录')!.trigger('click')
     const upload = view.get('dialog.control-dialog')
     const file = new File(['示例'], '机密说明.txt', { type: 'text/plain' })
     const input = upload.get('input[type="file"]')
@@ -357,7 +387,7 @@ it('上传可指定读者，库管理员可从受限文件行调整读取名单'
     expect(knowledge.uploadKnowledgeDocument).toHaveBeenCalledExactlyOnceWith('quality', file, ['admin', 'reader'],
       expect.objectContaining({ idempotencyKey: expect.any(String) }), null)
 
-    await view.findAll('button').find(button => button.text() === '现行文件')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '文件与文控')!.trigger('click')
     await view.findAll('tbody button').find(button => button.text() === '读取权限')!.trigger('click')
     await flushPromises()
     const editor = view.get('[aria-label="文档读取权限"]')
