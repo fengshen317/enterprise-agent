@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { documentFileUrl, readDocumentText, type KnowledgeBase, type KnowledgeDocument } from '../../api/knowledge'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { documentFileUrl, readDocumentText, type KnowledgeBase, type KnowledgeChunkItem, type KnowledgeDocument } from '../../api/knowledge'
+import { knowledgeLocation } from '../../utils/knowledgeLocation'
 import { contentReadOnly, formatSize, timeLabel } from './knowledgeUi'
 import DocumentVersionHistory from './DocumentVersionHistory.vue'
+
+// PDF 阅读器只在分块对照时加载，普通原文预览无需承担渲染包体积。
+const PdfSourcePreview = defineAsyncComponent(() => import('./PdfSourcePreview.vue'))
 
 const props = defineProps<{
   document: KnowledgeDocument
@@ -11,6 +15,8 @@ const props = defineProps<{
   openVersionUpload?: boolean
   initialPage?: number
   embedded?: boolean
+  selectedChunk?: KnowledgeChunkItem
+  interactivePdf?: boolean
 }>()
 const emit = defineEmits<{ close: []; published: [message: string] }>()
 const section = ref(props.initialSection ?? 'original')
@@ -29,6 +35,35 @@ const error = ref('')
 const retry = ref(0)
 const page = ref(props.initialPage ?? 1)
 const pageInput = ref(page.value)
+const pdfPageCount = ref<number>()
+const pdfHighlightState = ref<'area' | 'text' | 'partial' | 'none'>('none')
+const reader = ref<HTMLElement>()
+const textLines = computed(() => text.value.split('\n'))
+const selectedLocation = computed(() => knowledgeLocation(props.selectedChunk?.positions ?? []))
+const selectedTextRange = computed(() => {
+  for (const value of props.selectedChunk?.positions ?? []) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+    const position = value as Record<string, unknown>
+    if (position.kind !== 'text' || !Number.isSafeInteger(position.line_start)) continue
+    const first = Number(position.line_start)
+    const last = Number(position.line_end ?? first)
+    if (first > 0 && last >= first) return { first, last }
+  }
+  return undefined
+})
+const selectionHint = computed(() => {
+  if (!props.selectedChunk) return ''
+  if (isText.value && selectedTextRange.value) return `已定位到${selectedLocation.value.label || '原文行号'}`
+  if (isPdf.value && pdfHighlightState.value === 'area') return '已高亮分块对应的原文区域。'
+  if (isPdf.value && pdfHighlightState.value === 'text') return '已高亮 PDF 中匹配的分块文字。'
+  if (isPdf.value && pdfHighlightState.value === 'partial') return '已高亮 PDF 中匹配的文字片段，请核对原文。'
+  if (isPdf.value && selectedLocation.value.page && page.value !== selectedLocation.value.page) {
+    return `选中分块位于第 ${selectedLocation.value.page} 页，当前为第 ${page.value} 页。`
+  }
+  if (selectedLocation.value.page) return `已跳转到${selectedLocation.value.label}；此文档暂无页内高亮坐标。`
+  if (selectedLocation.value.label) return `${selectedLocation.value.label}；当前预览无法精确定位。`
+  return '此分块暂无原文定位。'
+})
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 const textTypes = new Set(['text/plain', 'text/markdown'])
 const mime = computed(() => shown.value.mime.split(';')[0].trim().toLowerCase())
@@ -51,7 +86,15 @@ async function focusPanel(): Promise<void> {
 }
 
 function goToPage(): void {
-  if (Number.isSafeInteger(pageInput.value) && pageInput.value >= 1) page.value = pageInput.value
+  if (Number.isSafeInteger(pageInput.value) && pageInput.value >= 1
+    && (!pdfPageCount.value || pageInput.value <= pdfPageCount.value)) page.value = pageInput.value
+}
+
+function movePage(direction: -1 | 1): void {
+  const target = page.value + direction
+  if (target < 1 || (pdfPageCount.value && target > pdfPageCount.value)) return
+  page.value = target
+  pageInput.value = target
 }
 
 function closeOnEscape(event: KeyboardEvent): void {
@@ -74,7 +117,23 @@ watch(() => props.document.id, () => {
 watch(() => shown.value.id, () => {
   page.value = props.initialPage ?? 1
   pageInput.value = page.value
+  pdfPageCount.value = undefined
+  pdfHighlightState.value = 'none'
   void focusPanel()
+})
+watch(() => props.selectedChunk, chunk => {
+  pdfHighlightState.value = 'none'
+  if (!chunk) return
+  const target = knowledgeLocation(chunk.positions ?? []).page
+  if (target && isPdf.value) {
+    page.value = target
+    pageInput.value = target
+  }
+})
+watch([selectedTextRange, text], async ([range, content]) => {
+  if (!range || !content || !isText.value) return
+  await nextTick()
+  reader.value?.querySelector<HTMLElement>(`[data-source-line="${range.first}"]`)?.scrollIntoView?.({ block: 'center' })
 })
 watch([() => shown.value.id, () => isText.value && !unavailable.value && section.value === 'original', retry],
   async ([id, previewText], _previous, onCleanup) => {
@@ -138,7 +197,7 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
       </button>
     </header>
     <div
-      v-if="!embedded || (isPdf && !unavailable && !compact)"
+      v-if="!embedded || (isPdf && !unavailable && (!compact || interactivePdf))"
       class="document-preview__toolbar"
     >
       <nav
@@ -163,19 +222,37 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
       </nav>
       <span v-else-if="!embedded">原文</span>
       <form
-        v-if="section === 'original' && isPdf && !unavailable && !compact"
+        v-if="section === 'original' && isPdf && !unavailable && (!compact || interactivePdf)"
         class="document-preview__pages"
         @submit.prevent="goToPage"
       >
+        <button
+          v-if="interactivePdf"
+          type="button"
+          :disabled="page <= 1"
+          @click="movePage(-1)"
+        >
+          上一页
+        </button>
         <label>页码 <input
           v-model.number="pageInput"
           type="number"
           min="1"
+          :max="pdfPageCount"
           step="1"
           required
         /></label>
         <button type="submit">
           跳转
+        </button>
+        <span v-if="interactivePdf && pdfPageCount">/ {{ pdfPageCount }}</span>
+        <button
+          v-if="interactivePdf"
+          type="button"
+          :disabled="!pdfPageCount || page >= pdfPageCount"
+          @click="movePage(1)"
+        >
+          下一页
         </button>
       </form>
     </div>
@@ -189,9 +266,17 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
     />
     <div
       v-else
+      ref="reader"
       class="document-preview__reader"
       :aria-busy="loading"
     >
+      <p
+        v-if="selectionHint"
+        class="document-preview__selection-hint"
+        role="status"
+      >
+        {{ selectionHint }}
+      </p>
       <p
         v-if="unavailable"
         class="document-preview__message"
@@ -219,6 +304,14 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
           重试
         </button>
       </p>
+      <PdfSourcePreview
+        v-else-if="isPdf && interactivePdf"
+        :url="documentFileUrl(shown.id, false, officePreview)"
+        :page="page"
+        :selected-chunk="selectedChunk"
+        @page-count="pdfPageCount = $event"
+        @highlight-state="pdfHighlightState = $event"
+      />
       <iframe
         v-else-if="isPdf && !compact"
         :key="pdfUrl"
@@ -250,7 +343,12 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
         >
           预览显示开头 256 KB。可下载完整原文。
         </p>
-        <pre v-if="text">{{ text }}</pre>
+        <pre v-if="text"><span
+          v-for="(line, index) in textLines"
+          :key="index"
+          :data-source-line="index + 1"
+          :class="{ 'document-preview__highlight-line': selectedTextRange && index + 1 >= selectedTextRange.first && index + 1 <= selectedTextRange.last }"
+        >{{ line }}</span></pre>
         <p
           v-else
           class="document-preview__message"
@@ -312,6 +410,9 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
   &__reader iframe { display: block; width: 100%; height: 100%; border: 0; }
   &__reader img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
   &__reader pre { padding: 16px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.75 $log-mono; }
+  &__reader pre span { display: block; min-height: 1.75em; }
+  &__highlight-line { background: $selection; box-shadow: -4px 0 $green; }
+  &__selection-hint { position: sticky; top: 0; z-index: 1; margin: 0; padding: 7px 12px; background: $selection; color: $green; font-size: 12px; }
   &__message { padding: 16px; font-size: 13px; line-height: 1.65; color: $muted; }
   &__footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; padding: 11px 14px; border-top: 1px solid $line; }
 }

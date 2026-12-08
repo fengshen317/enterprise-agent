@@ -165,6 +165,9 @@ const canContribute = computed(() => hasCapability('contribute'))
 const canManage = computed(() => hasCapability('manage'))
 const canPublish = computed(() => hasCapability('publish'))
 const canSeeWorking = computed(() => canContribute.value || canManage.value || canPublish.value)
+const showFirstUpload = computed(() => canContribute.value && kb.value?.status === 'ready'
+  && workflowTab.value === 'current' && controlFilter.value === 'all' && !selectedFolder.value && !query.value.trim()
+  && !error.value && !drafts.value.length && !allDocuments.value.size && !workflow.value?.revisions.length)
 const reviewerCandidates = computed(() => {
   const candidates = workflow.value?.reviewers ?? workflow.value?.members ?? []
   const excluded = revisions.value.get(reviewDocumentId.value ?? '')?.ineligible_reviewer_ids ?? []
@@ -1341,6 +1344,20 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           </tr>
         </tbody>
       </table>
+      <div
+        v-else-if="showFirstUpload"
+        class="document-control__empty"
+      >
+        <strong>还没有文件</strong>
+        <p>上传后先保存为草稿，审批发布并完成解析后即可用于知识检索。</p>
+        <button
+          type="button"
+          class="document-control__primary"
+          @click="upload = {}"
+        >
+          上传第一份文件
+        </button>
+      </div>
       <p
         v-else
         class="document-control__empty"

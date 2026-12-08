@@ -71,6 +71,7 @@ class ChunkInfo:
 
     content: str
     available: bool = True
+    positions: list[object] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -619,7 +620,22 @@ class RagflowClient:
             available = item.get("available")
             if not isinstance(available, bool):
                 available = item.get("available_int") != 0
-            chunks.append(ChunkInfo(content=content, available=available))
+            positions: list[object] = []
+            raw_positions = item.get("positions")
+            if isinstance(raw_positions, list):
+                for raw_position in raw_positions:
+                    if not isinstance(raw_position, list) or len(raw_position) != 5:
+                        continue
+                    page_number, *rect = raw_position
+                    if not isinstance(page_number, int) or isinstance(page_number, bool) or page_number < 1:
+                        continue
+                    if not all(isinstance(coordinate, (int, float)) and not isinstance(coordinate, bool)
+                               for coordinate in rect):
+                        continue
+                    # 远端坐标保留来源标识，不能与原生解析坐标混用。
+                    positions.append({"kind": "pdf", "page": page_number, "rect": rect,
+                                      "coordinate_system": "ragflow"})
+            chunks.append(ChunkInfo(content=content, available=available, positions=positions))
         total = data.get("total") if isinstance(data, dict) else None
         return ChunkPage(total=int(total) if isinstance(total, int) else len(chunks), chunks=chunks)
 

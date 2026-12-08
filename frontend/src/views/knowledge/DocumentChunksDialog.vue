@@ -1,46 +1,25 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
-import {
-  listDocumentChunks,
-  type KnowledgeChunkPage,
-  type KnowledgeDocument,
-} from '../../api/knowledge'
+import { ref } from 'vue'
+import type { KnowledgeChunkItem, KnowledgeDocument } from '../../api/knowledge'
+import ControlChunks from '../documentControl/ControlChunks.vue'
+import DocumentPreview from './DocumentPreview.vue'
 
-const props = defineProps<{ document: KnowledgeDocument }>()
+defineProps<{ document: KnowledgeDocument }>()
 const emit = defineEmits<{ close: [] }>()
-const page = ref<KnowledgeChunkPage | null>(null)
-const loading = ref(false)
-const error = ref('')
-const PAGE_SIZE = 20
-let alive = true
-let revision = 0
+const selectedChunk = ref<KnowledgeChunkItem>()
+const selectedNumber = ref<number | null>(null)
+const mobilePane = ref<'original' | 'chunks'>('chunks')
 
-function handleError(value: unknown): void {
-  error.value = value instanceof Error ? value.message : '无法读取分块'
+function selectChunk(chunk: KnowledgeChunkItem, number: number): void {
+  selectedChunk.value = chunk
+  selectedNumber.value = number
+  mobilePane.value = 'original'
 }
 
-async function load(offset = 0): Promise<void> {
-  const token = ++revision
-  loading.value = true; error.value = ''
-  try {
-    const result = await listDocumentChunks(props.document.id, offset, PAGE_SIZE)
-    if (alive && token === revision) page.value = result
-  } catch (value) { if (alive && token === revision) handleError(value) }
-  finally { if (alive && token === revision) loading.value = false }
+function clearSelectedChunk(): void {
+  selectedChunk.value = undefined
+  selectedNumber.value = null
 }
-
-function next(): void {
-  if (!page.value || page.value.offset + PAGE_SIZE >= page.value.total) return
-  void load(page.value.offset + PAGE_SIZE)
-}
-
-function previous(): void {
-  if (!page.value) return
-  void load(Math.max(0, page.value.offset - PAGE_SIZE))
-}
-
-watch(() => props.document.id, () => { void load(0) }, { immediate: true })
-onBeforeUnmount(() => { alive = false; revision++ })
 </script>
 
 <template>
@@ -48,71 +27,62 @@ onBeforeUnmount(() => { alive = false; revision++ })
     class="chunks-dialog"
     role="dialog"
     aria-modal="true"
-    aria-label="文档分块"
+    aria-label="原文与分块对照"
     @click.self="emit('close')"
+    @keydown.esc="emit('close')"
   >
     <section class="chunks-dialog__panel">
       <header class="chunks-dialog__header">
         <div>
-          <h2>{{ document.name }}</h2><p>只读分块列表 · 共 {{ page?.total ?? 0 }} 块</p>
-        </div><button
+          <h2>{{ document.name }}</h2>
+          <p>原文与分块对照 · V{{ document.version_number ?? 1 }}</p>
+        </div>
+        <button
           type="button"
-          aria-label="关闭分块列表"
+          aria-label="关闭分块对照"
           @click="emit('close')"
         >
           ×
         </button>
       </header>
-      <p
-        v-if="error"
-        class="chunks-dialog__error"
-        role="alert"
+      <div
+        class="chunks-dialog__switch"
+        aria-label="原文与分块视图"
       >
-        {{ error }}
-      </p>
-      <p
-        v-else-if="loading && !page"
-        class="chunks-dialog__hint"
-      >
-        正在读取分块…
-      </p>
-      <ol
-        v-else-if="page?.chunks.length"
-        class="chunks-dialog__list"
-      >
-        <li
-          v-for="(item, index) in page.chunks"
-          :key="index"
-        >
-          <div class="chunks-dialog__line">
-            <span>#{{ page.offset + index + 1 }}</span><span :class="{ 'chunks-dialog__disabled': !item.available }">{{ item.available ? '可检索' : '已停用' }}</span>
-          </div>
-          <p class="chunks-dialog__content">
-            {{ item.content }}
-          </p>
-        </li>
-      </ol>
-      <p
-        v-else
-        class="chunks-dialog__hint"
-      >
-        该文档还没有可展示的分块。
-      </p>
-      <footer class="chunks-dialog__footer">
         <button
           type="button"
-          :disabled="loading || !page || page.offset === 0"
-          @click="previous"
+          :aria-pressed="mobilePane === 'original'"
+          @click="mobilePane = 'original'"
         >
-          上一页
-        </button><span>{{ page ? Math.floor(page.offset / PAGE_SIZE) + 1 : 1 }} / {{ page ? Math.max(1, Math.ceil(page.total / PAGE_SIZE)) : 1 }}</span><button
-          type="button"
-          :disabled="loading || !page || page.offset + PAGE_SIZE >= page.total"
-          @click="next"
-        >
-          下一页
+          原文
         </button>
-      </footer>
+        <button
+          type="button"
+          :aria-pressed="mobilePane === 'chunks'"
+          @click="mobilePane = 'chunks'"
+        >
+          分块
+        </button>
+      </div>
+      <div
+        class="chunks-dialog__body"
+        :data-mobile-pane="mobilePane"
+      >
+        <DocumentPreview
+          :document="document"
+          :selected-chunk="selectedChunk"
+          interactive-pdf
+          embedded
+        />
+        <ControlChunks
+          :key="document.id"
+          :document-id="document.id"
+          :version-number="document.version_number ?? 1"
+          :selected-number="selectedNumber"
+          @select="selectChunk"
+          @clear="clearSelectedChunk"
+        />
+      </div>
     </section>
   </div>
 </template>
@@ -120,15 +90,27 @@ onBeforeUnmount(() => { alive = false; revision++ })
 <style scoped lang="scss">
 @use '../../styles/variables' as *;
 .chunks-dialog {
-  position: fixed; inset: 0; background: rgba($ink, .40); display: flex; align-items: center; justify-content: center; padding: 24px; z-index: 20;
-  &__panel { background: $surface; border-radius: 9px; width: min(860px, 100%); max-height: 86vh; display: flex; flex-direction: column; overflow: hidden; }
-  &__header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 20px 22px; border-bottom: 1px solid $line; h2 { font-size: 17px; font-weight: 500; overflow-wrap: anywhere; } p { color: $muted; font-size: 11px; margin-top: 6px; } button { border: 0; background: none; color: $muted; font-size: 24px; line-height: 1; } }
-  &__list { list-style: none; margin: 0; padding: 0 22px; overflow-y: auto; li { border-bottom: 1px solid $line; padding: 14px 0; } }
-  &__line { display: flex; justify-content: space-between; gap: 12px; color: $muted; font-size: 10px; }
-  &__disabled { color: $log-error; }
-  &__content { white-space: pre-wrap; overflow-wrap: anywhere; color: $ink; font-size: 12px; line-height: 1.9; margin-top: 8px; }
-  &__error { margin: 18px 22px; padding: 10px 14px; background: $log-error-bg; color: $log-error; border-radius: 5px; font-size: 12px; }
-  &__hint { padding: 24px 22px; color: $muted; font-size: 12px; }
-  &__footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 22px; border-top: 1px solid $line; color: $muted; font-size: 11px; button { border: 1px solid $line; background: $paper; border-radius: 5px; padding: 7px 11px; color: $green; font-size: 11px; } }
+  position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center;
+  padding: 16px; background: rgba($ink, .5);
+  &__panel { width: min(1260px, 100%); max-height: 94dvh; display: flex; flex-direction: column; overflow: hidden; border-radius: $panel-radius; background: $surface; }
+  &__header { display: flex; justify-content: space-between; gap: 12px; padding: 16px 20px; border-bottom: 1px solid $line; }
+  &__header h2 { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
+  &__header p { margin: 5px 0 0; color: $muted; font-size: 12px; }
+  &__header button { width: 40px; height: 40px; border: 0; background: transparent; font-size: 23px; color: $muted; }
+  &__body { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(310px, 1fr); gap: 16px; min-height: 0; padding: 16px 20px; overflow: auto; }
+  &__body :deep(.document-preview__reader) { height: min(68dvh, 820px); }
+  &__body :deep(.control-chunks) { min-width: 0; padding: 0; border: 0; }
+  &__body :deep(.control-chunks__list) { max-height: min(54dvh, 690px); }
+  &__switch { display: none; }
+}
+@media (max-width: 900px) {
+  .chunks-dialog__switch {
+    display: flex; gap: 6px; padding: 10px 16px 0;
+    button { min-height: 42px; padding: 7px 14px; border: 1px solid $line; border-radius: 6px; background: $surface; color: $ink; }
+    button[aria-pressed='true'] { background: $selection; border-color: $green; color: $green; }
+  }
+  .chunks-dialog__body { display: block; padding: 10px 16px 16px; }
+  .chunks-dialog__body[data-mobile-pane='original'] :deep(.control-chunks),
+  .chunks-dialog__body[data-mobile-pane='chunks'] :deep(.document-preview) { display: none; }
 }
 </style>

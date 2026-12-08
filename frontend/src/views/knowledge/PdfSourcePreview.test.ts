@@ -1,0 +1,57 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import PdfSourcePreview from './PdfSourcePreview.vue'
+
+const pdf = vi.hoisted(() => {
+  const page = {
+    getViewport: ({ scale }: { scale: number }) => ({
+      width: 300 * scale, height: 400 * scale,
+      convertToViewportPoint: (x: number, y: number) => [x * scale, (400 - y) * scale],
+    }),
+    render: vi.fn(() => ({ promise: Promise.resolve(), cancel: vi.fn() })),
+    getTextContent: vi.fn(async () => ({
+      items: [{ str: 'Page one source text', transform: [1, 0, 0, 1, 50, 350], width: 120, height: 12 }],
+    })),
+  }
+  class PrivatePdf {
+    #pagesNumber = 2
+    get numPages(): number { return this.#pagesNumber }
+    async getPage(): Promise<typeof page> {
+      // 模拟 PDF.js 内部私有字段；响应式代理不能作为这些方法的 this。
+      if (this.#pagesNumber < 1) throw new Error('空 PDF')
+      return page
+    }
+  }
+  return { page, getDocument: vi.fn(() => ({ promise: Promise.resolve(new PrivatePdf()), destroy: vi.fn() })) }
+})
+
+vi.mock('pdfjs-dist', () => ({ getDocument: pdf.getDocument, GlobalWorkerOptions: {} }))
+
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', class { observe(): void {} disconnect(): void {} })
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D)
+})
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
+it('优先用分块来源区域高亮 PDF，缺少坐标时匹配原文文字', async () => {
+  const view = mount(PdfSourcePreview, {
+    props: {
+      url: '/api/knowledge-documents/version-1/file', page: 1,
+      selectedChunk: { content: 'Page one source text', available: true,
+        positions: [{ kind: 'pdf', page: 1, rect: [10, 80, 20, 35], coordinate_system: 'ragflow' }] },
+    },
+  })
+  try {
+    await flushPromises()
+    expect(view.emitted('pageCount')?.at(-1)?.[0]).toBe(2)
+    expect(view.find('[role="alert"]').exists()).toBe(false)
+    expect(view.findAll('.pdf-source-preview__highlight')).toHaveLength(1)
+    expect(view.emitted('highlightState')?.at(-1)?.[0]).toBe('area')
+    await view.setProps({ selectedChunk: { content: 'Page one source text', available: true, positions: [{ kind: 'pdf', page: 1 }] } })
+    await flushPromises()
+    expect(view.findAll('.pdf-source-preview__highlight')).toHaveLength(1)
+    expect(view.emitted('highlightState')?.at(-1)?.[0]).toBe('text')
+  } finally {
+    view.unmount()
+  }
+})

@@ -1807,7 +1807,8 @@ class KnowledgeService:
             total=result.total,
             offset=offset,
             limit=limit,
-            chunks=[KnowledgeChunkItem(content=item.content, available=item.available) for item in result.chunks],
+            chunks=[KnowledgeChunkItem(content=item.content, available=item.available, positions=item.positions)
+                    for item in result.chunks],
         )
 
     async def search_test(

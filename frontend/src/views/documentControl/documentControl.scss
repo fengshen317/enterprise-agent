@@ -136,7 +136,6 @@
     overflow-wrap: anywhere;
     p { margin: 5px 0 0; color: $muted; }
   }
-  &__heading--catalog { @include knowledge.desktop-header; }
   &__heading &__eyebrow { margin: 0 0 6px; color: $green; font-size: 13px; font-weight: 650; }
   &__back { display: inline-block; margin: 0 0 12px; color: $green; font-size: 13px; }
   &__toolbar, &__actions, &__segments { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -173,24 +172,22 @@
     font-weight: 650;
     &:hover { background: $green-hover; color: $on-green; }
   }
-  &__catalog-section { margin: 22px 0 28px; }
-  &__catalog-section h2 { margin: 0 0 12px; }
   &__catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 12px; }
   &__catalog-card {
     @include knowledge.desktop-surface;
-    display: grid;
-    grid-template-columns: 38px minmax(0, 1fr) auto;
-    align-items: start;
-    min-height: 100px;
-    gap: 12px;
-    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    min-height: 120px;
+    gap: 7px;
+    padding: 18px;
     color: $ink;
     text-decoration: none;
     overflow-wrap: anywhere;
     &:hover { border-color: $green; background: $paper; }
-    strong { display: block; font-size: 16px; }
+    strong { display: block; font-size: 18px; }
     small, p { color: $muted; font-size: 12px; }
-    p { margin: 5px 0 0; }
+    small { margin-top: auto; }
+    p { display: -webkit-box; margin: 0; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
   }
   &__catalog-icon { display: grid; width: 38px; height: 38px; place-items: center; border-radius: $control-radius; background: $knowledge-tint; color: $green; }
   &__chevron { color: $green; font-size: 22px; line-height: 1; }

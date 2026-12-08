@@ -6,7 +6,7 @@ import {
 } from '../../api/documentControl'
 import {
   getDocumentPreviewPageCount, getDocumentVersionDiff, getKnowledgeDocument, listDocumentVersions, parseKnowledgeDocument,
-  type DocumentVersionDiff, type KnowledgeDocument,
+  type DocumentVersionDiff, type KnowledgeChunkItem, type KnowledgeDocument,
 } from '../../api/knowledge'
 import { getOfficeComparison, type OfficeComparison } from '../../api/knowledgeEditing'
 import DocumentPreview from '../knowledge/DocumentPreview.vue'
@@ -58,6 +58,9 @@ const baseline = computed(() => {
 const baselineVersion = computed(() => versions.value.find(item => item.id === baseline.value))
 const tab = ref<'original' | 'diff'>(props.review?.expected_current_id ? 'diff' : 'original')
 const showChunks = ref(false)
+const selectedChunk = ref<KnowledgeChunkItem>()
+const selectedChunkNumber = ref<number | null>(null)
+const mobilePane = ref<'original' | 'chunks'>('original')
 const chunksPanelId = useId()
 const content = ref<DocumentVersionDiff>()
 const contentLoading = ref(false)
@@ -146,11 +149,29 @@ function selectVersion(event: Event): void {
   comparedAgainst.value = ''
   comparedTarget.value = ''
   showChunks.value = false
+  clearSelectedChunk()
   actionError.value = ''
   parseError.value = ''
   parseNotice.value = ''
   recipientIds.value = []
   recipientSearch.value = ''
+}
+
+function clearSelectedChunk(): void {
+  selectedChunk.value = undefined
+  selectedChunkNumber.value = null
+}
+
+function selectChunk(chunk: KnowledgeChunkItem, number: number): void {
+  selectedChunk.value = chunk
+  selectedChunkNumber.value = number
+  mobilePane.value = 'original'
+}
+
+function toggleChunks(): void {
+  showChunks.value = !showChunks.value
+  mobilePane.value = showChunks.value ? 'chunks' : 'original'
+  if (!showChunks.value) clearSelectedChunk()
 }
 
 function selectComparisonVersion(side: 'baseline' | 'target', event: Event): void {
@@ -308,6 +329,10 @@ watch([() => comparisonTarget.value?.id, baseline, tab, retryDiff], async ([id, 
   }
 })
 
+watch(tab, section => {
+  if (section === 'diff') clearSelectedChunk()
+})
+
 watch([
   showOriginals,
   () => baselineVersion.value?.preview_status === 'ready' ? baselineVersion.value.id : undefined,
@@ -356,6 +381,7 @@ onBeforeUnmount(() => { alive = false })
   <ControlDialog
     :title="review ? '审批工作单' : receipt ? '收文详情' : '文件详情'"
     :busy="busy"
+    :wide="showChunks && tab === 'original'"
     @close="emit('close')"
   >
     <p
@@ -521,7 +547,7 @@ onBeforeUnmount(() => { alive = false })
             type="button"
             :aria-expanded="showChunks"
             :aria-controls="showChunks ? chunksPanelId : undefined"
-            @click="showChunks = !showChunks"
+            @click="toggleChunks"
           >
             {{ showChunks ? '收起分块明细' : '查看分块明细' }}
           </button>
@@ -553,21 +579,51 @@ onBeforeUnmount(() => { alive = false })
           </select>
         </label>
       </div>
-      <ControlChunks
-        v-if="showChunks"
-        :id="chunksPanelId"
-        :key="selected.id"
-        :document-id="selected.id"
-        :version-number="selected.version_number ?? 1"
-      />
-
-      <DocumentPreview
+      <div
         v-if="tab === 'original'"
-        :key="selected.id"
-        :document="selected"
-        :initial-page="selected.id === documentId ? initialPage : undefined"
-        embedded
-      />
+        class="document-control__source-review"
+        :class="{ 'document-control__source-review--split': showChunks }"
+        :data-mobile-pane="mobilePane"
+      >
+        <div
+          v-if="showChunks"
+          class="document-control__source-review-switch"
+          aria-label="原文与分块视图"
+        >
+          <button
+            type="button"
+            :aria-pressed="mobilePane === 'original'"
+            @click="mobilePane = 'original'"
+          >
+            原文
+          </button>
+          <button
+            type="button"
+            :aria-pressed="mobilePane === 'chunks'"
+            @click="mobilePane = 'chunks'"
+          >
+            分块
+          </button>
+        </div>
+        <DocumentPreview
+          :key="selected.id"
+          :document="selected"
+          :initial-page="selected.id === documentId ? initialPage : undefined"
+          :selected-chunk="selectedChunk"
+          :interactive-pdf="showChunks"
+          embedded
+        />
+        <ControlChunks
+          v-if="showChunks"
+          :id="chunksPanelId"
+          :key="selected.id"
+          :document-id="selected.id"
+          :version-number="selected.version_number ?? 1"
+          :selected-number="selectedChunkNumber"
+          @select="selectChunk"
+          @clear="clearSelectedChunk"
+        />
+      </div>
       <section
         v-else
         class="document-control__diff"
@@ -861,3 +917,34 @@ v-for="(line, index) in content.lines"
     </template>
   </ControlDialog>
 </template>
+
+<style scoped lang="scss">
+@use '../../styles/variables' as *;
+
+.document-control__source-review {
+  min-width: 0;
+  margin-top: 12px;
+
+  &--split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.7fr) minmax(310px, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+  &--split :deep(.document-preview__reader) { height: min(68dvh, 820px); }
+  &--split :deep(.control-chunks) { min-width: 0; padding: 0; border: 0; }
+  &--split :deep(.control-chunks__list) { max-height: min(54dvh, 690px); }
+  &-switch { display: none; }
+}
+
+@media (max-width: 900px) {
+  .document-control__source-review--split { display: block; }
+  .document-control__source-review-switch {
+    display: flex; gap: 6px; margin-bottom: 10px;
+    button { min-height: 42px; padding: 7px 14px; border: 1px solid $line; border-radius: 6px; background: $surface; color: $ink; }
+    button[aria-pressed='true'] { background: $selection; border-color: $green; color: $green; }
+  }
+  .document-control__source-review--split[data-mobile-pane='original'] :deep(.control-chunks),
+  .document-control__source-review--split[data-mobile-pane='chunks'] :deep(.document-preview) { display: none; }
+}
+</style>

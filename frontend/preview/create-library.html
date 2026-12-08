@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>知识库创建 · 交互设计稿</title>
+<style>
+  :root{color-scheme:light;--ink:#20372c;--green:#245942;--line:#d8e1d7;--soft:#eef3ea;color:var(--ink);font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif;background:#f7f8f4}
+  *{box-sizing:border-box}body{margin:0}header{padding:16px max(5vw,20px);border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;background:#fff}header strong{font-size:18px}header small,p,small{color:#54695b}main{max-width:1060px;margin:48px auto;padding:0 24px}
+  h1,h2,h3,p{margin:0}h1{font-size:clamp(27px,4vw,39px);letter-spacing:-.05em}h2{font-size:23px}h3{font-size:18px}.heading,.actions,.tools,.modal-head{display:flex;gap:14px;align-items:center;justify-content:space-between}.tools{margin:25px 0 18px}.tools input{max-width:390px}.tools span{white-space:nowrap;color:#536858}
+  input,select,textarea,button{font:inherit}input,select,textarea{padding:9px 12px;border:1px solid #bccbc0;border-radius:7px;background:white;width:100%;color:inherit}textarea{resize:vertical}button,summary{cursor:pointer}button{padding:9px 15px;background:white;border:1px solid var(--line);border-radius:7px;color:inherit;font-weight:600}.primary{background:var(--green);color:white;border-color:var(--green)}button:hover{border-color:var(--green)}:focus-visible{outline:3px solid #588770;outline-offset:2px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:14px}.card{display:flex;flex-direction:column;align-items:flex-start;gap:9px;padding:22px;text-align:left;background:white;min-height:142px}.card strong{font-size:19px}.card small{font-weight:400}.card span{margin-top:auto;font-weight:500;color:#44614e}.empty{border:1px dashed #aabdab;border-radius:12px;padding:42px 20px;text-align:center;background:white}.empty p{margin:8px 0 18px}
+  dialog{width:min(520px,100%);max-height:92dvh;border:1px solid var(--line);border-radius:14px;color:inherit;padding:0;box-shadow:0 18px 80px #09281833}dialog::backdrop{background:#19342760}.modal-head,.actions{padding:18px 24px}.modal-head{border-bottom:1px solid var(--line)}.modal-head button{border:0;font-size:20px;padding:0 8px}.fields{padding:22px 24px;display:grid;gap:17px}.field{display:grid;gap:6px;font-weight:600}.field small,.field span{font-weight:400}details{border-top:1px solid var(--line);padding-top:12px}details>div{margin-top:10px}.access{background:var(--soft);padding:12px 14px;border-radius:8px}.access p{margin:3px 0 8px}.access details{border:0;padding:0}summary{color:var(--green);font-weight:600}.actions{border-top:1px solid var(--line);justify-content:flex-end}.back{margin-bottom:18px}.detail-intro{margin:4px 0 24px}[hidden]{display:none!important}
+  @media(max-width:600px){main{margin:26px auto;padding:0 16px}.heading{align-items:flex-start}.heading button{white-space:nowrap}.grid{grid-template-columns:1fr}.card{min-height:110px}.modal-head,.fields,.actions{padding:16px}.tools{margin-top:16px}}
+</style>
+<header><strong>知识库</strong><small>交互设计稿 · 示例数据</small></header>
+<main>
+  <section id="catalog">
+    <div class="heading"><h1>知识库总览</h1><button class="primary" id="new">＋ 新建知识库</button></div>
+    <div class="tools"><input type="search" id="query" aria-label="搜索知识库" placeholder="搜索库名称、部门或项目"><span id="count"></span></div>
+    <div class="grid" id="cards"></div><p id="no-results" hidden>没有找到匹配的知识库。</p>
+  </section>
+  <section id="library" hidden>
+    <button class="back" id="back">‹ 知识库总览</button><h1 id="lib-name"></h1><p class="detail-intro" id="lib-owner"></p>
+    <div class="empty"><h2 id="file-title"></h2><p id="file-hint"></p><button id="upload" class="primary">上传第一份文件</button><input hidden type="file" id="file"></div>
+  </section>
+</main>
+<dialog id="create" aria-labelledby="dialog-title">
+  <form id="form">
+    <div class="modal-head"><h2 id="dialog-title">新建知识库</h2><button type="button" aria-label="关闭" id="close">×</button></div>
+    <div class="fields">
+      <label class="field">知识库名称<input id="name" autofocus required maxlength="100" placeholder="例如：设备维护手册"></label>
+      <label class="field">归属团队<select id="team" required><option value="">选择部门或项目组</option><optgroup label="部门"><option>质量部</option><option>设备部</option></optgroup><optgroup label="项目组"><option>新产线项目组</option></optgroup><option value="manual">手动填写归属…</option></select></label>
+      <div class="field" id="manual" hidden><label>归属名称<input id="owner" maxlength="100"></label><label>归属类型<select id="kind"><option>部门</option><option>项目</option></select></label></div>
+      <details><summary>添加用途说明（选填）</summary><div><textarea id="purpose" aria-label="用途说明" rows="2" maxlength="2000" placeholder="这个库用于存放哪些文件？"></textarea></div></details>
+      <div class="access"><strong>访问范围</strong><p id="scope" aria-live="polite"></p><details><summary>调整访问范围</summary><div><select id="visibility" aria-label="访问范围"><option value="restricted">仅授权成员可读</option><option value="workspace">工作空间全员可读</option></select></div></details></div>
+    </div>
+    <div class="actions"><button type="button" id="cancel">取消</button><button class="primary">创建并进入</button></div>
+  </form>
+</dialog>
+<script>
+  const el = id => document.getElementById(id)
+  const libraries = [
+    {name:'设备维护手册',owner:'设备部',purpose:'点检标准、保养规程与维修指导书',count:12},
+    {name:'来料检验规范',owner:'质量部',purpose:'来料检验方法、抽样标准与记录模板',count:8},
+    {name:'新产线交付资料',owner:'新产线项目组',purpose:'交付清单、调试记录与验收文件',count:5}
+  ]
+  let active
+  function renderCatalog(){
+    const q=el('query').value.trim().toLowerCase()
+    const rows=libraries.filter(row=>[row.name,row.owner].some(value=>value.toLowerCase().includes(q)))
+    el('cards').replaceChildren()
+    el('count').textContent=rows.length+' 个知识库'
+    el('no-results').hidden=rows.length>0
+    for(const row of rows){
+      const card=document.createElement('button')
+      card.className='card'
+      for(const [tag,value] of [['strong',row.name],['small',row.purpose],['span',row.owner+' · '+row.count+' 份现行文件']]){
+        if(!value)continue
+        const part=document.createElement(tag)
+        part.textContent=value
+        card.append(part)
+      }
+      card.onclick=()=>openLibrary(row)
+      el('cards').append(card)
+    }
+  }
+  function openLibrary(row){
+    active=row
+    el('catalog').hidden=true
+    el('library').hidden=false
+    el('lib-name').textContent=row.name
+    el('lib-owner').textContent=row.owner+(row.purpose?' · '+row.purpose:'')
+    el('file-title').textContent=row.draft?'待送审草稿':row.count?'库内文件':'还没有文件'
+    el('file-hint').textContent=row.draft|| (row.count?row.count+' 份现行文件':'上传首份文件，审批发布后即可用于知识检索。')
+    el('upload').hidden=Boolean(row.count||row.draft)
+  }
+  function syncAccess(){
+    const team=el('team').value
+    const manual=team==='manual'
+    el('manual').hidden=!manual
+    el('owner').required=manual
+    const visibility=el('visibility').value
+    let readers='选择团队后，其成员可读现行文件。'
+    if(manual) readers='手填归属仅作记录，不会给同名团队授予权限。'
+    else if(team) readers=team+'成员可读现行文件。'
+    if(visibility==='workspace') readers='当前工作空间所有成员可读现行文件。'
+    el('scope').textContent='你管理此库。'+readers
+  }
+  el('new').onclick=()=>{
+    el('form').reset()
+    el('form').querySelectorAll('details').forEach(item=>item.open=false)
+    syncAccess()
+    el('create').showModal()
+  }
+  el('close').onclick=el('cancel').onclick=()=>el('create').close()
+  el('team').onchange=el('visibility').onchange=syncAccess
+  el('query').oninput=renderCatalog
+  el('form').onsubmit=event=>{
+    event.preventDefault()
+    const manual=el('team').value==='manual'
+    const owner=manual?el('owner').value.trim():el('team').value
+    const name=el('name').value.trim()
+    if(!name||!owner){
+      const invalid=el(!name?'name':'owner')
+      invalid.setCustomValidity('请填写有效名称。')
+      invalid.reportValidity()
+      invalid.oninput=()=>invalid.setCustomValidity('')
+      return
+    }
+    const row={name,owner,purpose:el('purpose').value.trim(),count:0}
+    libraries.unshift(row)
+    el('create').close()
+    openLibrary(row)
+  }
+  el('back').onclick=()=>{
+    el('library').hidden=true
+    el('catalog').hidden=false
+    renderCatalog()
+  }
+  el('upload').onclick=()=>el('file').click()
+  el('file').onchange=()=>{
+    const file=el('file').files[0]
+    if(file){active.draft=file.name+'（原型仅展示文件名）';openLibrary(active)}
+    el('file').value=''
+  }
+  renderCatalog()
+</script>
+</html>

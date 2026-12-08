@@ -5,6 +5,7 @@ import * as control from '../../api/documentControl'
 import * as knowledge from '../../api/knowledge'
 import ControlInboxView from './ControlInboxView.vue'
 import ControlVersion from './ControlVersion.vue'
+import DocumentPreview from '../knowledge/DocumentPreview.vue'
 
 vi.mock('../../api/documentControl', async importOriginal => ({
   ...await importOriginal<typeof control>(),
@@ -235,4 +236,52 @@ it('分块展示原文、位置和字符数，翻页遇到索引更新后可刷�
   expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(4, 'v3', 0, 20, undefined)
   expect(panel.text()).toContain('新批次正文')
   view.unmount()
+})
+
+it('文件详情双栏点击分块后联动同一版本原文并在换版时清除选中', async () => {
+  const chunk: knowledge.KnowledgeChunkItem = {
+    content: '第二页设备记录', available: true, ordinal: 0, positions: [{ kind: 'pdf', page: 2 }],
+  }
+  vi.mocked(knowledge.listDocumentChunks).mockResolvedValue({
+    total: 1, offset: 0, limit: 20, version_number: 3, index_run_id: 'batch-1', chunks: [chunk],
+  })
+  const view = mount(ControlVersion, {
+    props: { documentId: 'v3', canManage: true },
+    global: { stubs: { DocumentPreview: true } },
+  })
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text() === '查看分块明细')!.trigger('click')
+    await flushPromises()
+    expect(view.find('.document-control__source-review--split').exists()).toBe(true)
+    await view.get('[aria-label="定位第 1 块原文"]').trigger('click')
+    expect(view.get('[aria-label="定位第 1 块原文"]').attributes('aria-pressed')).toBe('true')
+    expect(view.getComponent(DocumentPreview).props('selectedChunk')).toMatchObject(chunk)
+    await view.get('select').setValue('v2')
+    expect(view.find('.document-control__source-review--split').exists()).toBe(false)
+    expect(view.getComponent(DocumentPreview).props('selectedChunk')).toBeUndefined()
+  } finally {
+    view.unmount()
+  }
+})
+
+it('分块读取权限被撤销后清除旧内容与原文选中状态', async () => {
+  vi.mocked(knowledge.listDocumentChunks)
+    .mockResolvedValueOnce({ total: 1, offset: 0, limit: 20, chunks: [{ content: '受限内容', available: true }] })
+    .mockRejectedValueOnce(new ApiError('无权读取', 403))
+  const view = mount(ControlVersion, {
+    props: { documentId: 'v3' }, global: { stubs: { DocumentPreview: true } },
+  })
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text() === '查看分块明细')!.trigger('click')
+    await flushPromises()
+    await view.get('[aria-label="定位第 1 块原文"]').trigger('click')
+    await view.findAll('button').find(button => button.text() === '刷新分块')!.trigger('click')
+    await flushPromises()
+    expect(view.find('[aria-label="定位第 1 块原文"]').exists()).toBe(false)
+    expect(view.getComponent(DocumentPreview).props('selectedChunk')).toBeUndefined()
+  } finally {
+    view.unmount()
+  }
 })

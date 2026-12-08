@@ -35,9 +35,10 @@ async function openCatalog(path: string): Promise<{ routeName: string | symbol |
   }
 }
 
-it('文控入口直接进入可访问的第一个库', async () => {
+it('知识库入口先展示可访问的受控库总览', async () => {
   const result = await openCatalog('/document-control')
-  expect(result.routeName).toBe('controlled-library')
+  expect(result.routeName).toBe('document-control')
+  expect(result.text).toContain('质量制度')
 })
 
 it('显式库管理入口仍显示库列表', async () => {

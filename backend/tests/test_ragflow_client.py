@@ -296,7 +296,8 @@ async def test_list_chunks_uses_page_size_and_normalizes() -> None:
                 "data": {
                     "total": 12,
                     "chunks": [
-                        {"content_with_weight": "第一块", "available": True},
+                        {"content_with_weight": "第一块", "available": True,
+                         "positions": [[2, 10, 30, 40, 60], [0, 1, 2, 3, 4], "invalid"]},
                         {"content": "第二块", "available": False},
                         {"content": "", "available": True},
                     ],
@@ -314,6 +315,10 @@ async def test_list_chunks_uses_page_size_and_normalizes() -> None:
             ("第一块", True),
             ("第二块", False),
         ]
+        assert page.chunks[0].positions == [
+            {"kind": "pdf", "page": 2, "rect": [10, 30, 40, 60], "coordinate_system": "ragflow"},
+        ]
+        assert page.chunks[1].positions == []
     finally:
         await client.aclose()
         await http.aclose()

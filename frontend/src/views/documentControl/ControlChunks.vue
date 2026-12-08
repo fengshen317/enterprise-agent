@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { ApiError } from '../../api/client'
-import { listDocumentChunks, type KnowledgeChunkPage } from '../../api/knowledge'
+import { listDocumentChunks, type KnowledgeChunkItem, type KnowledgeChunkPage } from '../../api/knowledge'
 import { knowledgeLocation } from '../../utils/knowledgeLocation'
 
-const props = defineProps<{ documentId: string; versionNumber: number }>()
+const props = defineProps<{ documentId: string; versionNumber: number; selectedNumber?: number | null }>()
+const emit = defineEmits<{ select: [chunk: KnowledgeChunkItem, number: number]; clear: [] }>()
 const PAGE_SIZE = 20
 const HTTP_CONFLICT = 409
 const page = ref<KnowledgeChunkPage>()
@@ -36,15 +37,22 @@ async function load(offset = 0, indexRunId?: string): Promise<void> {
     const result = await listDocumentChunks(props.documentId, offset, PAGE_SIZE, indexRunId)
     if (alive) {
       if (list.value) list.value.scrollTop = 0
+      // 分页或刷新后不保留旧批次的选中块，避免原文继续显示过时的位置。
+      emit('clear')
       page.value = result
     }
   } catch (value) {
     if (!alive) return
     if (indexRunId && value instanceof ApiError && value.status === HTTP_CONFLICT) {
       page.value = undefined
+      emit('clear')
       batchChanged.value = true
       error.value = '分块索引批次已变化，请刷新后从第一页查看。'
     } else {
+      if (value instanceof ApiError && (value.status === 403 || value.status === 404)) {
+        page.value = undefined
+        emit('clear')
+      }
       error.value = value instanceof Error ? value.message : '无法读取分块明细，请重试。'
     }
   } finally {
@@ -140,9 +148,15 @@ onBeforeUnmount(() => { alive = false })
           <span>{{ row.characterCount }} 字符</span>
           <span v-if="!row.available">已停用</span>
         </div>
-        <p class="control-chunks__content">
+        <button
+          type="button"
+          class="control-chunks__content"
+          :aria-pressed="selectedNumber === row.number"
+          :aria-label="`定位第 ${row.number} 块原文`"
+          @click="emit('select', row, row.number)"
+        >
           {{ row.content }}
-        </p>
+        </button>
       </li>
     </ol>
     <p
@@ -223,7 +237,13 @@ onBeforeUnmount(() => { alive = false })
 
   &__item { padding-block: 10px; }
   &__item + &__item { border-top: 1px solid $line; }
-  &__content { margin-top: 6px; white-space: pre-wrap; line-height: 1.65; }
+  &__content {
+    display: block; width: 100%; margin-top: 6px; padding: 8px 10px; border: 1px solid transparent;
+    border-radius: 6px; background: transparent; color: $ink; text-align: left; white-space: pre-wrap;
+    line-height: 1.65; cursor: pointer;
+  }
+  &__content:hover, &__content:focus-visible { border-color: $green; outline: none; }
+  &__content[aria-pressed='true'] { border-color: $green; background: $selection; }
   &__pagination { justify-content: flex-end; }
 }
 </style>
