@@ -129,12 +129,12 @@ it('库级解析策略保存后，日志页读取真实时间线', async () => {
     expect(knowledge.saveNativeParseSettings).toHaveBeenCalledExactlyOnceWith('quality', {
       max_chunk_characters: 1024, long_span_overlap_characters: 32,
     })
-    await view.findAll('button').find(button => button.text() === '操作日志')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '运行日志')!.trigger('click')
     await flushPromises()
     expect(listControlActivity).toHaveBeenCalledWith('quality', 0)
     expect(view.get('[aria-label="操作日志"]').text()).toContain('索引完成')
     await view.findAll('button').find(button => button.text() === '解析配置')!.trigger('click')
-    await view.findAll('button').find(button => button.text() === '操作日志')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '运行日志')!.trigger('click')
     await flushPromises()
     expect(listControlActivity).toHaveBeenCalledTimes(2)
   } finally {
@@ -424,7 +424,7 @@ it('按输入参数检索并打开命中版本的 PDF 页码', async () => {
   })
   const view = openLibrary()
   await flushPromises()
-  await view.findAll('button').find(button => button.text() === '检索测试')!.trigger('click')
+  await view.findAll('button').find(button => button.text() === '检索配置')!.trigger('click')
   const panel = view.get('[aria-label="检索测试"]')
   await panel.get('input[maxlength]').setValue(' QP-101 ')
   const [topK, threshold] = panel.findAll('input[type="number"]')

@@ -6,6 +6,39 @@
   max-width: 1260px;
   color: $ink;
 
+  // 文控库工作区将库和目录常驻左侧，文件与配置共用右侧工作台。
+  &--library { position: relative; max-width: 1500px; padding-left: clamp(230px, 18vw, 270px); }
+  &--library &__explorer {
+    position: absolute; top: 53px; left: 0; display: block;
+    width: clamp(210px, 17vw, 245px); margin: 0;
+    padding: 12px; border: 1px solid $line; border-radius: $panel-radius;
+    background: $surface;
+  }
+  &--library &__explorer-libraries, &--library &__explorer-folders {
+    padding: 10px 4px; border: 0; border-radius: 0; background: transparent; box-shadow: none;
+  }
+  &--library &__explorer-libraries { border-bottom: 1px solid $line; }
+  &--library &__explorer h2 { margin-bottom: 10px; color: $muted; font-size: 12px; }
+  &--library &__folder-list { max-height: min(48dvh, 450px); }
+  &--library &__explorer &__folder-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  &--library &__explorer &__folder-form input { grid-column: 1 / -1; width: 100%; }
+  &--library &__heading { align-items: flex-start; margin-bottom: 13px; }
+  &--library &__heading h1 { font-size: clamp(25px, 2vw, 35px); }
+  &--library &__toolbar { align-items: flex-start; }
+  &__workspace-tabs { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 20px; border-bottom: 1px solid $line; }
+  & &__workspace-tabs button {
+    padding: 10px 3px; border: 0; border-bottom: 2px solid transparent;
+    border-radius: 0; background: transparent; color: $muted;
+  }
+  & &__workspace-tabs button[aria-current='page'] { border-bottom-color: $green; color: $green; font-weight: 700; }
+  &__summary { display: flex; flex-wrap: wrap; gap: 7px 16px; margin-bottom: 19px; color: $muted; font-size: 12px; }
+  &__summary span + span { padding-left: 14px; border-left: 1px solid $line; }
+  &__folder-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(155px, 1fr)); gap: 9px; margin-bottom: 18px; }
+  &__folder-cards button { display: flex; align-items: center; gap: 7px; justify-content: flex-start; text-align: left; }
+  &__folder-cards button span:last-child { margin-left: auto; color: $green; }
+  & button.document-control__file-link { padding: 0; border: 0; background: transparent; color: $ink; text-align: left; font-weight: 650; }
+  & button.document-control__file-link:hover { color: $green; text-decoration: underline; }
+
   p { line-height: 1.65; }
   h1 { @include page-title; margin: 0; }
   h2 { font-size: 19px; }
@@ -112,7 +145,7 @@
   &__table {
     @include knowledge.table(12px 14px);
     @include knowledge.desktop-table;
-    min-width: 550px;
+    min-width: 760px;
     td { vertical-align: middle; }
     th:first-child { width: 34%; }
     th:nth-child(2) { width: 10%; }
@@ -200,5 +233,11 @@
     &__heading { flex-wrap: wrap; }
     &__form-grid { grid-template-columns: 1fr; }
     &__heading &__actions { justify-content: flex-start; }
+  }
+
+  @media (max-width: 1100px) {
+    &--library { padding-left: clamp(16px, 3vw, 32px); }
+    &--library &__explorer { position: static; width: auto; margin-bottom: 18px; }
+    &--library &__explorer-libraries, &--library &__explorer-folders { padding: 8px 4px; }
   }
 }

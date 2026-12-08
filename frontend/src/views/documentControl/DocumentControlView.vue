@@ -11,7 +11,10 @@ const inInbox = computed(() => route.name === 'document-control-inbox')
 </script>
 
 <template>
-  <section class="document-control">
+  <section
+    class="document-control"
+    :class="{ 'document-control--library': Boolean(kbId) && !inInbox }"
+  >
     <nav
       class="document-control__nav"
       aria-label="知识库导航"

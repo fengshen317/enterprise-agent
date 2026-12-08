@@ -33,6 +33,7 @@ const working = ref<KnowledgeDocument[]>([])
 const workflow = ref<LibraryWorkflow>()
 const query = ref('')
 const workflowTab = ref<'current' | 'working' | 'issues' | 'retrieval' | 'parsing' | 'access' | 'logs'>('current')
+const inFileWorkspace = computed(() => ['current', 'working', 'issues'].includes(workflowTab.value))
 const events = ref<ControlActivity[]>([])
 const eventsOffset = ref(0)
 const eventsBusy = ref(false)
@@ -480,13 +481,13 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
 <template>
   <RouterLink
     class="document-control__back"
-    :to="{ name: 'document-control' }"
-  >← 返回受控文件库</RouterLink>
+    :to="{ name: 'document-control', query: { view: 'all' } }"
+  >← 管理受控库</RouterLink>
   <template v-if="kb">
     <header class="document-control__heading">
       <div>
         <p class="document-control__eyebrow">
-          {{ kb.control_kind === 'project' ? '项目库' : '部门库' }} · {{ kb.control_owner }}
+          文控为主 · 知识增强 · {{ kb.control_kind === 'project' ? '项目库' : '部门库' }} · {{ kb.control_owner }}
         </p>
         <h1>{{ kb.name }}</h1>
         <p v-if="kb.description">
@@ -527,6 +528,59 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </button>
       </div>
     </header>
+    <div
+      class="document-control__summary"
+      aria-label="当前库概况"
+    >
+      <span>库权限：{{ kb.visibility === 'workspace' ? '工作空间' : '受限成员' }}</span>
+      <span>现行文件 {{ documents.length }}</span>
+      <span>可检索 {{ documents.filter(file => file.searchable).length }}</span>
+      <span>目录 {{ folders.length }}</span>
+    </div>
+    <nav
+      class="document-control__workspace-tabs"
+      aria-label="知识库工作区"
+    >
+      <button
+        type="button"
+        :aria-current="inFileWorkspace ? 'page' : undefined"
+        @click="switchTab('current')"
+      >
+        文件与文控
+      </button>
+      <button
+        v-if="canManage"
+        type="button"
+        :aria-current="workflowTab === 'retrieval' ? 'page' : undefined"
+        @click="switchTab('retrieval')"
+      >
+        检索配置
+      </button>
+      <button
+        v-if="canManage"
+        type="button"
+        :aria-current="workflowTab === 'parsing' ? 'page' : undefined"
+        @click="switchTab('parsing')"
+      >
+        解析配置
+      </button>
+      <button
+        v-if="canManage"
+        type="button"
+        :aria-current="workflowTab === 'access' ? 'page' : undefined"
+        @click="switchTab('access')"
+      >
+        权限
+      </button>
+      <button
+        v-if="canManage"
+        type="button"
+        :aria-current="workflowTab === 'logs' ? 'page' : undefined"
+        @click="switchTab('logs')"
+      >
+        运行日志
+      </button>
+    </nav>
     <p
       v-if="notice"
       class="document-control__notice"
@@ -548,7 +602,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         class="document-control__explorer-libraries"
         aria-label="受控文件库"
       >
-        <h2>受控文件库</h2>
+        <h2>文控与知识库</h2>
         <RouterLink
           v-for="library in libraries"
           :key="library.id"
@@ -557,7 +611,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         >{{ library.name }} <small>{{ library.control_kind === 'project' ? '项目' : '部门' }}</small></RouterLink>
       </nav>
       <div class="document-control__explorer-folders">
-        <h2>文件目录</h2>
+        <h2>{{ kb.name }} · 目录</h2>
         <div
           class="document-control__folder-list"
           role="group"
@@ -568,7 +622,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             :aria-pressed="selectedFolder === null"
             @click="selectedFolder = null"
           >
-            全部根目录
+            根目录
           </button>
           <button
             v-for="entry in visibleFolders"
@@ -625,11 +679,31 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </p>
       </div>
     </section>
-    <div class="document-control__folder-heading">
+    <div
+      v-if="inFileWorkspace"
+      class="document-control__folder-heading"
+    >
       <strong>{{ selectedFolderName }}</strong>
       <span>{{ childFolders.length }} 个子目录 · {{ folderFileCount }} 份文件</span>
     </div>
-    <div class="document-control__toolbar">
+    <div
+      v-if="childFolders.length && ['current', 'working'].includes(workflowTab)"
+      class="document-control__folder-cards"
+      aria-label="下级目录"
+    >
+      <button
+        v-for="folder in childFolders"
+        :key="folder.id"
+        type="button"
+        @click="selectedFolder = folder.id"
+      >
+        📁 <span>{{ folder.name }}</span> <span aria-hidden="true">›</span>
+      </button>
+    </div>
+    <div
+      v-if="inFileWorkspace"
+      class="document-control__toolbar"
+    >
       <div
         class="document-control__segments"
         aria-label="库内工作区"
@@ -656,38 +730,6 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           @click="switchTab('issues')"
         >
           分发与签收
-        </button>
-        <button
-          v-if="canManage"
-          type="button"
-          :aria-pressed="workflowTab === 'retrieval'"
-          @click="switchTab('retrieval')"
-        >
-          检索测试
-        </button>
-        <button
-          v-if="canManage"
-          type="button"
-          :aria-pressed="workflowTab === 'parsing'"
-          @click="switchTab('parsing')"
-        >
-          解析配置
-        </button>
-        <button
-          v-if="canManage"
-          type="button"
-          :aria-pressed="workflowTab === 'access'"
-          @click="switchTab('access')"
-        >
-          权限设置
-        </button>
-        <button
-          v-if="canManage"
-          type="button"
-          :aria-pressed="workflowTab === 'logs'"
-          @click="switchTab('logs')"
-        >
-          操作日志
         </button>
       </div>
       <div
@@ -1031,13 +1073,13 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
               版本
             </th>
             <th scope="col">
-              状态
+              文控状态
             </th>
-            <th
-              v-if="canSeeWorking"
-              scope="col"
-            >
+            <th scope="col">
               解析状态
+            </th>
+            <th scope="col">
+              访问权限
             </th>
             <th scope="col">
               {{ workflowTab === 'working' ? '更新时间' : '生效时间' }}
@@ -1061,7 +1103,15 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                 @change="toggleSelectedFile(file.id, ($event.target as HTMLInputElement).checked)"
               />
             </td>
-            <td><strong>{{ file.name }}</strong></td>
+            <td>
+              <button
+                type="button"
+                class="document-control__file-link"
+                @click="openVersion(file.id)"
+              >
+                {{ file.name }}
+              </button>
+            </td>
             <td>V{{ file.version_number ?? 1 }}</td>
             <td>
               <span
@@ -1069,7 +1119,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                 :data-status="listRevisionStatus(file)"
               >{{ listRevisionLabels[listRevisionStatus(file)] }}</span>
             </td>
-            <td v-if="canSeeWorking">
+            <td>
               <span
                 class="document-control__parse-stage"
                 :data-status="file.status"
@@ -1079,6 +1129,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                 class="document-control__meta"
               >{{ progressLabel(file.progress) }}</small>
             </td>
+            <td>{{ file.restricted ? '指定读者' : '继承库权限' }}</td>
             <td>{{ timeLabel(file.published_at || file.updated_at) }}</td>
             <td>
               <div class="document-control__row-actions">

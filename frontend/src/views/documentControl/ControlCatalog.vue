@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { createKnowledgeBase, listAllKnowledgeBases, type DocumentControlKind, type KnowledgeBase } from '../../api/knowledge'
 import { loadPermissionSubjects, type LibraryPolicy, type PermissionGroup, type PermissionSubjects } from '../../api/knowledgePermissions'
 import NavigationIcon from '../../components/NavigationIcon.vue'
@@ -10,6 +10,7 @@ import ControlDialog from './ControlDialog.vue'
 import ControlAccessFields from './ControlAccessFields.vue'
 
 const router = useRouter()
+const route = useRoute()
 const auth = useAuthStore()
 const canCreate = computed(() => auth.activeWorkspace?.role === 'admin' && auth.activeWorkspace.status === 'active')
 const groups = [
@@ -84,7 +85,12 @@ async function load(): Promise<void> {
   error.value = ''
   try {
     const rows = await listAllKnowledgeBases()
-    if (alive) entries.value = rows.filter(item => item.control_kind)
+    if (!alive) return
+    entries.value = rows.filter(item => item.control_kind)
+    // 文控入口直接进入可访问的库；显式打开库目录时仍可新建和管理库。
+    if (entries.value.length && route.query.view !== 'all') {
+      await router.replace({ name: 'controlled-library', params: { kbId: entries.value[0]!.id } })
+    }
   } catch (value) {
     if (alive) error.value = value instanceof Error ? value.message : '无法读取受控文件库'
   } finally {
