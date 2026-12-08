@@ -13,7 +13,6 @@ import { documentProcessing, parseStage } from './controlParsing'
 import ControlDialog from './ControlDialog.vue'
 import ControlDraftEditor from './ControlDraftEditor.vue'
 import ControlLibraryAccess from './ControlLibraryAccess.vue'
-import ControlQuestion from './ControlQuestion.vue'
 import ControlRetrievalTest from './ControlRetrievalTest.vue'
 import ControlReviewForm from './ControlReviewForm.vue'
 import ControlUpload from './ControlUpload.vue'
@@ -30,7 +29,6 @@ const workflowTab = ref<'current' | 'working' | 'issues' | 'retrieval'>('current
 const loading = ref(false)
 const error = ref('')
 const notice = ref('')
-const questionOpen = ref(false)
 const selection = ref<{ id: string; page?: number }>()
 const upload = ref<{ parent?: KnowledgeDocument }>()
 const readersDocument = ref<KnowledgeDocument>()
@@ -294,10 +292,17 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </p>
       </div>
       <div class="document-control__actions">
+        <RouterLink
+          v-if="kb.status === 'ready'"
+          class="document-control__ask"
+          :to="{ path: '/chat', query: { knowledge_base_id: kb.id } }"
+        >
+          在此库提问
+        </RouterLink>
         <button
+          v-else
           type="button"
-          :disabled="kb.status !== 'ready'"
-          @click="questionOpen = true"
+          disabled
         >
           在此库提问
         </button>
@@ -594,12 +599,6 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     </section>
   </template>
 
-  <ControlQuestion
-    v-if="kb && questionOpen"
-    :kb-id="kb.id"
-    :library-name="kb.name"
-    @close="questionOpen = false"
-  />
   <ControlUpload
     v-if="upload"
     :kb-id="kbId"

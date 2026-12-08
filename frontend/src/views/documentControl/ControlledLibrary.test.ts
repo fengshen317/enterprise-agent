@@ -68,7 +68,7 @@ function openLibrary(authenticated = false): ReturnType<typeof mount<typeof Cont
   }
   return mount(ControlledLibrary, {
     props: { kbId: 'quality' },
-    global: { plugins: [pinia], stubs: { RouterLink: true, DocumentPreview: true } },
+    global: { plugins: [pinia], stubs: { RouterLink: { template: '<a><slot /></a>' }, DocumentPreview: true } },
   })
 }
 

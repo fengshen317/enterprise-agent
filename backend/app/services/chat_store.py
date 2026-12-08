@@ -14,6 +14,7 @@ from app.models.approval import Approval, ApprovalEvent
 from app.models.browser import BrowserRecord
 from app.models.conversation import ChatAttachment, ChatReport, Conversation, Message, Run
 from app.models.identity import User, Workspace, WorkspaceMembership
+from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.models.schedule import ScheduledTask
 from app.models.tool_call import ToolCall
 from app.schemas.approval import ApprovalView
@@ -50,6 +51,8 @@ from app.services.chat_attachments import (
     attachment_context,
     attachment_identifier,
 )
+from app.services.knowledge import KnowledgeService
+from app.services.knowledge_permissions import library_visible
 from app.services.materials import MaterialStore, attachment_view, owned_attachments
 from app.services.report_store import read_report, report_refs, report_view
 
@@ -173,7 +176,9 @@ class ChatStore:
             )
             return [ConversationView.model_validate(item) for item in items]
 
-    async def messages(self, conversation_id: UUID, after: int, limit: int) -> MessagePage:
+    async def messages(
+        self, conversation_id: UUID, after: int, limit: int, scope: ResourceScope | None = None,
+    ) -> MessagePage:
         """分页读取历史，附上可恢复订阅的运行标识。
 
         Args:
@@ -194,6 +199,8 @@ class ChatStore:
                 .order_by(Message.sequence)
                 .limit(limit + 1),
             )
+            if scope is not None:
+                await self.redact_controlled(scope, views, session=session)
             active = await session.scalar(
                 select(Run.id).where(Run.conversation_id == conversation_id, Run.status.in_(ACTIVE))
             )
@@ -204,6 +211,62 @@ class ChatStore:
                 has_more=len(views) > limit,
                 active_run_id=active,
             )
+
+    async def redact_controlled(
+        self, scope: ResourceScope, views: list[MessageView], *, session: AsyncSession | None = None,
+    ) -> None:
+        """读取历史时按现行版本与当前文件授权遮蔽受控回答。
+
+        Args:
+            scope: 当前已认证的用户和工作空间。
+            views: 待返回的消息视图。
+            session: 调用方可复用的数据库会话。
+        """
+        run_ids = {view.run_id for view in views if view.role == "assistant" and view.run_id}
+        if not run_ids:
+            return
+        if session is None:
+            async with self.factory() as owned:
+                await self.redact_controlled(scope, views, session=owned)
+            return
+        rows = (await session.execute(select(Run.id, Run.agent_snapshot).where(Run.id.in_(run_ids)))).all()
+        protected = {
+            run_id: snapshot.get("controlled_sources", [])
+            for run_id, snapshot in rows
+            if isinstance(snapshot, dict) and snapshot.get("controlled_answer")
+        }
+        source_ids = {
+            UUID(source["document_id"])
+            for sources in protected.values() for source in sources
+            if isinstance(source, dict) and source.get("document_id")
+        }
+        readable: set[tuple[UUID, UUID | None]] = set()
+        if source_ids:
+            readable = set((await session.execute(
+                select(KnowledgeDocument.id, KnowledgeDocument.active_run_id)
+                .join(KnowledgeBase, KnowledgeBase.id == KnowledgeDocument.kb_id)
+                .where(
+                    KnowledgeDocument.id.in_(source_ids),
+                    KnowledgeDocument.workspace_id == scope.workspace_id,
+                    KnowledgeBase.workspace_id == scope.workspace_id,
+                    KnowledgeBase.status == "ready",
+                    KnowledgeBase.control_kind.is_not(None),
+                    library_visible(scope.user_id),
+                    KnowledgeDocument.is_current.is_(True),
+                    KnowledgeDocument.published_at.is_not(None),
+                    KnowledgeDocument.status.not_in(("deleting", "delete_failed")),
+                    KnowledgeService.document_readable(scope),
+                )
+            )).tuples())
+        for view in views:
+            sources = protected.get(view.run_id)
+            if sources is None:
+                continue
+            if any(
+                (UUID(source["document_id"]), UUID(source["index_run_id"]) if source.get("index_run_id") else None)
+                not in readable for source in sources
+            ):
+                view.content = "此回答引用的受控文件已更新或当前无权查看。"
 
     async def create_run(
         self,
@@ -673,9 +736,16 @@ class ChatStore:
                     )
                 )
             )
+            controlled_sequences = {
+                sequence for sequence, snapshot in (await session.execute(
+                    select(Run.input_sequence, Run.agent_snapshot).where(Run.conversation_id == run.conversation_id)
+                )).all() if isinstance(snapshot, dict) and snapshot.get("controlled_answer")
+            }
             eligible = [
                 row
                 for row in rows
+                if row.sequence not in controlled_sequences
+                and row.sequence - 1 not in controlled_sequences
                 if (row.role == "assistant" and row.status == "completed")
                 or (row.role == "user" and (row.sequence in successful_inputs or row.sequence == run.input_sequence))
             ]
@@ -852,6 +922,13 @@ class ChatStore:
                 Message.conversation_id == conversation_id, Message.sequence > conversation.summary_through_sequence,
                 Run.status == "completed", Message.status == "completed",
             ).order_by(Message.sequence)))
+            controlled_sequences = {
+                sequence for sequence, snapshot in (await session.execute(
+                    select(Run.input_sequence, Run.agent_snapshot).where(Run.conversation_id == conversation_id)
+                )).all() if isinstance(snapshot, dict) and snapshot.get("controlled_answer")
+            }
+            rows = [row for row in rows if row.sequence not in controlled_sequences
+                    and row.sequence - 1 not in controlled_sequences]
             history, _ = await self._attachment_history(session, None, conversation, rows)
             return conversation, history, latest
 

@@ -249,6 +249,7 @@ async def messages(
     request: Request,
     scope: ScopeDependency,
     runtime: RuntimeDependency,
+    response: Response,
     after_sequence: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ) -> MessagePage:
@@ -264,7 +265,8 @@ async def messages(
         消息页。
     """
     await auth_service(request).conversation(scope, conversation_id)
-    return await runtime.store.messages(conversation_id, after_sequence, limit)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await runtime.store.messages(conversation_id, after_sequence, limit, scope)
 
 
 @router.post("/conversations/{conversation_id}/runs", response_model=RunSnapshot, status_code=202)
@@ -359,7 +361,7 @@ async def conversation_report(
 
 @router.get("/runs/{run_id}", response_model=RunSnapshot)
 async def run_snapshot(
-    run_id: UUID, request: Request, scope: ScopeDependency, runtime: RuntimeDependency
+    run_id: UUID, request: Request, scope: ScopeDependency, runtime: RuntimeDependency, response: Response,
 ) -> RunSnapshot:
     """查询运行的权威状态与持久化正文。
 
@@ -371,7 +373,8 @@ async def run_snapshot(
         运行快照。
     """
     await auth_service(request).run(scope, run_id)
-    return await runtime.snapshot(run_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await runtime.snapshot(run_id, scope)
 
 
 @router.post("/runs/{run_id}/cancel", response_model=RunSnapshot)
@@ -388,7 +391,7 @@ async def cancel_run(run_id: UUID, request: Request, scope: ScopeDependency, run
     await auth_service(request).run(scope, run_id)
     await runtime.store.cancel(run_id)
     await runtime.cancel(run_id)
-    return await runtime.store.snapshot(run_id)
+    return await runtime.snapshot(run_id, scope)
 
 
 @router.get("/runs/{run_id}/events")
@@ -424,7 +427,7 @@ async def events(
             except ApplicationError:
                 yield 'event: access_revoked\ndata: {"code":"ACCESS_REVOKED"}\n\n'
                 return
-            snapshot = await runtime.snapshot(run_id)
+            snapshot = await runtime.snapshot(run_id, fresh)
             payload = snapshot.model_dump_json()
             terminal = snapshot.run.status not in ACTIVE
             if payload != previous or terminal:

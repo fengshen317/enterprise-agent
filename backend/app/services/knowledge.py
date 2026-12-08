@@ -1889,8 +1889,7 @@ class KnowledgeService:
         self, scope: ResourceScope, args: KnowledgeSearchArgs, *, controlled: bool = False,
     ) -> KnowledgeSearchResult:
         """在用户与 Agent 共同允许的库中搜索，不截断整库候选范围。"""
-        if controlled and len(args.kb_ids) != 1:
-            raise ApplicationError("DOCUMENT_CONTROL_SCOPE_REQUIRED", "请指定一个受控知识库", 422)
+        # 统一问答可在服务端身份下搜索所有可读受控库；旧的库内入口仍显式限定一个库。
         async with self.factory() as session:
             await self._role(session, scope)
             statement = select(KnowledgeBase).where(

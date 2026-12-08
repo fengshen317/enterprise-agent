@@ -27,7 +27,7 @@ import { bindConversationAgent, cancelRun, clarificationTextLimit, createConvers
 import { isWaitingForChatWorkCard, retryChatWork, type ChatWork } from '../api/chatWork'
 import { attachmentAccept, attachmentOnlyQuestion, chatAttachmentUrl, isAttachmentImage, maxAttachmentBytes, maxAttachmentCount, maxTotalAttachmentBytes, type ChatAttachment } from '../api/chatAttachments'
 import { getMaterial, materialFileUrl } from '../api/materials'
-import { getKnowledgeBase, type KnowledgeBase } from '../api/knowledge'
+import { getKnowledgeBase, listAllKnowledgeBases, type KnowledgeBase } from '../api/knowledge'
 import { useAuthStore } from '../stores/auth'
 
 const route = useRoute()
@@ -59,6 +59,9 @@ const connection = ref('')
 const knowledgeId = computed(() => typeof route.query.knowledge_base_id === 'string' ? route.query.knowledge_base_id : '')
 const knowledge = ref<KnowledgeBase>()
 const knowledgeError = ref('')
+const knowledgeOptions = ref<KnowledgeBase[]>([])
+const knowledgeOptionsLoading = ref(false)
+const knowledgeOptionsError = ref('')
 const more = ref(false)
 const transcript = ref<HTMLElement | null>(null)
 const progressTarget = ref<HTMLElement | null>(null)
@@ -69,7 +72,7 @@ const draftScope = computed(() => auth.session?.user.id && auth.selectedWorkspac
 const draftKey = computed(() => getDraftKey(currentId.value))
 const fileDraftKey = computed(() => draftKey.value || currentId.value)
 const controls = reactive(useComposerOptions(currentId, fileDraftKey, selectedAgentId, input))
-const dialog = ref<'models' | 'usage' | 'history' | 'pending-work' | null>(null)
+const dialog = ref<'models' | 'usage' | 'history' | 'pending-work' | 'knowledge' | null>(null)
 const headerTarget = ref<HTMLElement | null>(null)
 onMounted(() => { headerTarget.value = document.getElementById('chat-agent-target') })
 const home = computed(() => !currentId.value)
@@ -182,6 +185,10 @@ function fitsFileDraft(size: number, items: DraftFile[]): boolean {
 
 function addFiles(files: File[]): void {
   if (submitting.value || loading.value) return
+  if (knowledge.value?.control_kind) {
+    error.value = '受控库问答不支持会话附件，请先将文件按版本流程上传至知识库。'
+    return
+  }
   error.value = ''
   const items = [...fileDraft.value]
   for (const file of files) {
@@ -480,10 +487,15 @@ async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
   submitting.value = true; error.value = ''; connection.value = ''
   // 卡片有自己的输入区，同时存在的聊天草稿和待发附件应当保留。
   const attachments = cardAnswer ? [] : fileDraft.value
+  if (knowledge.value?.control_kind && attachments.length) {
+    error.value = '受控库问答不支持会话附件，请先移除附件。'
+    submitting.value = false
+    return
+  }
   const answerKey = JSON.stringify(answer ?? null)
   const selection = controls.payload()
   const choices = {
-    ...(cardAnswer ? (selection.model ? { model: selection.model } : {}) : selection),
+    ...(!knowledge.value?.control_kind ? (cardAnswer ? (selection.model ? { model: selection.model } : {}) : selection) : {}),
     ...(knowledgeId.value ? { knowledge_base_id: knowledgeId.value } : {}),
   }
   const hasChoices = Object.keys(choices).length > 0
@@ -613,7 +625,26 @@ async function clearKnowledge(): Promise<void> {
   void composer.value?.focus()
 }
 
-watch(knowledgeId, async (id, _previous, onCleanup) => {
+async function openKnowledgeDialog(): Promise<void> {
+  dialog.value = 'knowledge'
+  knowledgeOptionsLoading.value = true
+  knowledgeOptionsError.value = ''
+  try {
+    knowledgeOptions.value = (await listAllKnowledgeBases()).filter(base => base.status === 'ready')
+  } catch {
+    knowledgeOptionsError.value = '无法读取可用知识库，请重试。'
+  } finally {
+    knowledgeOptionsLoading.value = false
+  }
+}
+
+async function chooseKnowledge(id?: string): Promise<void> {
+  await router.replace({ query: { ...route.query, knowledge_base_id: id } })
+  dialog.value = null
+  void composer.value?.focus()
+}
+
+watch([knowledgeId, () => auth.selectedWorkspaceId], async ([id], _previous, onCleanup) => {
   knowledge.value = undefined
   knowledgeError.value = ''
   if (!id) return
@@ -623,8 +654,7 @@ watch(knowledgeId, async (id, _previous, onCleanup) => {
     const base = await getKnowledgeBase(id)
     if (!current) return
     knowledge.value = base
-    if (base.control_kind) knowledgeError.value = '请进入「知识库」，打开对应的受控库后提问。'
-    else if (base.status !== 'ready') knowledgeError.value = '这个知识库暂不可用，移除后可以继续提问。'
+    if (base.status !== 'ready') knowledgeError.value = '这个知识库暂不可用，移除后可以继续提问。'
   } catch {
     if (current) knowledgeError.value = '无法读取所选知识库。请确认访问权限，或移除后继续提问。'
   }
@@ -953,6 +983,15 @@ onBeforeUnmount(() => {
           @attach="addFiles"
         >
           <template #attachments>
+            <button
+              type="button"
+              class="chat__knowledge-pick"
+              :disabled="submitting || active"
+              aria-haspopup="dialog"
+              @click="openKnowledgeDialog"
+            >
+              资料范围：{{ knowledge ? knowledge.name : '全部可读资料' }} ▾
+            </button>
             <div
               v-if="knowledgeId"
               class="chat__chips"
@@ -972,14 +1011,16 @@ onBeforeUnmount(() => {
                 role="alert"
               >
                 {{ knowledgeError }}
-                <RouterLink
-                  v-if="knowledge?.control_kind"
-                  :to="{ name: 'controlled-library', params: { kbId: knowledge.id } }"
-                >打开受控库</RouterLink>
+              </p>
+              <p
+                v-if="knowledge?.control_kind && !knowledgeError"
+                class="chat__hint"
+              >
+                受控资料仅使用专用模型或原文摘录回答。
               </p>
             </div>
             <div
-              v-if="controls.chosen.length"
+              v-if="controls.chosen.length && !knowledge?.control_kind"
               class="chat__chips"
               aria-label="本轮已选能力"
             >
@@ -1022,11 +1063,11 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="chat__model-pick"
-              :disabled="submitting || controls.compressing || active"
+              :disabled="submitting || controls.compressing || active || !!knowledge?.control_kind"
               :aria-label="'切换模型：' + controls.modelName"
               @click="dialog = 'models'; controls.refreshModels()"
             >
-              {{ controls.modelName }}{{ controls.models && controls.modelKey === controls.defaultModel ? '（默认）' : '' }}
+              {{ knowledge?.control_kind ? '受控问答 / 原文摘录' : controls.modelName + (controls.models && controls.modelKey === controls.defaultModel ? '（默认）' : '') }}
             </button>
             <button
               type="button"
@@ -1042,70 +1083,75 @@ onBeforeUnmount(() => {
             </button>
           </template>
           <template #tools="{ close }">
-            <template
-              v-for="kind in (['skills', 'connectors'] as const)"
-              :key="kind"
-            >
-              <p>{{ kind === 'skills' ? '已配置的技能' : '已配置的连接器' }}</p>
-              <button
-                v-for="item in controls.options?.[kind]"
-                :key="item.key"
-                type="button"
-                class="chat__resource"
-                :disabled="active"
-                :aria-pressed="!!controls.selection[kind]?.includes(item.key)"
-                @click="controls.toggle(kind, item.key)"
+            <p v-if="knowledge?.control_kind">
+              受控库问答固定使用已发布资料与专用模型。
+            </p>
+            <template v-else>
+              <template
+                v-for="kind in (['skills', 'connectors'] as const)"
+                :key="kind"
               >
-                {{ item.name }} <span>{{ controls.selection[kind]?.includes(item.key) ? '✓' : '＋' }}</span>
+                <p>{{ kind === 'skills' ? '已配置的技能' : '已配置的连接器' }}</p>
+                <button
+                  v-for="item in controls.options?.[kind]"
+                  :key="item.key"
+                  type="button"
+                  class="chat__resource"
+                  :disabled="active"
+                  :aria-pressed="!!controls.selection[kind]?.includes(item.key)"
+                  @click="controls.toggle(kind, item.key)"
+                >
+                  {{ item.name }} <span>{{ controls.selection[kind]?.includes(item.key) ? '✓' : '＋' }}</span>
+                </button>
+                <small v-if="!controls.options?.[kind].length">{{ controls.options ? '暂无可用项' : controls.optionError || '正在读取…' }}</small>
+              </template>
+              <button
+                v-if="controls.optionError"
+                type="button"
+                @click="controls.refreshOptions()"
+              >
+                重试读取能力
               </button>
-              <small v-if="!controls.options?.[kind].length">{{ controls.options ? '暂无可用项' : controls.optionError || '正在读取…' }}</small>
+              <p>对话</p>
+              <button
+                type="button"
+                :disabled="active || !controls.usage?.can_compress"
+                @click="close(); dialog = 'usage'; controls.compress()"
+              >
+                压缩上下文
+              </button>
+              <button
+                type="button"
+                class="chat__mail-shortcut"
+                :disabled="active || loading || submitting"
+                @click="close(); mailDialogOpen = true"
+              >
+                查邮箱里的会议通知
+              </button>
+              <button
+                type="button"
+                :disabled="active || loading || submitting"
+                aria-haspopup="dialog"
+                @click="close(); browserPanelOpen = true"
+              >
+                浏览器读取
+              </button>
+              <RouterLink
+                class="chat__material-link"
+                to="/materials"
+                @click="close()"
+              >
+                我的材料 ↗
+              </RouterLink>
+              <button
+                type="button"
+                class="chat__capabilities"
+                :aria-expanded="drawerOpen"
+                @click="toggleCapabilities(); close()"
+              >
+                查看能力
+              </button>
             </template>
-            <button
-              v-if="controls.optionError"
-              type="button"
-              @click="controls.refreshOptions()"
-            >
-              重试读取能力
-            </button>
-            <p>对话</p>
-            <button
-              type="button"
-              :disabled="active || !controls.usage?.can_compress"
-              @click="close(); dialog = 'usage'; controls.compress()"
-            >
-              压缩上下文
-            </button>
-            <button
-              type="button"
-              class="chat__mail-shortcut"
-              :disabled="active || loading || submitting"
-              @click="close(); mailDialogOpen = true"
-            >
-              查邮箱里的会议通知
-            </button>
-            <button
-              type="button"
-              :disabled="active || loading || submitting"
-              aria-haspopup="dialog"
-              @click="close(); browserPanelOpen = true"
-            >
-              浏览器读取
-            </button>
-            <RouterLink
-              class="chat__material-link"
-              to="/materials"
-              @click="close()"
-            >
-              我的材料 ↗
-            </RouterLink>
-            <button
-              type="button"
-              class="chat__capabilities"
-              :aria-expanded="drawerOpen"
-              @click="toggleCapabilities(); close()"
-            >
-              查看能力
-            </button>
           </template>
         </ChatComposer>
         <div
@@ -1160,6 +1206,51 @@ onBeforeUnmount(() => {
       @refresh="work.pending.refresh()"
       @select="selectPendingWork"
     />
+    <ChatDialog
+      v-if="dialog === 'knowledge'"
+      title="选择资料范围"
+      @close="dialog = null"
+    >
+      <p class="chat__hint">
+        仅显示当前账号可访问、已就绪的知识库。受控文件按当前发布版本和文件权限检索。
+      </p>
+      <button
+        type="button"
+        class="chat__choice"
+        :aria-pressed="!knowledgeId"
+        @click="chooseKnowledge()"
+      >
+        全部可读资料 <span v-if="!knowledgeId">✓</span>
+      </button>
+      <p
+        v-if="knowledgeOptionsLoading"
+        class="chat__hint"
+      >
+        正在读取知识库…
+      </p>
+      <p
+        v-if="knowledgeOptionsError"
+        role="alert"
+      >
+        {{ knowledgeOptionsError }}
+        <button
+          type="button"
+          @click="openKnowledgeDialog"
+        >
+          重试
+        </button>
+      </p>
+      <button
+        v-for="base in knowledgeOptions"
+        :key="base.id"
+        type="button"
+        class="chat__choice"
+        :aria-pressed="knowledgeId === base.id"
+        @click="chooseKnowledge(base.id)"
+      >
+        {{ base.name }} · {{ base.control_kind ? '受控库' : '普通库' }} <span v-if="knowledgeId === base.id">✓</span>
+      </button>
+    </ChatDialog>
     <ChatDialog
       v-if="dialog === 'history'"
       title="历史对话"
@@ -1366,8 +1457,8 @@ onBeforeUnmount(() => {
   &__recent { margin-top: clamp(38px, 7vh, 68px); padding-bottom: 35px; }
   &__recent header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 14px; border-bottom: 1px solid #bec8bb; }
   &__recent h2 { font-size: 17px; }
-  &__recent header button, &__model-pick, &__meter { border: 0; background: transparent; color: $muted; font-size: 13px; padding: 5px 7px; }
-  &__model-pick { max-width: min(43vw, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: $green; }
+  &__recent header button, &__model-pick, &__knowledge-pick, &__meter { border: 0; background: transparent; color: $muted; font-size: 13px; padding: 5px 7px; }
+  &__model-pick, &__knowledge-pick { max-width: min(43vw, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: $green; }
   &__meter { margin-inline-start: auto; display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }
   &__meter i { display: block; width: 21px; height: 21px; border-radius: 50%; background: conic-gradient(var(--meter-color, #477052) var(--fill), $line 0);
     mask: radial-gradient(circle at center, transparent 46%, #000 49%); }
