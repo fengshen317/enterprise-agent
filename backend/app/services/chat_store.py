@@ -710,6 +710,21 @@ class ChatStore:
                 work_report_ready=bool((run.clarification_context or {}).get("work_report_id")),
             )
 
+    async def completed_tool_names(self, run_id: UUID) -> set[str]:
+        """读取本轮成功的工具名，避免把历史回复当作本轮执行证据。
+
+        Args:
+            run_id: 当前运行标识。
+
+        Returns:
+            当前运行已完成的工具名称集合。
+        """
+        async with self.factory() as session:
+            names = await session.scalars(
+                select(ToolCall.tool_name).where(ToolCall.run_id == run_id, ToolCall.status == "completed")
+            )
+            return set(names)
+
     @staticmethod
     async def _continuation_context(session: AsyncSession, conversation: Conversation, run: Run) -> str:
         """恢复原目标和已提交动作的引用，知识库内容在需要时按现有权限重读。"""

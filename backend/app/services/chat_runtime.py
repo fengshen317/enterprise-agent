@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, tzinfo
 from time import monotonic
@@ -43,6 +44,59 @@ logger = logging.getLogger(__name__)
 EXECUTOR_LOCK = 782341912
 FLUSH_INTERVAL = 0.15
 FLUSH_CHARACTERS = 256
+SCHEDULE_EDIT_TOOLS = {"update_scheduled_task", "set_scheduled_task_enabled"}
+SCHEDULE_EDIT_REQUEST = re.compile(
+    r"(?:修改|更新|调整|改到|改成|开启|启用|关闭|停用|设置).{0,30}(?:定时|任务|调度|推送)"
+    r"|(?:定时|任务|调度|推送).{0,30}(?:修改|更新|调整|改到|改成|开启|启用|关闭|停用|设置)"
+)
+SCHEDULE_SUCCESS_CLAIM = re.compile(
+    r"(?:定时任务|任务|推送).{0,80}(?:已成功|成功|已生效)"
+    r"|(?:已成功|成功|已生效).{0,80}(?:定时任务|任务|推送)"
+)
+KNOWLEDGE_SOURCE_CLAIM = re.compile(
+    r"(?:本次|本轮|刚才).{0,24}(?:检索到|查到|找到|附带).{0,16}知识库"
+    r"|(?:根据|引用).{0,20}知识库"
+)
+
+
+def required_run_evidence(query: str, answer: str, *, scheduled: bool) -> set[str]:
+    """从本轮任务要求及模型肯定表述中提取必须核对的工具证据。
+
+    Args:
+        query: 本轮用户输入或定时任务指令。
+        answer: 模型生成的正文。
+        scheduled: 是否为定时任务运行。
+
+    Returns:
+        需要在本轮确认的证据类型。
+    """
+    required: set[str] = set()
+    if scheduled and "rss__recent" in query:
+        required.add("rss__recent")
+    if SCHEDULE_EDIT_REQUEST.search(query) and SCHEDULE_SUCCESS_CLAIM.search(answer[:500]):
+        required.add("schedule_edit")
+    if KNOWLEDGE_SOURCE_CLAIM.search(answer):
+        required.add("search_knowledge_base")
+    return required
+
+
+def missing_run_evidence(required: set[str], completed_tools: set[str]) -> tuple[str, str] | None:
+    """优先返回会造成虚假简报或虚假操作回执的缺失证据。
+
+    Args:
+        required: 该回答必须具备的证据类型。
+        completed_tools: 当前运行成功完成的工具名。
+
+    Returns:
+        安全错误码与提示，证据齐全时为空。
+    """
+    if "rss__recent" in required and "rss__recent" not in completed_tools:
+        return "RSS_SOURCE_NOT_VERIFIED", "本轮未成功读取 RSS 订阅，简报未生成，请查看执行过程"
+    if "schedule_edit" in required and not completed_tools.intersection(SCHEDULE_EDIT_TOOLS):
+        return "SCHEDULE_CHANGE_NOT_VERIFIED", "本轮没有成功修改任务，原配置未由本轮变更，请核对任务详情"
+    if "search_knowledge_base" in required and "search_knowledge_base" not in completed_tools:
+        return "KNOWLEDGE_SOURCE_NOT_VERIFIED", "本轮未成功检索知识库，不能将历史资料作为当前检索结果"
+    return None
 
 
 class ChatRuntime:
@@ -410,6 +464,13 @@ class ChatRuntime:
                     clarification = prompt
             if not content.strip():
                 raise ApplicationError("EMPTY_MODEL_RESPONSE", "模型未返回有效正文，请重试", 502)
+            required = required_run_evidence(state.query or "", content, scheduled=scheduled)
+            if required:
+                completed_tools = await self.store.completed_tool_names(run_id)
+                if failure := missing_run_evidence(required, completed_tools):
+                    # 缺少本轮证据时清掉模型草稿，避免虚假的简报或操作结果被展示和推送。
+                    content = ""
+                    raise ApplicationError(failure[0], failure[1], 502)
 
         tasks: list[asyncio.Task[None]] = []
         try:

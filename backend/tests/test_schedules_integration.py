@@ -32,6 +32,14 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 class ScheduledProvider:
     """提供固定正文，验证调度链路而不调用真实模型。"""
 
+    def __init__(self, reply: str = "定时回答。") -> None:
+        """设置待验证的模型正文。
+
+        Args:
+            reply: 可控的模型回答。
+        """
+        self.reply = reply
+
     def validate(self) -> None:
         """测试替身始终可用。"""
 
@@ -44,7 +52,7 @@ class ScheduledProvider:
         Yields:
             固定正文。
         """
-        yield "定时回答。"
+        yield self.reply
 
     async def summarize(self, previous: str, history: ChatHistory, max_characters: int) -> str:
         """测试不触发摘要时返回占位摘要。
@@ -239,6 +247,57 @@ async def test_run_now_appends_to_fixed_conversation(schedules: tuple[FastAPI, A
     assert len(items) == 4
     assert [row["role"] for row in items] == ["user", "assistant", "user", "assistant"]
     assert items[0]["content"] == "请总结今天的重点事项。"
+
+
+async def test_rss_schedule_without_tool_receipt_fails(schedules: tuple[FastAPI, AsyncClient]) -> None:
+    """任务明示必须读取 RSS 时，模型直接编写简报不能触发成功投递。"""
+    app, client = schedules
+    app.state.chat_runtime.provider = ScheduledProvider("这是没有调用 RSS 的虚构简报。")
+    conversation_id = await new_conversation(client)
+    created = await client.post(
+        "/api/schedules",
+        json=schedule_body(conversation_id, prompt="每次先实际调用 rss__recent 查询，再生成今日简报。"),
+    )
+    assert created.status_code == 201, created.text
+
+    started = await client.post(f"/api/schedules/{created.json()['id']}/run")
+    assert started.status_code == 202, started.text
+    run_id = started.json()["run"]["id"]
+    snapshot = await wait_terminal(client, run_id)
+    assert snapshot["run"]["status"] == "failed"
+    assert snapshot["run"]["error_code"] == "RSS_SOURCE_NOT_VERIFIED"
+    assert "虚构简报" not in snapshot["message"]["content"]
+    calls = (await client.get(f"/api/runs/{run_id}/tool-calls")).json()
+    assert not any(row["tool_name"] == "rss__recent" for row in calls)
+
+
+async def test_unverified_schedule_edit_and_knowledge_source_fail(schedules: tuple[FastAPI, AsyncClient]) -> None:
+    """没有本轮工具回执时，不把写入和知识库检索说成已完成。"""
+    app, client = schedules
+    conversation_id = await new_conversation(client)
+    cases = (
+        (
+            "帮我更新开启推送吧",
+            "定时任务已成功开启微信推送，修改后配置已生效。",
+            "SCHEDULE_CHANGE_NOT_VERIFIED",
+        ),
+        (
+            "今天的 RSS 简报是什么？",
+            "本次自动附带的知识库资料是《旧文件.pdf》。",
+            "KNOWLEDGE_SOURCE_NOT_VERIFIED",
+        ),
+    )
+    for index, (question, reply, expected_code) in enumerate(cases):
+        app.state.chat_runtime.provider = ScheduledProvider(reply)
+        started = await client.post(
+            f"/api/conversations/{conversation_id}/runs",
+            json={"content": question, "idempotency_key": f"evidence-guard-{index}"},
+        )
+        assert started.status_code == 202, started.text
+        snapshot = await wait_terminal(client, started.json()["run"]["id"])
+        assert snapshot["run"]["status"] == "failed"
+        assert snapshot["run"]["error_code"] == expected_code
+        assert reply not in snapshot["message"]["content"]
 
 
 async def test_enabled_fund_connector_runs_in_chat_and_schedule(
