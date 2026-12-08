@@ -24,6 +24,7 @@ from app.models.skill import Skill, SkillVersion
 from app.schemas.auth import ResourceScope
 from app.schemas.chat import ComposerSelection
 from app.services.composer_resources import available_resources
+from app.services.knowledge_permissions import library_visible
 
 if TYPE_CHECKING:
     from app.core.config import Settings
@@ -244,12 +245,16 @@ class AgentAssembler:
                 kb = await session.scalar(select(KnowledgeBase).where(
                     KnowledgeBase.id == kb_id, KnowledgeBase.workspace_id == scope.workspace_id,
                     KnowledgeBase.status == "ready",
+                    library_visible(scope.user_id),
                 ))
-                if kb is None or kb.visibility != "workspace" and kb.owner_user_id != scope.user_id:
+                if kb is None:
                     raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "知识库不可用或无权读取", 403)
                 if kb.control_kind:
-                    raise ApplicationError("DOCUMENT_CONTROL_REQUIRED", "请从文控库内发起问答", 409)
-                if not any(tool.key == "search_knowledge_base" for tool in assembly.tools):
+                    if self.knowledge_service is None or not self.settings.knowledge_enabled:
+                        raise ApplicationError("KNOWLEDGE_DISABLED", "知识库功能未启用", 503)
+                    await self.knowledge_service.require_library_action(session, scope, kb, "read")
+                    snapshot = {**snapshot, "controlled_knowledge_base_id": str(kb_id)}
+                elif not any(tool.key == "search_knowledge_base" for tool in assembly.tools):
                     raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "当前 Agent 未启用知识库检索", 403)
                 snapshot = {**snapshot, "knowledge_scope": {"mode": "selected", "kb_ids": [str(kb_id)]}}
         return snapshot, assembly.agent_id

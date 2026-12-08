@@ -13,7 +13,6 @@ import { documentProcessing, parseStage } from './controlParsing'
 import ControlDialog from './ControlDialog.vue'
 import ControlDraftEditor from './ControlDraftEditor.vue'
 import ControlLibraryAccess from './ControlLibraryAccess.vue'
-import ControlQuestion from './ControlQuestion.vue'
 import ControlRetrievalTest from './ControlRetrievalTest.vue'
 import ControlReviewForm from './ControlReviewForm.vue'
 import ControlUpload from './ControlUpload.vue'
@@ -55,7 +54,6 @@ const parseError = ref('')
 const loading = ref(false)
 const error = ref('')
 const notice = ref('')
-const questionOpen = ref(false)
 const selection = ref<{ id: string; page?: number }>()
 const upload = ref<{ parent?: KnowledgeDocument }>()
 const readersDocument = ref<KnowledgeDocument>()
@@ -589,6 +587,20 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         <p>按目录归档受控文件。原文、审批、版本与知识检索归属同一份文件。</p>
       </div>
       <div class="document-control__actions">
+        <RouterLink
+          v-if="kb.status === 'ready'"
+          class="document-control__ask"
+          :to="{ path: '/chat', query: { knowledge_base_id: kb.id } }"
+        >
+          在此库提问
+        </RouterLink>
+        <button
+          v-else
+          type="button"
+          disabled
+        >
+          在此库提问
+        </button>
         <button
           v-if="canContribute"
           type="button"
@@ -755,12 +767,9 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             >
               新建在线文档
             </button>
-            <button
-              type="button"
-              @click="questionOpen = true"
-            >
+            <RouterLink :to="{ path: '/chat', query: { knowledge_base_id: kb.id } }">
               在此库提问
-            </button>
+            </RouterLink>
           </nav>
         </details>
         <details
@@ -1400,12 +1409,6 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       </div>
     </form>
   </ControlDialog>
-  <ControlQuestion
-    v-if="kb && questionOpen"
-    :kb-id="kb.id"
-    :library-name="kb.name"
-    @close="questionOpen = false"
-  />
   <ControlUpload
     v-if="upload"
     :kb-id="kbId"

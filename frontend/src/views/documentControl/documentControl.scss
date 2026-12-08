@@ -97,6 +97,7 @@
   h2 { font-size: 19px; }
   h3 { font-size: 16px; }
   button:not(.document-control__primary) { @include knowledge.row-action; }
+  &__ask { @include knowledge.row-action; color: $ink; text-decoration: none; }
   button:disabled { cursor: not-allowed; opacity: .58; }
   a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
     outline: 2px solid $green;

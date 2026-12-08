@@ -21,10 +21,12 @@ from app.capabilities.registry import ToolRegistry, build_default_registry
 from app.core.config import Settings
 from app.core.database import Database
 from app.core.errors import ApplicationError
+from app.models.conversation import Run
 from app.models.tool_call import ToolCall
 from app.schemas.auth import ResourceScope
 from app.schemas.browser_task import BROWSER_CONNECTOR_KEY, BROWSER_TASK_TOOL
 from app.schemas.chat import BrowserTaskClarification, ClarificationRequest, ComposerSelection, RunCreate, RunSnapshot
+from app.schemas.knowledge import KnowledgeSearchArgs
 from app.schemas.system_log import Outcome
 from app.services.agent_assembler import AgentAssembler
 from app.services.chat_agent import ChatAgentExecutor
@@ -32,6 +34,7 @@ from app.services.chat_attachments import PreparedAttachment
 from app.services.chat_store import ACTIVE, ChatStore
 from app.services.config_service import ConfigService
 from app.services.context_builder import ContextBuilder
+from app.services.controlled_answer import ControlledAnswer, answer_controlled
 from app.services.knowledge import KnowledgeService
 from app.services.system_logs import emit_system_log, system_log_context
 
@@ -99,6 +102,10 @@ def missing_run_evidence(required: set[str], completed_tools: set[str]) -> tuple
     return None
 
 
+AUTO_CONTROLLED_MIN_SIMILARITY = 0.65
+CONTROLLED_QUERY_MARKERS = ("报告", "文件", "文档", "知识库", "资料", "制度", "规程", "手册", "SOP", "PDF")
+
+
 class ChatRuntime:
     """管理生成任务引用、进程排他锁与退出清理。"""
 
@@ -147,9 +154,11 @@ class ChatRuntime:
         # 渠道等旁路在运行落库后推送结果；监听器失败不能改变问答终态。
         self.on_run_finished: list[Callable[[UUID], Awaitable[None]]] = []
 
-    async def snapshot(self, run_id: UUID) -> RunSnapshot:
+    async def snapshot(self, run_id: UUID, scope: ResourceScope | None = None) -> RunSnapshot:
         """给已鉴权的网页订阅叠加运行中的正文，历史和渠道继续读取已提交数据。"""
         snapshot = await self.store.snapshot(run_id)
+        if scope is not None:
+            await self.store.redact_controlled(scope, [snapshot.message])
         live = self._live_content.get(run_id)
         if live is not None and snapshot.run.status in ACTIVE:
             return snapshot.model_copy(update={"message": snapshot.message.model_copy(update={"content": live})})
@@ -241,21 +250,30 @@ class ChatRuntime:
         if body.clarification_answer:
             selection = ComposerSelection.model_validate(agent_snapshot.get("selection", {}))
             body = body.model_copy(update={"selection": selection})
+        controlled = isinstance(agent_snapshot.get("controlled_knowledge_base_id"), str)
+        if controlled and (uploads or body.attachment_ids or len(body.content) > 2000):
+            raise ApplicationError(
+                "DOCUMENT_CONTROL_QUESTION_INVALID", "受控库提问最多 2000 字，且不能同时附加文件", 422,
+            )
         settings = self.settings
         connection = None
-        if body.selection.model or isinstance(self.provider, DeepSeekProvider):
+        if not controlled and (body.selection.model or isinstance(self.provider, DeepSeekProvider)):
             settings = await self.config_service.settings_for_user(
                 scope.user_id, base=self.settings, model=body.selection.model,
             )
-        if isinstance(self.provider, DeepSeekProvider):
+        if controlled:
+            model_name = self.settings.document_control_model or "受控原文检索"
+        elif isinstance(self.provider, DeepSeekProvider):
             DeepSeekProvider(settings).validate()
             connection = await self.config_service.seal_model_connection(settings)
+            model_name = settings.active_llm_model
         else:
             self.provider.validate()
-        return await self.store.create_run(
+            model_name = settings.active_llm_model
+        snapshot = await self.store.create_run(
             conversation_id,
             body,
-            settings.active_llm_model,
+            model_name,
             scope,
             agent_profile_id=agent_profile_id,
             agent_snapshot=agent_snapshot,
@@ -263,6 +281,9 @@ class ChatRuntime:
             image_model=vision_model(settings),
             model_connection=connection,
         )
+        # 幂等重试可能返回历史终态，仍需按当前文件授权裁剪正文。
+        await self.store.redact_controlled(scope, [snapshot.message])
+        return snapshot
 
     def schedule(self, run_id: UUID, request_id: str, *, scheduled: bool = False, text_channel: bool = False) -> None:
         """持有任务强引用，重复请求不会重复启动本进程任务。
@@ -329,6 +350,96 @@ class ChatRuntime:
                 "run_persistence_failed", extra={"run_id": str(run_id), "error_type": type(task.exception()).__name__}
             )
 
+    async def _controlled_reply(
+        self, run_id: UUID, question: str, assembly_scope: dict[str, object], selected_id: object,
+    ) -> str | None:
+        """在统一问答内调用受控检索，正文只交给受控模型或原文摘录。
+
+        Args:
+            run_id: 当前运行。
+            question: 本轮原始问题。
+            assembly_scope: 本轮 Agent 的知识库范围。
+            selected_id: 显式选中的受控库 ID。
+
+        Returns:
+            已完成的受控回答；不属于受控问题时返回空值。
+        """
+        service = self.knowledge_service
+        if service is None or not self.settings.knowledge_enabled:
+            if selected_id:
+                raise ApplicationError("KNOWLEDGE_DISABLED", "知识库功能未启用", 503)
+            return None
+        scope = await self.store.run_scope(run_id)
+        if scope is None:
+            raise ApplicationError("ACCESS_REVOKED", "当前运行身份已失效", 403)
+        if isinstance(selected_id, str):
+            answer = await answer_controlled(service, scope, question, [UUID(selected_id)])
+        else:
+            # 自由提问只在用户询问资料时探测受控库，避免普通聊天每轮都生成向量。
+            if assembly_scope.get("mode") != "all_readable" or not any(
+                marker.casefold() in question.casefold() for marker in CONTROLLED_QUERY_MARKERS
+            ) or len(question) > 2000:
+                return None
+            try:
+                hits = await service.retrieve(scope, KnowledgeSearchArgs(query=question), controlled=True)
+            except ApplicationError as exc:
+                if exc.code == "KNOWLEDGE_ACCESS_DENIED":
+                    return None
+                raise
+            matched = [
+                source for source in hits.chunks
+                if source.similarity is None or source.similarity >= AUTO_CONTROLLED_MIN_SIMILARITY
+            ]
+            if not matched:
+                return None
+            answer = await answer_controlled(service, scope, question, [], sources=matched)
+        await self._record_controlled_answer(run_id, question, answer)
+        if answer.mode == "extractive":
+            return "已检索到以下受控原文；当前未配置受控问答模型，无法据此生成完整概括。\n\n" + answer.answer
+        return answer.answer
+
+    async def _record_controlled_answer(self, run_id: UUID, question: str, answer: ControlledAnswer) -> None:
+        """把已复核来源放进现有工具时间线，供历史回答按当前权限再次裁剪。
+
+        Args:
+            run_id: 当前运行。
+            question: 查询文本，仅保留有界审计摘要。
+            answer: 已完成权限复核的受控问答。
+        """
+        sources = [
+            {
+                "index": index, "document_id": str(source.document_id), "document_name": source.document_name,
+                "content": source.content[:500], "similarity": source.similarity,
+                "version_number": source.version_number, "chunk_id": str(source.chunk_id) if source.chunk_id else None,
+                "index_run_id": str(source.index_run_id) if source.index_run_id else None,
+                "positions": source.positions,
+            }
+            for index, source in enumerate(answer.sources, 1)
+        ]
+        summary = {"query": question[:200], "chunks": [
+            {"document_id": source["document_id"], "document_name": source["document_name"],
+             "similarity": source["similarity"]}
+            for source in sources
+        ]}
+        async with self.database.session_factory.begin() as session:
+            session.add(ToolCall(
+                run_id=run_id, tool_name="search_knowledge_base", tool_version=1, risk_level="read",
+                approval_required=False, is_system=True, budget_reserved=False, status="completed",
+                result=json.dumps(summary, ensure_ascii=False), source_chunks=sources, finished_at=datetime.now(UTC),
+            ))
+            run = await session.get(Run, run_id)
+            if run is not None:
+                run.agent_snapshot = {**(run.agent_snapshot or {}), "controlled_answer": True,
+                                      "controlled_sources": [
+                                          {"document_id": str(source.document_id),
+                                           "index_run_id": str(source.index_run_id) if source.index_run_id else None}
+                                          for source in answer.sources
+                                      ]}
+            if answer.mode != "no_evidence":
+                await session.execute(update(Run).where(Run.id == run_id).values(
+                    model=self.settings.document_control_model or "受控原文检索",
+                ))
+
     async def _execute(
         self, run_id: UUID, request_id: str, *, scheduled: bool = False, text_channel: bool = False
     ) -> None:
@@ -366,8 +477,6 @@ class ChatRuntime:
                 return
             settings = self.settings
             provider = self.provider
-            if isinstance(provider, DeepSeekProvider):
-                settings = await self.config_service.settings_for_run(run_id, base=self.settings)
             emit_system_log(component="run", event="run_started", outcome="success", details=channel)
             try:
                 assembly = await self.assembler.assemble_for_run(run_id)
@@ -379,6 +488,16 @@ class ChatRuntime:
                     extra={"run_id": str(run_id), "request_id": request_id, "error_type": type(exc).__name__},
                 )
                 raise ApplicationError("AGENT_ASSEMBLY_FAILED", "无法加载本次运行的 Agent 能力配置", 500) from exc
+            if state.query:
+                controlled_reply = await self._controlled_reply(
+                    run_id, state.query, assembly.knowledge_scope,
+                    assembly.snapshot.get("controlled_knowledge_base_id"),
+                )
+                if controlled_reply is not None:
+                    content = controlled_reply
+                    return
+            if isinstance(provider, DeepSeekProvider):
+                settings = await self.config_service.settings_for_run(run_id, base=self.settings)
             choice = assembly.snapshot.get("selection")
             if isinstance(provider, DeepSeekProvider) and settings.tools_enabled:
                 executor = ChatAgentExecutor(

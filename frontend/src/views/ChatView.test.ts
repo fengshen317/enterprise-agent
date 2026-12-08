@@ -20,7 +20,7 @@ import type { Message, Snapshot } from '../api/chat'
 import type { Approval } from '../api/approvals'
 import { getChatReport, type ChatReport } from '../api/chatReports'
 import { getMaterial } from '../api/materials'
-import { getKnowledgeBase } from '../api/knowledge'
+import { getKnowledgeBase, listAllKnowledgeBases, type KnowledgeBase } from '../api/knowledge'
 import { getToolCalls, type ToolCall } from '../api/tools'
 import { useAuthStore } from '../stores/auth'
 
@@ -36,7 +36,7 @@ vi.mock('../api/connectors', async original => ({
 vi.mock('../api/personalModels', () => ({ listPersonalModels: vi.fn() }))
 vi.mock('../api/chatComposer', () => ({ getComposerOptions: vi.fn(), getContextUsage: vi.fn(), compressContext: vi.fn() }))
 vi.mock('../api/tools', () => ({ getToolCalls: vi.fn() }))
-vi.mock('../api/knowledge', () => ({ getKnowledgeBase: vi.fn() }))
+vi.mock('../api/knowledge', () => ({ getKnowledgeBase: vi.fn(), listAllKnowledgeBases: vi.fn() }))
 vi.mock('../api/chatReports', async (getActual) => ({ ...await getActual<typeof import('../api/chatReports')>(), getChatReport: vi.fn() }))
 vi.mock('../api/materials', async (importOriginal) => {
   const original = await importOriginal<typeof import('../api/materials')>()
@@ -1031,6 +1031,38 @@ it('从知识库进入时将可撤销的范围随问答提交', async () => {
   await flushPromises()
   expect(router.currentRoute.value.fullPath).toBe('/chat/c1')
   expect(wrapper.find('[aria-label="问答知识库"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('统一问答可选择受控库，提交时不携带普通模型与能力选择', async () => {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat')
+  const controlled: KnowledgeBase = {
+    id: 'kb-controlled', name: '质量受控库', status: 'ready', control_kind: 'department',
+    description: '', visibility: 'workspace', error_code: null, parser_id: 'general',
+    parser_settings: {
+      chunk_token_size: 512, delimiters: ['\n'], overlapped_percent: 0.1, use_parent_child: false,
+      parent_child_delimiter: '\n', pdf_parse_method: null, auto_keywords_top_n: null, auto_questions_top_n: null,
+    },
+    created_at: '', updated_at: '', embedding_model: '', document_count: 1, chunk_count: 1,
+  }
+  vi.mocked(listAllKnowledgeBases).mockResolvedValue([controlled])
+  vi.mocked(getKnowledgeBase).mockResolvedValue(controlled)
+  vi.mocked(api.createConversation).mockResolvedValue({ id: 'c1', title: '新对话', status: 'active', updated_at: '' })
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [], has_more: false, active_run_id: null })
+  vi.mocked(api.createRun).mockResolvedValue(old)
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text().includes('资料范围：'))!.trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text().includes('质量受控库'))!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('受控资料仅使用专用模型或原文摘录回答')
+  await wrapper.get('textarea').setValue('来料检验标准是什么？')
+  await wrapper.get('form').trigger('submit')
+  await vi.waitFor(() => expect(api.createRun).toHaveBeenCalledWith(
+    'c1', '来料检验标准是什么？', expect.any(String), [], { knowledge_base_id: 'kb-controlled' },
+  ))
   wrapper.unmount()
 })
 
