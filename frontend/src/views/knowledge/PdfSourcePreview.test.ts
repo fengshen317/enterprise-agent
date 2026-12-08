@@ -47,6 +47,15 @@ it('优先用分块来源区域高亮 PDF，缺少坐标时匹配原文文字', 
     expect(view.find('[role="alert"]').exists()).toBe(false)
     expect(view.findAll('.pdf-source-preview__highlight')).toHaveLength(1)
     expect(view.emitted('highlightState')?.at(-1)?.[0]).toBe('area')
+    await view.setProps({ selectedChunk: { content: '扫描正文', available: true, positions: [{
+      kind: 'pdf', page: 1, coordinate_system: 'image_pixels', bbox: [30, 40, 150, 120],
+      image_width: 300, image_height: 400,
+    }] } })
+    await flushPromises()
+    const pixelArea = view.find('.pdf-source-preview__highlight')
+    expect(pixelArea.attributes('style')).toContain('left: 60px')
+    expect(pixelArea.attributes('style')).toContain('top: 80px')
+    expect(view.emitted('highlightState')?.at(-1)?.[0]).toBe('area')
     await view.setProps({ selectedChunk: { content: 'Page one source text', available: true, positions: [{ kind: 'pdf', page: 1 }] } })
     await flushPromises()
     expect(view.findAll('.pdf-source-preview__highlight')).toHaveLength(1)

@@ -138,6 +138,7 @@ class Settings(BaseSettings):
     knowledge_tesseract_command: str = ""
     knowledge_pdftoppm_command: str = ""
     knowledge_ocr_language: str = "chi_sim+eng"
+    knowledge_visual_service_url: str = ""
     # 联网搜索：Tavily API，密钥只在后端。
     tavily_api_key: SecretStr = SecretStr("")
     web_search_timeout_seconds: float = Field(default=10, gt=0, le=60)

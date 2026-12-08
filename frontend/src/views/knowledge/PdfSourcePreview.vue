@@ -51,12 +51,29 @@ function matchedItems(content: string, items: { str: string }[]): { first: numbe
   return { first: owner[start]!, last: owner[start + length - 1]!, exact }
 }
 
-function sourceRects(chunk: KnowledgeChunkItem | undefined, page: number, scale: number): typeof highlights.value {
+function sourceRects(
+  chunk: KnowledgeChunkItem | undefined, page: number, scale: number, viewportWidth: number, viewportHeight: number,
+): typeof highlights.value {
   const result: typeof highlights.value = []
   for (const value of chunk?.positions ?? []) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue
     const position = value as Record<string, unknown>
-    if (position.page !== page || position.coordinate_system !== 'ragflow' || !Array.isArray(position.rect)) continue
+    if (position.page !== page) continue
+    if (position.coordinate_system === 'image_pixels' && Array.isArray(position.bbox)) {
+      const box = position.bbox
+      const imageWidth = position.image_width
+      const imageHeight = position.image_height
+      if (box.length !== 4 || !box.every(number => typeof number === 'number' && Number.isFinite(number))
+        || typeof imageWidth !== 'number' || typeof imageHeight !== 'number' || imageWidth <= 0 || imageHeight <= 0) continue
+      const [x1, y1, x2, y2] = box as number[]
+      if (x1 < 0 || y1 < 0 || x2 <= x1 || y2 <= y1 || x2 > imageWidth || y2 > imageHeight) continue
+      result.push({
+        left: x1 / imageWidth * viewportWidth, top: y1 / imageHeight * viewportHeight,
+        width: (x2 - x1) / imageWidth * viewportWidth, height: (y2 - y1) / imageHeight * viewportHeight,
+      })
+      continue
+    }
+    if (position.coordinate_system !== 'ragflow' || !Array.isArray(position.rect)) continue
     const rect = position.rect
     if (rect.length !== 4 || !rect.every(number => typeof number === 'number' && Number.isFinite(number))) continue
     const [x1, x2, y1, y2] = rect as number[]
@@ -113,7 +130,7 @@ watch([pdf, () => props.page, width, () => props.selectedChunk], async ([documen
     renderTask = page.render({ canvas, canvasContext: context, viewport, transform: [pixelRatio, 0, 0, pixelRatio, 0, 0] })
     await renderTask.promise
     if (!active || !chunk) return
-    const areas = sourceRects(chunk, pageNumber, scale)
+    const areas = sourceRects(chunk, pageNumber, scale, viewport.width, viewport.height)
     if (areas.length) {
       highlights.value = areas
       emit('highlightState', 'area')

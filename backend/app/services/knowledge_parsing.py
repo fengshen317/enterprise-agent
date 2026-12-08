@@ -35,6 +35,7 @@ from pypdf import PdfReader, apply_configuration
 from pypdf.errors import PyPdfError
 
 from app.schemas.knowledge import KnowledgeChunkStrategy
+from app.services.knowledge_visual import VisualPage, VisualParsingError, recognize_visual_page
 
 _MIB = 1024 * 1024
 _MAX_INPUT_BYTES = 64 * _MIB
@@ -319,20 +320,97 @@ def _markdown_section(
     yield from _pack_spans(spans, location, range_key="line", context=context)
 
 
-def _ocr_pdf_page(commands: _OcrCommands, source: Path, page: int, deadline: float) -> str:
-    """渲染可见页面再识别，避免把资源中未展示或裁掉的图片区域编入索引。"""
+def _render_pdf_page(commands: _OcrCommands, source: Path, page: int, deadline: float) -> Path:
+    """渲染可见页面，供普通 OCR 和视觉解析复用同一像素范围。"""
     prefix = source.parent / "page"
     image = prefix.with_suffix(".png")
     label = f"PDF 第 {page} 页"
+    _run_ocr_program(
+        [commands.rasterizer, "-f", str(page), "-l", str(page), "-scale-to", str(_OCR_MAX_PX),
+         "-cropbox", "-singlefile", "-png", str(source), str(prefix)],
+        label, deadline, _OCR_RENDER_SECONDS,
+    )
+    return image
+
+
+def _ocr_pdf_page(commands: _OcrCommands, source: Path, page: int, deadline: float) -> str:
+    """渲染可见页面再识别，避免把未展示的图片资源编入索引。"""
+    image = source.parent / "page.png"
     try:
-        _run_ocr_program(
-            [commands.rasterizer, "-f", str(page), "-l", str(page), "-scale-to", str(_OCR_MAX_PX),
-             "-cropbox", "-singlefile", "-png", str(source), str(prefix)],
-            label, deadline, _OCR_RENDER_SECONDS,
-        )
-        return _recognize_image(commands, image, label, deadline)
+        image = _render_pdf_page(commands, source, page, deadline)
+        return _recognize_image(commands, image, f"PDF 第 {page} 页", deadline)
     finally:
         image.unlink(missing_ok=True)
+
+
+def _visual_pdf_page(commands: _OcrCommands, source: Path, page: int, deadline: float, url: str) -> VisualPage:
+    """把本次渲染页发送到隔离视觉服务，始终清理临时图像。"""
+    image = source.parent / "page.png"
+    try:
+        image = _render_pdf_page(commands, source, page, deadline)
+        return recognize_visual_page(image, url, deadline)
+    finally:
+        image.unlink(missing_ok=True)
+
+
+def _visual_pdf_chunks(
+    page: VisualPage, location: Mapping[str, object], original: str,
+) -> Iterator[ParsedKnowledgeChunk]:
+    """按逻辑区域和标题分块，保留每段文字的原图坐标。"""
+    ignored = {"table_of_contents", "header", "footer", "header_image", "footer_image", "aside_text", "number",
+               "image", "figure", "chart"}
+    headings = {"doc_title", "paragraph_title", "section_header", "title"}
+    pieces: list[str] = []
+    positions: list[object] = []
+    panel = 0
+    section = ""
+    size = 0
+
+    def flush() -> ParsedKnowledgeChunk | None:
+        """只提交同一标题和逻辑区域内的文字，避免目录混入正文。"""
+        if not pieces:
+            return None
+        return ParsedKnowledgeChunk("\n".join(pieces), list(positions))
+
+    for region in sorted(page.regions, key=lambda item: (item.panel, item.order)):
+        if region.label in ignored:
+            if current := flush():
+                yield current
+            pieces, positions, size = [], [], 0
+            section = ""
+            continue
+        lines = _ocr_new_lines(region.text, original) if original else region.text.splitlines()
+        body = "\n".join(line.strip() for line in lines if line.strip())
+        if not body:
+            continue
+        heading = region.label in headings
+        if pieces and (heading or panel != region.panel):
+            if current := flush():
+                yield current
+            pieces, positions, size = [], [], 0
+        if panel != region.panel:
+            section = ""
+        panel = region.panel
+        if heading:
+            section = body[:_MAX_CONTEXT_CHARS]
+        position = {**location, "ocr": True, "ocr_source": "vision", "panel": region.panel,
+                    "region": region.order, "bbox": list(region.bbox), "coordinate_system": "image_pixels",
+                    "image_width": page.width, "image_height": page.height, "visual_model": page.model,
+                    **({"confidence": region.confidence} if region.confidence is not None else {})}
+        limit = _chunk_characters.get() - (len(section) + 1 if not heading and section else 0)
+        for part in _split_long_text(body, limit):
+            if pieces and size + len(part) + 1 > _chunk_characters.get():
+                if current := flush():
+                    yield current
+                pieces, positions, size = [], [], 0
+            if not pieces and not heading and section:
+                pieces.append(section)
+                size = len(section)
+            pieces.append(part)
+            size += len(part) + (1 if len(pieces) > 1 else 0)
+            positions.append(position)
+    if current := flush():
+        yield current
 
 
 def _ocr_new_lines(recognized: str, original: str) -> list[str]:
@@ -348,7 +426,9 @@ def _ocr_new_lines(recognized: str, original: str) -> list[str]:
     return lines
 
 
-def _pdf_chunks(content: bytes, ocr: _OcrCommands | None) -> Iterator[ParsedKnowledgeChunk]:
+def _pdf_chunks(
+    content: bytes, ocr: _OcrCommands | None, visual_service_url: str | None,
+) -> Iterator[ParsedKnowledgeChunk]:
     """逐页提取文字，扫描页识别正文，图文混排页补充可见图片文字。"""
     if not content.startswith(b"%PDF-"):
         raise KnowledgeParsingError("文件内容与 PDF 格式不符")
@@ -408,6 +488,17 @@ def _pdf_chunks(content: bytes, ocr: _OcrCommands | None) -> Iterator[ParsedKnow
                 source = Path(directory) / "document.pdf"
                 source.write_bytes(content)
                 deadline = monotonic() + _OCR_DOCUMENT_SECONDS
+            if visual_service_url:
+                try:
+                    visual_page = _visual_pdf_page(ocr, source, number, deadline, visual_service_url)
+                    visual_chunks = list(_visual_pdf_chunks(visual_page, location, "" if scan else text))
+                except VisualParsingError:
+                    visual_chunks = []
+                if visual_chunks:
+                    if not scan:
+                        yield from _pack_spans(_prose_spans(text.splitlines()), location)
+                    yield from visual_chunks
+                    continue
             recognized = _ocr_pdf_page(ocr, source, number, deadline)
             if scan:
                 if not recognized:
@@ -951,14 +1042,16 @@ def _email_chunks(content: bytes) -> Iterator[ParsedKnowledgeChunk]:
     yield from _pack_spans(spans, {"kind": "eml", "part": "body"})
 
 
-def _document_chunks(extension: str, content: bytes, ocr: _OcrCommands | None) -> Generator[ParsedKnowledgeChunk]:
+def _document_chunks(
+    extension: str, content: bytes, ocr: _OcrCommands | None, visual_service_url: str | None,
+) -> Generator[ParsedKnowledgeChunk]:
     """选择与格式匹配的提取器，集中校验 Office 容器资源。"""
     if extension in {".txt", ".md", ".markdown"}:
         yield from _text_chunks(_decode_text(content), markdown=extension != ".txt")
     elif extension == ".csv":
         yield from _csv_chunks(_decode_text(content))
     elif extension == ".pdf":
-        yield from _pdf_chunks(content, ocr)
+        yield from _pdf_chunks(content, ocr, visual_service_url)
     elif extension in {".html", ".htm"}:
         spans = _prose_spans(_html_text(_decode_text(content)).splitlines())
         yield from _pack_spans(spans, {"kind": "html"})
@@ -987,6 +1080,7 @@ def parse_knowledge_document(
     tesseract_command: str | None = None,
     pdftoppm_command: str | None = None,
     ocr_language: str = "chi_sim+eng",
+    visual_service_url: str | None = None,
     max_chunk_characters: int = _CHUNK_CHARS,
     long_span_overlap_characters: int = _OVERLAP_CHARS,
 ) -> list[ParsedKnowledgeChunk]:
@@ -998,6 +1092,7 @@ def parse_knowledge_document(
         tesseract_command: 部署方配置的 Tesseract 可执行文件。
         pdftoppm_command: 部署方配置的 Poppler pdftoppm 可执行文件。
         ocr_language: 部署方已安装的 Tesseract 语言标识，支持加号连接。
+        visual_service_url: 可选内部视觉解析服务地址；未配置时沿用现有 OCR。
 
     Returns:
         按原件阅读顺序排列的非空片段。
@@ -1023,7 +1118,7 @@ def parse_knowledge_document(
     chunk_token = _chunk_characters.set(max_chunk_characters)
     overlap_token = _overlap_characters.set(long_span_overlap_characters)
     chunks: list[ParsedKnowledgeChunk] = []
-    source = _document_chunks(extension, content, ocr)
+    source = _document_chunks(extension, content, ocr, visual_service_url)
     try:
         for chunk in source:
             if len(chunks) >= _MAX_CHUNKS:

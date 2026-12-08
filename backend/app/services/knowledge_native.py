@@ -420,6 +420,7 @@ class NativeKnowledge:
             tesseract_command=self.settings.knowledge_tesseract_command or None,
             pdftoppm_command=self.settings.knowledge_pdftoppm_command or None,
             ocr_language=self.settings.knowledge_ocr_language,
+            visual_service_url=self.settings.knowledge_visual_service_url or None,
             max_chunk_characters=work.max_chunk_characters,
             long_span_overlap_characters=work.overlap_characters,
         )

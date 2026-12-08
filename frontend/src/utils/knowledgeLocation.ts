@@ -19,11 +19,15 @@ export function knowledgeLocation(positions: unknown[] = []): DocumentLocation {
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue
     const position = value as Record<string, unknown>
     const page = position.kind === 'pdf' ? positiveInteger(position.page) : undefined
+    const panel = positiveInteger(position.panel)
     const image = positiveInteger(position.image)
     const ocr = position.ocr === true
-      ? image ? `图片 ${image} OCR` : position.ocr_source === 'image' ? '图片 OCR' : 'OCR'
+      ? image ? `图片 ${image} OCR` : position.ocr_source === 'image' ? '图片 OCR'
+        : position.ocr_source === 'vision' ? '视觉 OCR' : 'OCR'
       : ''
-    if (page) return { label: '第 ' + page + ' 页' + (ocr ? ` · ${ocr}` : ''), page }
+    if (page) return {
+      label: ['第 ' + page + ' 页', panel ? `区域 ${panel}` : '', ocr].filter(Boolean).join(' · '), page,
+    }
     const sheet = typeof position.sheet === 'string' ? position.sheet : ''
     const section = typeof position.section === 'string' ? position.section : ''
     const slide = positiveInteger(position.slide)

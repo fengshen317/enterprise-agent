@@ -1,0 +1,30 @@
+# 试点时追加在 compose.knowledge.yaml 后，仅知识库处理进程访问视觉服务。
+services:
+  knowledge-worker:
+    environment:
+      EA_KNOWLEDGE_VISUAL_SERVICE_URL: http://knowledge-vision:8000/parse
+    depends_on:
+      knowledge-vision:
+        condition: service_healthy
+
+  knowledge-vision:
+    build:
+      context: ./backend
+      dockerfile: vision_service/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
+    mem_limit: 4g
+    cpus: 4
+    tmpfs:
+      - /tmp:size=512m
+    networks:
+      - knowledge_storage
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
