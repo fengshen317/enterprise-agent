@@ -4,6 +4,7 @@
 !alembic.ini
 !alembic/
 !app/
+!vision_service/
 **/.env*
 **/__pycache__/
 **/*.py[cod]

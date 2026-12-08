@@ -34,7 +34,14 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 it('优先用分块来源区域高亮 PDF，缺少坐标时匹配原文文字', async () => {
+  const reader = document.createElement('div')
+  document.body.append(reader)
+  Object.defineProperties(reader, { clientHeight: { value: 120 }, scrollHeight: { value: 1200 } })
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    return { top: this.classList.contains('pdf-source-preview__highlight') ? 400 : 0 } as DOMRect
+  })
   const view = mount(PdfSourcePreview, {
+    attachTo: reader,
     props: {
       url: '/api/knowledge-documents/version-1/file', page: 1,
       selectedChunk: { content: 'Page one source text', available: true,
@@ -55,6 +62,7 @@ it('优先用分块来源区域高亮 PDF，缺少坐标时匹配原文文字', 
     const pixelArea = view.find('.pdf-source-preview__highlight')
     expect(pixelArea.attributes('style')).toContain('left: 60px')
     expect(pixelArea.attributes('style')).toContain('top: 80px')
+    expect(reader.scrollTop).toBeGreaterThan(0)
     expect(view.emitted('highlightState')?.at(-1)?.[0]).toBe('area')
     await view.setProps({ selectedChunk: { content: 'Page one source text', available: true, positions: [{ kind: 'pdf', page: 1 }] } })
     await flushPromises()
@@ -62,5 +70,6 @@ it('优先用分块来源区域高亮 PDF，缺少坐标时匹配原文文字', 
     expect(view.emitted('highlightState')?.at(-1)?.[0]).toBe('text')
   } finally {
     view.unmount()
+    reader.remove()
   }
 })

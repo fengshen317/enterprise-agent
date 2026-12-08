@@ -83,6 +83,22 @@ function sourceRects(
   return result
 }
 
+async function revealFirstHighlight(): Promise<void> {
+  await nextTick()
+  const source = root.value
+  const first = highlights.value[0]
+  const marker = source?.querySelector<HTMLElement>('.pdf-source-preview__highlight')
+  if (!source || !first || !marker) return
+  // 选中位于长图下方的分块时，原图应立即滚到对应区域供人工核对。
+  let viewport: HTMLElement | null = source
+  while (viewport && viewport.scrollHeight <= viewport.clientHeight + 1) viewport = viewport.parentElement
+  viewport ??= source
+  const margin = Math.max(24, Math.min(120, viewport.clientHeight * 0.2))
+  const offset = viewport === source && viewport.scrollHeight <= viewport.clientHeight + 1
+    ? first.top : marker.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop
+  viewport.scrollTop = Math.max(0, offset - margin)
+}
+
 watch(() => props.url, async (url, _previous, onCleanup) => {
   const task = getDocument({ url, withCredentials: true })
   let active = true
@@ -133,6 +149,7 @@ watch([pdf, () => props.page, width, () => props.selectedChunk], async ([documen
     const areas = sourceRects(chunk, pageNumber, scale, viewport.width, viewport.height)
     if (areas.length) {
       highlights.value = areas
+      await revealFirstHighlight()
       emit('highlightState', 'area')
       return
     }
@@ -146,7 +163,10 @@ watch([pdf, () => props.page, width, () => props.selectedChunk], async ([documen
       const height = Math.max(item.height * scale, 8)
       return { left, top: baseline - height, width: item.width * scale, height }
     }).filter(rect => rect.width > 0)
-    if (highlights.value.length) emit('highlightState', match.exact ? 'text' : 'partial')
+    if (highlights.value.length) {
+      await revealFirstHighlight()
+      emit('highlightState', match.exact ? 'text' : 'partial')
+    }
   } catch (value) {
     if (active && !(value instanceof Error && value.name === 'RenderingCancelledException')) {
       error.value = value instanceof Error ? value.message : 'PDF 预览失败'
