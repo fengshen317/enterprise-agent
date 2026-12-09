@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import SecretStr, ValidationError
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -21,8 +21,10 @@ from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.core.secret_files import cipher_for
 from app.models.config import IntegrationConfig
+from app.models.knowledge import KnowledgeBase
 from app.schemas.knowledge_embeddings import (
     EmbeddingConnectionTest,
+    EmbeddingProfileAvailability,
     EmbeddingProfileDraft,
     EmbeddingProfileFields,
     EmbeddingProfilesView,
@@ -31,6 +33,7 @@ from app.schemas.knowledge_embeddings import (
 
 PROFILE_PREFIX = "embedding-profile:"
 ACTIVE_KEY = "embedding-active-profile"
+POOL_PREFIX = "embedding-pool:"
 PROBE_TIMEOUT_SECONDS = 15.0
 PROBE_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 PROBE_RESPONSE_CHUNK_BYTES = 64 * 1024
@@ -53,11 +56,13 @@ class _StoredProfile(EmbeddingProfileFields):
 
     key_ciphertext: str | None
 
-    def view(self) -> EmbeddingProfileView:
+    def view(self, profile_id: str, *, available: bool = True, reference_count: int = 0) -> EmbeddingProfileView:
         """返回可公开的档案并省略密文。"""
         return EmbeddingProfileView(
+            id=profile_id,
             url=self.url, model=self.model, revision=self.revision, dimensions=self.dimensions,
-            has_key=self.key_ciphertext is not None, source="saved",
+            has_key=self.key_ciphertext is not None, source="saved", available_to_members=available,
+            reference_count=reference_count,
         )
 
 
@@ -160,6 +165,16 @@ class EmbeddingProfiles:
             return self._deployment
         raise _profile_unavailable()
 
+    async def is_available(self, model: str, revision: str) -> bool:
+        """核验档案仍开放给新建库或向量重建选择。"""
+        key = _profile_key(model, revision)
+        async with self._factory() as session:
+            row = await session.get(IntegrationConfig, key)
+            if row is None:
+                return self._matches_deployment(model, revision)
+            availability = await session.get(IntegrationConfig, f"{POOL_PREFIX}{key.removeprefix(PROFILE_PREFIX)}")
+            return availability is None or availability.value == "true"
+
     async def active(self) -> EmbeddingConnection:
         """读取新建知识库使用的默认连接。"""
         async with self._factory() as session:
@@ -180,28 +195,88 @@ class EmbeddingProfiles:
             # 历史部署配置未经表单校验，避免回显地址中的认证信息。
             baseline_url = ""
         baseline = EmbeddingProfileView(
+            id=_profile_key(deployment.model, deployment.revision).removeprefix(PROFILE_PREFIX),
             url=baseline_url, model=deployment.model, revision=deployment.revision, dimensions=deployment.dimensions,
-            has_key=bool(deployment.api_key.get_secret_value()), source="deployment",
+            has_key=bool(deployment.api_key.get_secret_value()), source="deployment", available_to_members=True,
         )
         async with self._factory() as session:
             rows = await session.scalars(select(IntegrationConfig).where(or_(
                 IntegrationConfig.key == ACTIVE_KEY, IntegrationConfig.key.startswith(PROFILE_PREFIX),
+                IntegrationConfig.key.startswith(POOL_PREFIX),
             )))
             active_key = None
             profiles: dict[str, EmbeddingProfileView] = {}
+            availability: dict[str, bool] = {}
             for row in rows:
                 if row.key == ACTIVE_KEY:
                     active_key = row.value
+                elif row.key.startswith(POOL_PREFIX):
+                    availability[row.key.removeprefix(POOL_PREFIX)] = row.value == "true"
                 else:
-                    profiles[row.key] = self._decode(row).view()
-        active = profiles.get(active_key) if active_key is not None else baseline
+                    profile_id = row.key.removeprefix(PROFILE_PREFIX)
+                    profiles[row.key] = self._decode(row).view(
+                        profile_id, available=availability.get(profile_id, True),
+                    )
+            model_revisions = [(profile.model, profile.revision) for profile in profiles.values()]
+            if baseline.model and baseline.revision and (baseline.model, baseline.revision) not in model_revisions:
+                profiles[_profile_key(baseline.model, baseline.revision)] = baseline
+            active = profiles.get(active_key) if active_key is not None else baseline
         if active is None:
             raise _profile_unavailable()
-        if baseline.model and baseline.url:
-            profiles.setdefault(_profile_key(baseline.model, baseline.revision), baseline)
+        if profiles:
+            async with self._factory() as session:
+                refs = (await session.execute(
+                    select(KnowledgeBase.embedding_model, KnowledgeBase.embedding_revision, func.count())
+                    .where(KnowledgeBase.embedding_model.is_not(None))
+                    .group_by(KnowledgeBase.embedding_model, KnowledgeBase.embedding_revision)
+                )).all()
+            counts = {(model, revision): count for model, revision, count in refs}
+            for key, profile in list(profiles.items()):
+                profiles[key] = profile.model_copy(update={
+                    "reference_count": counts.get((profile.model, profile.revision), 0),
+                    "available_to_members": availability.get(
+                        key.removeprefix(PROFILE_PREFIX), profile.available_to_members,
+                    ),
+                })
         return EmbeddingProfilesView(
             active=active, profiles=sorted(profiles.values(), key=lambda profile: (profile.model, profile.revision))
         )
+
+    async def set_availability(
+        self, profile_id: str, body: EmbeddingProfileAvailability, user_id: UUID,
+    ) -> EmbeddingProfilesView:
+        """限制新建库使用已停用档案，保留现有库的历史模型读取能力。"""
+        key = f"{PROFILE_PREFIX}{profile_id}"
+        async with self._factory.begin() as session:
+            active = await session.get(IntegrationConfig, ACTIVE_KEY, with_for_update=True)
+            profile = await session.get(IntegrationConfig, key)
+            deployment_profile_id = _profile_key(
+                self._deployment.model, self._deployment.revision,
+            ).removeprefix(PROFILE_PREFIX)
+            if profile is None and profile_id != deployment_profile_id:
+                raise ApplicationError("KNOWLEDGE_EMBEDDING_PROFILE_NOT_FOUND", "找不到该向量档案", 404)
+            active_key = active.value if active is not None else _profile_key(
+                self._deployment.model, self._deployment.revision,
+            )
+            if not body.available_to_members and active_key == key:
+                raise ApplicationError(
+                    "KNOWLEDGE_EMBEDDING_PROFILE_ACTIVE", "请先切换新建知识库的默认模型，再停用当前档案", 409,
+                )
+            if profile is not None:
+                self._decode(profile)
+            option_key = f"{POOL_PREFIX}{profile_id}"
+            row = await session.get(IntegrationConfig, option_key, with_for_update=True)
+            now = datetime.now(UTC)
+            if row is None:
+                session.add(IntegrationConfig(
+                    key=option_key, value="true" if body.available_to_members else "false",
+                    updated_by=user_id, updated_at=now,
+                ))
+            else:
+                row.value = "true" if body.available_to_members else "false"
+                row.updated_by = user_id
+                row.updated_at = now
+        return await self.view()
 
     async def _candidate(
         self, draft: EmbeddingProfileDraft, row: IntegrationConfig | None,
@@ -268,6 +343,16 @@ class EmbeddingProfiles:
                 row.value = value
                 row.updated_by = user_id
                 row.updated_at = now
+            pool = await session.get(IntegrationConfig, f"{POOL_PREFIX}{key.removeprefix(PROFILE_PREFIX)}")
+            if pool is None:
+                session.add(IntegrationConfig(
+                    key=f"{POOL_PREFIX}{key.removeprefix(PROFILE_PREFIX)}",
+                    value="true", updated_by=user_id, updated_at=now,
+                ))
+            elif pool.value != "true":
+                pool.value = "true"
+                pool.updated_by = user_id
+                pool.updated_at = now
             active.value = key
             active.updated_by = user_id
             active.updated_at = now

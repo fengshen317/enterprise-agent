@@ -15,8 +15,11 @@ export interface NativeEmbeddingSetup {
 }
 
 export interface NativeEmbeddingProfile extends Omit<NativeEmbeddingSetup, 'api_key' | 'clear_key'> {
+  id: string
   has_key: boolean
   source: 'deployment' | 'saved'
+  available_to_members: boolean
+  reference_count: number
 }
 
 export interface NativeEmbeddingSettings {
@@ -41,6 +44,8 @@ export interface KnowledgeVisualProfile {
 export interface KnowledgeVisualSettings {
   profile: KnowledgeVisualProfile | null
   source: 'deployment' | 'saved' | 'unset'
+  active_profile_id?: string | null
+  profiles?: { id: string; profile: KnowledgeVisualProfile; source: 'deployment' | 'saved'; reference_count?: number }[]
 }
 
 export interface KnowledgeVisualProbe {
@@ -65,8 +70,10 @@ function isNativeEmbeddingProfile(value: unknown): value is NativeEmbeddingProfi
   if (typeof value !== 'object' || value === null) return false
   const profile = value as Partial<NativeEmbeddingProfile>
   return typeof profile.url === 'string' && typeof profile.model === 'string' && typeof profile.revision === 'string'
+    && typeof profile.id === 'string'
     && typeof profile.dimensions === 'number' && Number.isInteger(profile.dimensions) && profile.dimensions > 0
     && typeof profile.has_key === 'boolean' && (profile.source === 'deployment' || profile.source === 'saved')
+    && typeof profile.available_to_members === 'boolean' && typeof profile.reference_count === 'number'
 }
 
 function parseNativeEmbeddingSettings(value: unknown): NativeEmbeddingSettings {
@@ -103,6 +110,13 @@ export async function testNativeEmbeddingSettings(setup: NativeEmbeddingSetup): 
     }
   }
   throw new ApiError('原生向量模型测试响应格式不正确', 502)
+}
+
+export async function setNativeEmbeddingAvailability(profileId: string, available: boolean): Promise<NativeEmbeddingSettings> {
+  return parseNativeEmbeddingSettings(await requestJson(
+    `${nativeSettingsPath}/${encodeURIComponent(profileId)}/availability`,
+    { method: 'PATCH', body: JSON.stringify({ available_to_members: available }) }, modelSetupTimeout,
+  ))
 }
 
 export type EmbeddingPreset = 'siliconflow_bge_m3' | 'openai_small' | 'compatible'

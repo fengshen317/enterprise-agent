@@ -1,9 +1,17 @@
 """系统管理员维护原生知识库嵌入连接的接口。"""
 
+import re
+
 from fastapi import APIRouter, Request, Response
 
 from app.api.auth import SystemAdminDependency
-from app.schemas.knowledge_embeddings import EmbeddingConnectionTest, EmbeddingProfileDraft, EmbeddingProfilesView
+from app.core.errors import ApplicationError
+from app.schemas.knowledge_embeddings import (
+    EmbeddingConnectionTest,
+    EmbeddingProfileAvailability,
+    EmbeddingProfileDraft,
+    EmbeddingProfilesView,
+)
 from app.services.embedding_profiles import EmbeddingProfiles
 
 router = APIRouter(prefix="/api/admin/knowledge-embedding", tags=["知识库嵌入配置"])
@@ -38,3 +46,14 @@ async def test_embedding_profile(
 ) -> EmbeddingConnectionTest:
     """发送合成文本并校验向量维度，保留当前默认选择。"""
     return await _profiles(request, response).test(body)
+
+
+@router.patch("/{profile_id}/availability", response_model=EmbeddingProfilesView)
+async def set_embedding_profile_availability(
+    profile_id: str, body: EmbeddingProfileAvailability, request: Request, response: Response,
+    identity: SystemAdminDependency,
+) -> EmbeddingProfilesView:
+    """控制档案能否供新知识库选择，既有库仍按固定模型运行。"""
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", profile_id) is None:
+        raise ApplicationError("KNOWLEDGE_EMBEDDING_PROFILE_NOT_FOUND", "找不到该向量档案", 404)
+    return await _profiles(request, response).set_availability(profile_id, body, identity.user_id)

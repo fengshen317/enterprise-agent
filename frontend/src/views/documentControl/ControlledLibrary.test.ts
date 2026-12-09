@@ -1,7 +1,9 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { beforeEach, expect, it, vi } from 'vitest'
-import { type LibraryWorkflow, getLibraryWorkflow, listControlActivity, submitControlledVersion } from '../../api/documentControl'
+import {
+  type LibraryWorkflow, getLibraryWorkflow, listControlActivity, reassignControlTask, submitControlledVersion,
+} from '../../api/documentControl'
 import * as knowledge from '../../api/knowledge'
 import { listKnowledgeDrafts } from '../../api/knowledgeEditing'
 import { getLibraryPermissions, setLibraryOnlineEditing, updateLibraryPermissions } from '../../api/knowledgePermissions'
@@ -19,6 +21,7 @@ vi.mock('../../api/documentControl', async importOriginal => ({
   getLibraryWorkflow: vi.fn(),
   listControlActivity: vi.fn(),
   submitControlledVersion: vi.fn(),
+  reassignControlTask: vi.fn(),
 }))
 vi.mock('../../api/knowledge', async importOriginal => ({
   ...await importOriginal<typeof knowledge>(),
@@ -70,6 +73,7 @@ const workflow: LibraryWorkflow = {
   revisions: [{ document_id: 'v3', status: 'draft', reviewer_id: null, reviewer_name: null, comment: null, expected_current_id: null }],
   members: [{ user_id: 'admin', display_name: '文控员' }, { user_id: 'reviewer', display_name: '审批人' }],
   issues: [],
+  settings_version: 0,
 }
 
 function openLibrary(authenticated = false): ReturnType<typeof mount<typeof ControlledLibrary>> {
@@ -133,6 +137,7 @@ it('库级解析策略保存后，日志页读取真实时间线', async () => {
     await flushPromises()
     expect(knowledge.saveNativeParseSettings).toHaveBeenCalledExactlyOnceWith('quality', {
       max_chunk_characters: 1024, long_span_overlap_characters: 32,
+      visual_parse_enabled: true, visual_profile_id: null,
     })
     await view.findAll('button').find(button => button.text() === '运行日志')!.trigger('click')
     await flushPromises()
@@ -328,7 +333,11 @@ it('解析完成后从待处理列表直接选择审批人并送审', async () =
 
 it('待处理列表根据服务端资格显示改派，并排除已失去权限的审批人', async () => {
   const current = { ...workflow.revisions[0]!, status: 'review' as const, reviewer_id: 'previous',
-    can_submit: true, can_reassign: true, ineligible_reviewer_ids: ['previous'] }
+    can_submit: true, can_reassign: true, state_version: 9, ineligible_reviewer_ids: ['previous'], approval_nodes: [{
+      index: 0, name: '部门审核', decision_mode: 'all' as const, status: 'needs_reassignment' as const,
+      entered_at: timestamp, due_at: null, tasks: [{ task_id: 'task-1', user_id: 'previous', display_name: '原审批人',
+        eligible: false, status: 'pending' as const, comment: null, assigned_at: timestamp, due_at: null, decided_at: null }],
+    }] }
   const reassigning = { ...workflow, revisions: [current], reviewers: [
     { user_id: 'previous', display_name: '原审批人' }, { user_id: 'reviewer', display_name: '新审批人' },
   ] }
@@ -338,6 +347,7 @@ it('待处理列表根据服务端资格显示改派，并排除已失去权限�
       { ...current, can_reassign: false, reviewer_id: reviewerId },
     ] })
   })
+  vi.mocked(reassignControlTask).mockResolvedValue()
   const view = openLibrary(true)
   try {
     await flushPromises()
@@ -345,14 +355,16 @@ it('待处理列表根据服务端资格显示改派，并排除已失去权限�
     expect(view.get('tbody tr').text()).toContain('待改派')
     await view.findAll('tbody button').find(button => button.text() === '改派审批人')!.trigger('click')
     const dialog = view.get('dialog')
-    expect(dialog.findAll('select option').map(option => option.attributes('value'))).toEqual(['', 'reviewer'])
-    await dialog.get('select').setValue('reviewer')
-    expect(dialog.get('button[type="submit"]').text()).toBe('确认改派')
-    await dialog.get('form').trigger('submit')
+    const selector = dialog.get('.document-control__reassignment select')
+    expect(selector.findAll('option').map(option => option.attributes('value'))).toEqual(['', 'reviewer'])
+    await selector.setValue('reviewer')
+    await dialog.get('.document-control__reassignment input').setValue('原审批人已失去资格')
+    const submit = dialog.findAll('.document-control__reassignment button').find(button => button.text().includes('改派'))!
+    expect(submit.attributes('disabled')).toBeUndefined()
+    await submit.trigger('click')
     await flushPromises()
-    expect(submitControlledVersion).toHaveBeenCalledExactlyOnceWith(draft.id, 'reviewer')
-    expect(view.get('tbody tr').text()).toContain('待审核')
-    expect(view.get('tbody tr').text()).not.toContain('改派审批人')
+    expect(reassignControlTask).toHaveBeenCalledExactlyOnceWith(draft.id, 'task-1', 'reviewer', '原审批人已失去资格', 9)
+    expect(view.text()).toContain('审批人已改派，原因和原任务已留档。')
   } finally {
     view.unmount()
   }
@@ -477,7 +489,7 @@ it('按输入参数检索并打开命中版本的 PDF 页码', async () => {
 
 it('普通读者仍可提问、看原文和分块，解析诊断及检索测试独立授权', async () => {
   vi.mocked(knowledge.getKnowledgeBase).mockResolvedValue({ ...library, can_manage: false })
-  vi.mocked(getLibraryWorkflow).mockResolvedValue({ revisions: [], members: [], issues: [] })
+  vi.mocked(getLibraryWorkflow).mockResolvedValue({ revisions: [], members: [], issues: [], settings_version: 0 })
   const view = openLibrary()
   await flushPromises()
   expect(view.text()).toContain('在此库提问')

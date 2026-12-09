@@ -12,6 +12,14 @@ depends_on: str | None = None
 
 def upgrade() -> None:
     """保留每次索引运行实际使用的视觉服务身份与地址。"""
+    # 该分支开始使用超过 Alembic 默认 32 字符上限的修订号，先扩列才能由 Alembic 写入新 head。
+    op.alter_column(
+        "alembic_version",
+        "version_num",
+        existing_type=sa.String(length=32),
+        type_=sa.String(length=128),
+        existing_nullable=False,
+    )
     op.add_column("knowledge_index_runs", sa.Column("visual_service_url", sa.String(500), nullable=True))
     op.add_column("knowledge_index_runs", sa.Column("visual_model", sa.String(100), nullable=True))
     op.add_column("knowledge_index_runs", sa.Column("visual_revision", sa.String(100), nullable=True))

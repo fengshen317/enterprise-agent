@@ -2,8 +2,8 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { ApiError } from '../../api/client'
-import { canSubmitControlRevision, getLibraryWorkflow, listControlActivity, revisionLabels, submitControlledVersion, type ControlActivity, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
-import { createKnowledgeFolder, deleteKnowledgeFolder, getKnowledgeBase, getKnowledgeDocument, listAllKnowledgeBases, listKnowledgeDocuments, listKnowledgeFolders, moveKnowledgeDocument, moveKnowledgeDocuments, renameKnowledgeFolder, reparseAllDocuments, saveNativeParseSettings, type KnowledgeBase, type KnowledgeDocument, type KnowledgeFolder } from '../../api/knowledge'
+import { canSubmitControlRevision, getLibraryWorkflow, listControlActivity, revisionLabels, saveLibraryControlSettings, submitControlledVersion, type ControlActivity, type DocumentControlSettings, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
+import { createKnowledgeFolder, deleteKnowledgeFolder, getKnowledgeBase, getKnowledgeVisualProfileChoices, getKnowledgeDocument, listAllKnowledgeBases, listKnowledgeDocuments, listKnowledgeFolders, moveKnowledgeDocument, moveKnowledgeDocuments, renameKnowledgeFolder, reparseAllDocuments, saveNativeParseSettings, type KnowledgeBase, type KnowledgeDocument, type KnowledgeFolder, type KnowledgeVisualProfileChoice } from '../../api/knowledge'
 import { createKnowledgeDraft, listKnowledgeDrafts, uploadKnowledgeDraft, type KnowledgeDraft } from '../../api/knowledgeEditing'
 import type { LibraryCapability } from '../../api/knowledgePermissions'
 import { useAuthStore } from '../../stores/auth'
@@ -16,7 +16,9 @@ import ControlLibraryAccess from './ControlLibraryAccess.vue'
 import ControlRetrievalTest from './ControlRetrievalTest.vue'
 import ControlReviewForm from './ControlReviewForm.vue'
 import ControlUpload from './ControlUpload.vue'
+import ControlWorkflowSettings from './ControlWorkflowSettings.vue'
 import ControlVersion from './ControlVersion.vue'
+import KnowledgeVectorRebuildPanel from '../knowledge/KnowledgeVectorRebuildPanel.vue'
 
 const props = defineProps<{ kbId: string }>()
 const auth = useAuthStore()
@@ -34,7 +36,7 @@ const working = ref<KnowledgeDocument[]>([])
 const workflow = ref<LibraryWorkflow>()
 const query = ref('')
 const controlFilter = ref<'all' | 'review' | 'approved' | 'published' | 'draft'>('all')
-const workflowTab = ref<'current' | 'working' | 'issues' | 'retrieval' | 'parsing' | 'access' | 'logs'>('current')
+const workflowTab = ref<'current' | 'working' | 'issues' | 'retrieval' | 'parsing' | 'release' | 'access' | 'logs'>('current')
 const inFileWorkspace = computed(() => ['current', 'working', 'issues'].includes(workflowTab.value))
 const events = ref<ControlActivity[]>([])
 const eventsOffset = ref(0)
@@ -47,6 +49,12 @@ const batchBusy = ref(false)
 const batchError = ref('')
 const parseCharacters = ref(512)
 const parseOverlap = ref(64)
+const visualParseEnabled = ref(true)
+const visualProfileId = ref('')
+const visualProfiles = ref<KnowledgeVisualProfileChoice[]>([])
+const visualActiveProfileId = ref<string | null>(null)
+const controlSettingsBusy = ref(false)
+const controlSettingsError = ref('')
 const parseSettingsLibraryId = ref('')
 const parseBusy = ref(false)
 const reparseBusy = ref(false)
@@ -154,7 +162,7 @@ const visibleDrafts = computed(() => drafts.value.filter(item => (!scopedFolderI
 const failedDocuments = computed(() => [...documents.value, ...working.value].filter(item => item.status === 'failed'))
 const eventLabels: Record<string, string> = {
   submitted: '提交审批', approved: '批准', returned: '退回', released: '发布',
-  replaced: '替版', acknowledged: '签收',
+  replaced: '替版', acknowledged: '签收', reassigned: '改派审批人', resent: '补发文件', waived: '免签',
   policy_updated: '库权限已更新', readers_updated: '文件读者已更新', editor_toggled: '在线编辑设置已更新',
   group_created: '成员组已创建', group_updated: '成员组已更新',
   running: '索引运行中', succeeded: '索引完成', failed: '索引失败', superseded: '索引运行已接管',
@@ -228,7 +236,17 @@ async function load(quiet = false): Promise<void> {
     if (parseSettingsLibraryId.value !== library.id) {
       parseCharacters.value = library.native_parse_settings?.max_chunk_characters ?? 512
       parseOverlap.value = library.native_parse_settings?.long_span_overlap_characters ?? 64
+      visualParseEnabled.value = library.native_parse_settings?.visual_parse_enabled ?? true
+      visualProfileId.value = library.native_parse_settings?.visual_profile_id ?? ''
       parseSettingsLibraryId.value = library.id
+      try {
+        const choices = await getKnowledgeVisualProfileChoices()
+        visualProfiles.value = choices.profiles
+        visualActiveProfileId.value = choices.active_profile_id
+      } catch {
+        visualProfiles.value = []
+        visualActiveProfileId.value = null
+      }
       selectedFiles.value = []
       events.value = []
       eventsOffset.value = 0
@@ -237,7 +255,7 @@ async function load(quiet = false): Promise<void> {
     }
     if ((workflowTab.value === 'working' && !canSeeWorking.value)
       || (workflowTab.value === 'issues' && !canPublish.value)
-      || (['retrieval', 'parsing', 'access', 'logs'].includes(workflowTab.value) && !canManage.value)) switchTab('current')
+      || (['retrieval', 'parsing', 'release', 'access', 'logs'].includes(workflowTab.value) && !canManage.value)) switchTab('current')
     // 正式库能力由服务端返回，避免在仅有旧版权限字段时请求新的编辑端点。
     const draftsRequest = library.capabilities?.includes('contribute')
       ? listKnowledgeDrafts(props.kbId).then(data => ({ data, error: '' })).catch((value: unknown) => ({
@@ -393,6 +411,8 @@ async function saveParseSettings(): Promise<void> {
     kb.value = await saveNativeParseSettings(props.kbId, {
       max_chunk_characters: parseCharacters.value,
       long_span_overlap_characters: parseOverlap.value,
+      visual_parse_enabled: visualParseEnabled.value,
+      visual_profile_id: visualProfileId.value || null,
     })
     notice.value = '解析策略已保存；新索引和手动重试使用新参数。'
   } catch (value) {
@@ -472,8 +492,18 @@ function listRevisionStatus(file: KnowledgeDocument): RevisionStatus | 'ready-fo
   return status === 'draft' && canSubmitReview(file) ? 'ready-for-review' : status
 }
 
+function submitActionLabel(file: KnowledgeDocument): string {
+  if (listRevisionStatus(file) === 'needs-reassignment') return '改派审批人'
+  return workflow.value?.settings?.publish_mode === 'direct' ? '提交发布' : '提交审批'
+}
+
 function openReview(file: KnowledgeDocument): void {
   reviewError.value = ''
+  if (revisions.value.get(file.id)?.can_reassign) {
+    // 改派需要挑选具体的失效待办并填写原因，因此在版本流程详情内操作。
+    openVersion(file.id)
+    return
+  }
   reviewDocumentId.value = file.id
 }
 
@@ -487,12 +517,28 @@ async function submitReview(reviewerId: string): Promise<void> {
     await submitControlledVersion(file.id, reviewerId)
     if (!alive) return
     reviewDocumentId.value = undefined
-    notice.value = reassigning ? '已改派审批人。' : '已提交审批。'
+    notice.value = reassigning ? '已改派审批人。'
+      : workflow.value?.settings?.publish_mode === 'direct' ? '已提交待发布。' : '已提交审批。'
     await load()
   } catch (value) {
-    if (alive) reviewError.value = value instanceof Error ? value.message : '提交审批失败，请重试。'
+    if (alive) reviewError.value = value instanceof Error ? value.message : '提交文件流程失败，请重试。'
   } finally {
     reviewBusy.value = false
+  }
+}
+
+async function saveControlSettings(settings: DocumentControlSettings): Promise<void> {
+  if (controlSettingsBusy.value) return
+  controlSettingsBusy.value = true
+  controlSettingsError.value = ''
+  try {
+    await saveLibraryControlSettings(props.kbId, settings, workflow.value?.settings_version ?? 0)
+    notice.value = '发布流程已保存，新送审版本将使用该模板。'
+    await load(true)
+  } catch (value) {
+    controlSettingsError.value = value instanceof Error ? value.message : '发布流程保存失败。'
+  } finally {
+    controlSettingsBusy.value = false
   }
 }
 
@@ -795,6 +841,12 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             </button>
             <button
               type="button"
+              @click="switchTab('release')"
+            >
+              发布与审批
+            </button>
+            <button
+              type="button"
               @click="switchTab('access')"
             >
               权限
@@ -877,7 +929,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </button>
       </div>
       <div
-        v-if="!['retrieval', 'parsing', 'access', 'logs'].includes(workflowTab)"
+        v-if="!['retrieval', 'parsing', 'release', 'access', 'logs'].includes(workflowTab)"
         class="document-control__actions"
       >
         <input
@@ -936,6 +988,11 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     <p class="document-control__muted">
       原生库按文件格式提取正文。以下设置仅作用于之后的索引；已有索引保持原参数，可在文件详情的分块明细查看。可批量重解析有原件的现行文件，历史版本与待审稿请在文件详情单独重试。解析与索引不影响原件和审批记录。
     </p>
+    <KnowledgeVectorRebuildPanel
+      v-if="kb.engine === 'native'"
+      :kb="kb"
+      @updated="load()"
+    />
     <form
       class="document-control__folder-form"
       @submit.prevent="saveParseSettings"
@@ -959,6 +1016,30 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           required
           :disabled="parseBusy"
         />
+      </label>
+      <label class="document-control__check-setting">
+        <input
+          v-model="visualParseEnabled"
+          type="checkbox"
+          :disabled="parseBusy"
+        />
+        对扫描页和图文混排页启用视觉 OCR
+      </label>
+      <label>视觉 OCR 模型
+        <select
+          v-model="visualProfileId"
+          :disabled="parseBusy || !visualProfiles.length"
+        >
+          <option value="">跟随系统默认（{{ visualProfiles.find(item => item.id === visualActiveProfileId)?.model || '当前默认档案' }}）</option>
+          <option
+            v-for="profile in visualProfiles"
+            :key="profile.id"
+            :value="profile.id"
+            :disabled="!profile.enabled && profile.id !== visualProfileId"
+          >
+            {{ profile.model }} · {{ profile.revision }}{{ profile.source === 'deployment' ? ' · 部署配置' : '' }}{{ profile.enabled ? '' : ' · 已停用（已绑定文件继续使用）' }}
+          </option>
+        </select>
       </label>
       <button
         type="submit"
@@ -1024,6 +1105,21 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       管理成员与库权限
     </button>
   </section>
+  <ControlWorkflowSettings
+    v-if="kb && canManage && workflowTab === 'release'"
+    :reviewers="workflow?.reviewers ?? []"
+    :members="workflow?.members ?? []"
+    :initial="workflow?.settings"
+    :busy="controlSettingsBusy"
+    @save="saveControlSettings"
+  />
+  <p
+    v-if="controlSettingsError && workflowTab === 'release'"
+    class="document-control__error"
+    role="alert"
+  >
+    {{ controlSettingsError }}
+  </p>
   <section
     v-if="kb && canManage && workflowTab === 'logs'"
     class="document-control__panel document-control__settings"
@@ -1318,7 +1414,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                       :disabled="reviewBusy || loading"
                       @click="openReview(file)"
                     >
-                      {{ listRevisionStatus(file) === 'needs-reassignment' ? '改派审批人' : '提交审批' }}
+                      {{ submitActionLabel(file) }}
                     </button>
                     <label
                       v-if="canManage"
@@ -1445,7 +1541,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
   />
   <ControlDialog
     v-if="reviewTarget"
-    :title="reassignReview ? '改派审批人' : '提交审批'"
+    :title="reassignReview ? '改派审批人' : workflow?.settings?.publish_mode === 'direct' ? '提交发布' : '提交审批'"
     compact
     :busy="reviewBusy"
     @close="reviewDocumentId = undefined"
@@ -1466,6 +1562,8 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       :members="reviewerCandidates"
       :busy="reviewBusy"
       :reassign="reassignReview"
+      :configured="!!workflow?.settings"
+      :publish-mode="workflow?.settings?.publish_mode"
       @submit="submitReview"
     />
   </ControlDialog>

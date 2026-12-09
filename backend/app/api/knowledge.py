@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 from urllib.parse import quote
 from uuid import UUID
 
@@ -25,6 +25,8 @@ from app.schemas.knowledge import (
     KnowledgeDocumentPage,
     KnowledgeDocumentVersionView,
     KnowledgeDocumentView,
+    KnowledgeEmbeddingOption,
+    KnowledgeEmbeddingOptions,
     KnowledgeFolderInput,
     KnowledgeFolderRename,
     KnowledgeFolderView,
@@ -35,12 +37,17 @@ from app.schemas.knowledge import (
     KnowledgePermissionGroupView,
     KnowledgePermissionSubjects,
     KnowledgeRetrievalSettings,
+    KnowledgeVectorRebuildRequest,
+    KnowledgeVectorRebuildView,
     KnowledgeVersionActivation,
     KnowledgeVersionDiff,
+    KnowledgeVisualProfileChoices,
     NativeParseSettings,
     RetrievalTestInput,
     RetrievalTestResult,
 )
+from app.schemas.model_profiles import EnterpriseModelOption
+from app.services.config_service import ConfigService
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_objects import KnowledgeObjectRangeError, KnowledgeObjectRead
 from app.services.ragflow_models import RagflowModelService
@@ -65,6 +72,56 @@ router = APIRouter(prefix="/api", tags=["知识库"])
 async def knowledge_permission_subjects(request: Request, scope: ScopeDependency) -> KnowledgePermissionSubjects:
     """返回新建库时可选的工作空间成员与成员组。"""
     return await service(request).permission_directory(scope)
+
+
+@router.get("/knowledge/embedding-options", response_model=KnowledgeEmbeddingOptions)
+async def knowledge_embedding_options(request: Request, scope: ScopeDependency) -> KnowledgeEmbeddingOptions:
+    """给有权限建库的成员展示可选模型标识，不返回端点地址或凭据。"""
+    knowledge = service(request)
+    async with knowledge.factory() as session:
+        await knowledge._role(session, scope)
+    settings = await request.app.state.embedding_profiles.view()
+    options = [
+        KnowledgeEmbeddingOption(
+            model=profile.model,
+            revision=profile.revision,
+            dimensions=profile.dimensions,
+            is_default=(profile.model, profile.revision) == (settings.active.model, settings.active.revision),
+        )
+        for profile in settings.profiles
+        if profile.model and profile.revision and profile.dimensions > 0 and profile.available_to_members
+    ]
+    active_is_available = any(
+        option.model == settings.active.model and option.revision == settings.active.revision for option in options
+    )
+    if not active_is_available and settings.active.model and settings.active.revision:
+        options.insert(0, KnowledgeEmbeddingOption(
+            model=settings.active.model,
+            revision=settings.active.revision,
+            dimensions=settings.active.dimensions,
+            is_default=True,
+        ))
+    return KnowledgeEmbeddingOptions(
+        profiles=options,
+        default_model=settings.active.model,
+        default_revision=settings.active.revision,
+    )
+
+
+@router.get("/knowledge/visual-options", response_model=KnowledgeVisualProfileChoices)
+async def knowledge_visual_options(request: Request, scope: ScopeDependency) -> KnowledgeVisualProfileChoices:
+    """给空间成员返回可选视觉档案标识，不返回服务地址。"""
+    return await service(request).visual_profile_choices(scope)
+
+
+@router.get("/knowledge/answer-model-options", response_model=list[EnterpriseModelOption])
+async def knowledge_answer_model_options(request: Request, scope: ScopeDependency) -> list[EnterpriseModelOption]:
+    """只向已登录空间成员提供管理员开放的知识库模型档案标识。"""
+    knowledge = service(request)
+    async with knowledge.factory() as session:
+        await knowledge._role(session, scope)
+    config_service = cast(ConfigService, request.app.state.config_service)
+    return await config_service.list_open_enterprise_models()
 
 
 @router.post("/knowledge-permission-groups", response_model=KnowledgePermissionGroupView, status_code=201)
@@ -243,6 +300,22 @@ async def update_native_parse_settings(
 ) -> KnowledgeBaseView:
     """管理者配置后续原生索引运行的真实分块参数。"""
     return await service(request).set_native_parse_settings(scope, kb_id, body)
+
+
+@router.post("/knowledge-bases/{kb_id}/vector-rebuild", response_model=KnowledgeVectorRebuildView, status_code=202)
+async def start_vector_rebuild(
+    kb_id: UUID, body: KnowledgeVectorRebuildRequest, request: Request, scope: ScopeDependency,
+) -> KnowledgeVectorRebuildView:
+    """创建候选模型索引任务；旧索引保持服务直到全库校验后原子切换。"""
+    return await service(request).start_vector_rebuild(scope, kb_id, body)
+
+
+@router.get("/knowledge-bases/{kb_id}/vector-rebuild", response_model=KnowledgeVectorRebuildView | None)
+async def get_vector_rebuild(
+    kb_id: UUID, request: Request, scope: ScopeDependency,
+) -> KnowledgeVectorRebuildView | None:
+    """读取知识库最近一次向量模型重建进度。"""
+    return await service(request).get_vector_rebuild(scope, kb_id)
 
 
 @router.patch("/knowledge-bases/{kb_id}/documents/batch-folder")

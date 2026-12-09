@@ -640,7 +640,9 @@ watch(() => props.revision, load)
           >≋</span>
           <div>
             <strong>{{ profile.name || profile.model_id }}</strong>
-            <p>{{ profile.model_id }} · {{ providerLabel(profile) }}{{ personal ? ' · 个人 API Key' : '' }}</p>
+            <p>
+              {{ profile.model_id }} · {{ providerLabel(profile) }}{{ personal ? ' · 个人 API Key' : ` · 已绑定 ${profile.reference_count ?? 0} 个知识库` }}
+            </p>
           </div>
           <label
             v-if="!personal"

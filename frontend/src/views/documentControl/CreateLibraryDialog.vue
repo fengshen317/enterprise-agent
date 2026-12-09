@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { createKnowledgeBase, type DocumentControlKind } from '../../api/knowledge'
+import {
+  createKnowledgeBase, getKnowledgeEmbeddingOptions, type DocumentControlKind, type KnowledgeEmbeddingOptions,
+} from '../../api/knowledge'
 import { loadPermissionSubjects, type LibraryPolicy, type PermissionGroup, type PermissionSubjects } from '../../api/knowledgePermissions'
 import { useAuthStore } from '../../stores/auth'
 import { defaultParserForm, settingsFromForm } from '../knowledge/knowledgeUi'
@@ -13,6 +15,9 @@ const router = useRouter()
 const auth = useAuthStore()
 const name = ref('')
 const description = ref('')
+const publishMode = ref<'direct' | 'approval'>('approval')
+const embeddings = ref<KnowledgeEmbeddingOptions>()
+const embeddingKey = ref('')
 const team = ref('')
 const manualTeam = 'manual'
 const manualOwner = ref('')
@@ -45,7 +50,10 @@ async function loadSubjects(): Promise<void> {
   pending.value = true
   error.value = ''
   try {
-    subjects.value = await loadPermissionSubjects()
+    const [directory, options] = await Promise.all([loadPermissionSubjects(), getKnowledgeEmbeddingOptions()])
+    subjects.value = directory
+    embeddings.value = options
+    embeddingKey.value = `${options.default_model}\u0000${options.default_revision}`
   } catch (value) {
     error.value = value instanceof Error ? value.message : '无法读取归属团队。'
   } finally {
@@ -78,7 +86,10 @@ async function create(): Promise<void> {
     const library = await createKnowledgeBase({
       name: name.value.trim(), description: description.value.trim(), visibility: 'workspace',
       control_owner: owner, control_kind: group?.kind ?? manualKind.value, control_group_id: group?.id,
-      parser_id: parser.parserId, parser_settings: settingsFromForm(parser), embedding_model: '', language: '',
+      control_publish_mode: publishMode.value,
+      parser_id: parser.parserId, parser_settings: settingsFromForm(parser),
+      embedding_model: embeddingKey.value.split('\u0000')[0] ?? '',
+      embedding_revision: embeddingKey.value.split('\u0000')[1] ?? '', language: '',
       permissions: { ...policy.value, grants },
     })
     await router.push({ name: 'controlled-library', params: { kbId: library.id } })
@@ -166,6 +177,48 @@ void loadSubjects()
           :disabled="saving"
         />
       </details>
+      <fieldset class="library-create__publish-mode">
+        <legend>文件发布方式</legend>
+        <label>
+          <input
+            v-model="publishMode"
+            type="radio"
+            value="approval"
+            :disabled="saving"
+          />
+          审批后发布
+        </label>
+        <label>
+          <input
+            v-model="publishMode"
+            type="radio"
+            value="direct"
+            :disabled="saving"
+          />
+          直接发布
+        </label>
+        <p>部门库和项目库都可独立选择；需要审批节点时可在库设置里配置。</p>
+      </fieldset>
+      <label>
+        向量模型
+        <select
+          v-model="embeddingKey"
+          required
+          :disabled="saving || !embeddings?.profiles.length"
+        >
+          <option
+            v-for="profile in embeddings?.profiles ?? []"
+            :key="`${profile.model}::${profile.revision}`"
+            :value="`${profile.model}\u0000${profile.revision}`"
+          >{{ profile.model }} · 修订 {{ profile.revision }} · {{ profile.dimensions }} 维{{ profile.is_default ? ' · 默认' : '' }}</option>
+        </select>
+      </label>
+      <p
+        v-if="embeddings && !embeddings.profiles.length"
+        class="document-control__error"
+      >
+        系统还没有可用的向量模型档案，请先到模型配置完成连接测试和保存。
+      </p>
       <section
         v-if="subjects"
         class="library-create__access"
@@ -218,7 +271,7 @@ void loadSubjects()
         <button
           type="submit"
           class="document-control__primary"
-          :disabled="saving || !subjects"
+          :disabled="saving || !subjects || !embeddings?.profiles.length"
         >
           {{ saving ? '正在创建…' : '创建并进入' }}
         </button>
@@ -233,6 +286,9 @@ void loadSubjects()
 .library-create {
   &__access { padding: 14px; border-radius: $control-radius; background: $knowledge-tint; }
   &__access p { margin: 4px 0 8px; }
+  &__publish-mode { display: grid; gap: 8px; border: 1px solid $line; border-radius: $control-radius; padding: 14px; }
+  &__publish-mode label { display: flex; align-items: center; gap: 8px; }
+  &__publish-mode p { margin: 0; color: $muted; font-size: 13px; }
   &__access summary, &__purpose summary { color: $green; cursor: pointer; }
   &__access details[open] summary, &__purpose[open] summary { margin-bottom: 8px; }
 }

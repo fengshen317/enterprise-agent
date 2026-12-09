@@ -9,12 +9,22 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 class EmbeddingProfileView(BaseModel):
     """展示连接标识及凭据状态。"""
 
+    id: str
     url: str
     model: str
     revision: str
     dimensions: int
     has_key: bool
     source: Literal["deployment", "saved"]
+    available_to_members: bool = False
+    reference_count: int = 0
+
+
+class EmbeddingProfileAvailability(BaseModel):
+    """系统管理员控制新知识库是否可以绑定该向量档案。"""
+
+    model_config = ConfigDict(extra="forbid")
+    available_to_members: bool
 
 
 class EmbeddingProfilesView(BaseModel):

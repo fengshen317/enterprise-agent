@@ -263,25 +263,20 @@ class KnowledgeBaseInput(BaseModel):
     description: str = Field(default="", max_length=2000)
     visibility: Literal["workspace", "private"] = "workspace"
     control_kind: Literal["department", "project"] | None = None
+    control_publish_mode: Literal["direct", "approval"] = "approval"
     control_owner: str = Field(default="", max_length=100)
     control_group_id: UUID | None = None
     permissions: KnowledgeLibraryPermissions | None = None
     parser_settings: ParserSettings = Field(default_factory=ParserSettings)
     parser_id: str = Field(default="", max_length=64)
     embedding_model: str = Field(default="", max_length=200)
+    embedding_revision: str = Field(default="", max_length=100)
     language: str = Field(default="", max_length=64)
 
     @field_validator("parser_id")
     @classmethod
     def validate_parser_id(cls, value: str) -> str:
-        """只允许已验证的 RAGFlow 解析器；空串表示沿用配置默认值。
-
-        Args:
-            value: 客户端提交的 parser_id。
-
-        Returns:
-            去空白后的 parser_id。
-        """
+        """只允许已验证的 RAGFlow 解析器；空串表示沿用配置默认值。"""
         cleaned = value.strip()
         if cleaned and cleaned not in ALLOWED_PARSER_IDS:
             raise ValueError("不支持的解析器")
@@ -290,18 +285,28 @@ class KnowledgeBaseInput(BaseModel):
     @field_validator("name")
     @classmethod
     def clean_name(cls, value: str) -> str:
-        """拒绝只有空白的知识库名称。
-
-        Args:
-            value: 原始名称。
-
-        Returns:
-            去空白后的名称。
-        """
+        """拒绝只有空白的知识库名称。"""
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("知识库名称不能为空")
         return cleaned
+
+
+class KnowledgeEmbeddingOption(BaseModel):
+    """库管理员可选的已探测向量模型标识，不泄露服务地址和凭据状态。"""
+
+    model: str
+    revision: str
+    dimensions: int
+    is_default: bool
+
+
+class KnowledgeEmbeddingOptions(BaseModel):
+    """知识库创建页可用的向量档案选项。"""
+
+    profiles: list[KnowledgeEmbeddingOption]
+    default_model: str
+    default_revision: str
 
 
 class KnowledgeRetrievalSettings(BaseModel):
@@ -310,14 +315,71 @@ class KnowledgeRetrievalSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     top_k: int = Field(ge=1, le=50)
     threshold: float = Field(ge=0, le=1)
+    answer_model_profile_id: UUID | None = None
+    reranker_model_profile_id: UUID | None = None
 
 
 class NativeParseSettings(BaseModel):
-    """原生索引实际使用的库级分块参数。"""
+    """原生索引实际使用的库级解析与分块参数。"""
 
     model_config = ConfigDict(extra="forbid")
     max_chunk_characters: int = Field(ge=256, le=2048)
     long_span_overlap_characters: int = Field(ge=0, le=128)
+    visual_parse_enabled: bool = True
+    visual_profile_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+
+class KnowledgeVisualProfileChoice(BaseModel):
+    """供知识库管理员选择的视觉模型标识，不包含服务地址或凭据。"""
+
+    id: str
+    model: str
+    revision: str
+    source: str
+    enabled: bool
+
+
+class KnowledgeVisualProfileChoices(BaseModel):
+    """一个成员可选择的已验证视觉档案列表。"""
+
+    active_profile_id: str | None
+    profiles: list[KnowledgeVisualProfileChoice]
+
+
+class KnowledgeVectorRebuildRequest(BaseModel):
+    """目标向量档案；仅允许选择系统已保存并验证过的档案。"""
+
+    model_config = ConfigDict(extra="forbid")
+    model: str = Field(min_length=1, max_length=200)
+    revision: str = Field(default="", max_length=100)
+
+
+class KnowledgeVectorRebuildView(BaseModel):
+    """知识库向量模型切换任务的可见进度。"""
+
+    id: UUID
+    source_model: str
+    source_revision: str
+    target_model: str
+    target_revision: str
+    status: str
+    total_items: int
+    completed_items: int
+    failed_items: int
+    error_code: str | None = None
+    items: list["KnowledgeVectorRebuildItemView"] = Field(default_factory=list)
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class KnowledgeVectorRebuildItemView(BaseModel):
+    """每个现行文件在候选模型构建中的状态。"""
+
+    document_id: UUID
+    document_name: str
+    status: str
+    error_code: str | None = None
 
 
 class KnowledgeBaseView(BaseModel):
@@ -340,8 +402,11 @@ class KnowledgeBaseView(BaseModel):
     parser_id: str
     embedding_model: str
     embedding_revision: str = ""
+    vector_rebuild_status: str = "idle"
     retrieval_top_k: int = 5
     retrieval_threshold: float = 0.2
+    answer_model_profile_id: UUID | None = None
+    reranker_model_profile_id: UUID | None = None
     native_parse_settings: NativeParseSettings = Field(default_factory=lambda: NativeParseSettings(
         max_chunk_characters=512, long_span_overlap_characters=64,
     ))

@@ -18,9 +18,9 @@ def upgrade() -> None:
     op.add_column("knowledge_bases", sa.Column(
         "native_overlap_characters", sa.Integer(), server_default="64", nullable=False,
     ))
-    op.create_check_constraint("ck_knowledge_bases_native_chunk_characters", "knowledge_bases",
+    op.create_check_constraint(op.f("ck_knowledge_bases_native_chunk_characters"), "knowledge_bases",
                                "native_chunk_characters BETWEEN 256 AND 2048")
-    op.create_check_constraint("ck_knowledge_bases_native_overlap_characters", "knowledge_bases",
+    op.create_check_constraint(op.f("ck_knowledge_bases_native_overlap_characters"), "knowledge_bases",
                                "native_overlap_characters BETWEEN 0 AND 128")
     op.create_table(
         "knowledge_index_runs",
@@ -51,8 +51,8 @@ def downgrade() -> None:
     op.drop_index("ix_knowledge_index_runs_library", table_name="knowledge_index_runs")
     op.drop_table("knowledge_index_runs")
     op.drop_index("ix_knowledge_permission_audits_target", table_name="knowledge_permission_audits")
-    op.drop_constraint("ck_knowledge_bases_native_overlap_characters", "knowledge_bases", type_="check")
-    op.drop_constraint("ck_knowledge_bases_native_chunk_characters", "knowledge_bases", type_="check")
+    op.drop_constraint(op.f("ck_knowledge_bases_native_overlap_characters"), "knowledge_bases", type_="check")
+    op.drop_constraint(op.f("ck_knowledge_bases_native_chunk_characters"), "knowledge_bases", type_="check")
     op.drop_column("knowledge_bases", "native_overlap_characters")
     op.drop_column("knowledge_bases", "native_chunk_characters")
     op.execute("UPDATE system_metadata SET value = '46' WHERE key = 'schema_version'")

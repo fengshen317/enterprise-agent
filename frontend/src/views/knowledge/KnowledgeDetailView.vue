@@ -5,9 +5,10 @@ import { getKnowledgeBase, listAllKnowledgeBases, type KnowledgeBase } from '../
 import DocumentsTab from './DocumentsTab.vue'
 import ParserConfigTab from './ParserConfigTab.vue'
 import RetrievalTestTab from './RetrievalTestTab.vue'
+import KnowledgeVectorRebuildPanel from './KnowledgeVectorRebuildPanel.vue'
 import { contentReadOnly, errorLabel, statusLabel } from './knowledgeUi'
 
-type TabKey = 'documents' | 'parser' | 'retrieval'
+type TabKey = 'documents' | 'parser' | 'vector' | 'retrieval'
 
 const route = useRoute()
 const router = useRouter()
@@ -23,7 +24,7 @@ const loading = ref(false)
 const error = ref('')
 const tab = ref<TabKey>('documents')
 const activeTab = computed(() => {
-  if (!kb.value?.can_manage || (contentReadOnly(kb.value.migration_phase) && tab.value === 'parser')) return 'documents'
+  if (!kb.value?.can_manage || (contentReadOnly(kb.value.migration_phase) && ['parser', 'vector'].includes(tab.value))) return 'documents'
   return tab.value
 })
 let alive = true
@@ -32,12 +33,13 @@ let revision = 0
 const tabs: { key: TabKey; label: string }[] = [
   { key: 'documents', label: '文档管理' },
   { key: 'parser', label: '解析配置' },
+  { key: 'vector', label: '向量模型' },
   { key: 'retrieval', label: '检索测试' },
 ]
 
 function readTab(): TabKey {
   const value = String(route.query.tab ?? '')
-  return value === 'parser' || value === 'retrieval' ? value : 'documents'
+  return value === 'parser' || value === 'vector' || value === 'retrieval' ? value : 'documents'
 }
 
 async function loadBase(): Promise<void> {
@@ -238,6 +240,11 @@ onBeforeUnmount(() => { alive = false; revision++ })
         />
         <ParserConfigTab
           v-if="activeTab === 'parser'"
+          :kb="kb"
+          @updated="onSettingsChanged"
+        />
+        <KnowledgeVectorRebuildPanel
+          v-if="activeTab === 'vector' && kb.can_manage"
           :kb="kb"
           @updated="onSettingsChanged"
         />

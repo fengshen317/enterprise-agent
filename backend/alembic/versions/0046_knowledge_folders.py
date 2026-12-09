@@ -51,18 +51,18 @@ def upgrade() -> None:
     op.add_column("knowledge_bases", sa.Column("retrieval_top_k", sa.Integer(), server_default="5", nullable=False))
     op.add_column("knowledge_bases", sa.Column("retrieval_threshold", sa.Float(), server_default="0.2", nullable=False))
     op.create_check_constraint(
-        "ck_knowledge_bases_retrieval_top_k", "knowledge_bases", "retrieval_top_k BETWEEN 1 AND 50",
+        op.f("ck_knowledge_bases_retrieval_top_k"), "knowledge_bases", "retrieval_top_k BETWEEN 1 AND 50",
     )
     op.create_check_constraint(
-        "ck_knowledge_bases_retrieval_threshold", "knowledge_bases", "retrieval_threshold BETWEEN 0 AND 1",
+        op.f("ck_knowledge_bases_retrieval_threshold"), "knowledge_bases", "retrieval_threshold BETWEEN 0 AND 1",
     )
     op.execute("UPDATE system_metadata SET value = '46' WHERE key = 'schema_version'")
 
 
 def downgrade() -> None:
     """仅回退目录结构，不删除文件或其原件。"""
-    op.drop_constraint("ck_knowledge_bases_retrieval_threshold", "knowledge_bases", type_="check")
-    op.drop_constraint("ck_knowledge_bases_retrieval_top_k", "knowledge_bases", type_="check")
+    op.drop_constraint(op.f("ck_knowledge_bases_retrieval_threshold"), "knowledge_bases", type_="check")
+    op.drop_constraint(op.f("ck_knowledge_bases_retrieval_top_k"), "knowledge_bases", type_="check")
     op.drop_column("knowledge_bases", "retrieval_threshold")
     op.drop_column("knowledge_bases", "retrieval_top_k")
     op.drop_index("ix_knowledge_documents_kb_folder", table_name="knowledge_documents")

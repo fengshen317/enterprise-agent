@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import {
+  getKnowledgeVisualProfileChoices,
   reparseAllDocuments,
+  saveNativeParseSettings,
   updateKnowledgeBase,
   type KnowledgeBase,
   type KnowledgeBaseInput,
   type KnowledgeVisibility,
+  type KnowledgeVisualProfileChoice,
 } from '../../api/knowledge'
 import { useAuthStore } from '../../stores/auth'
 import ParserFields from './ParserFields.vue'
@@ -25,12 +28,42 @@ const applying = ref(false)
 const confirmApply = ref(false)
 const error = ref('')
 const notice = ref('')
+const visualProfiles = ref<KnowledgeVisualProfileChoice[]>([])
+const visualProfileId = ref('')
+const visualEnabled = ref(true)
+const visualSaving = ref(false)
 
 function initialize(): void {
   name.value = props.kb.name
   description.value = props.kb.description
   visibility.value = props.kb.visibility
   parserFormValue.value = parserForm(props.kb.parser_settings, props.kb.parser_id)
+  visualProfileId.value = props.kb.native_parse_settings?.visual_profile_id ?? ''
+  visualEnabled.value = props.kb.native_parse_settings?.visual_parse_enabled ?? true
+  if (native.value) void loadVisualProfiles()
+}
+
+async function loadVisualProfiles(): Promise<void> {
+  try { visualProfiles.value = (await getKnowledgeVisualProfileChoices()).profiles }
+  catch { visualProfiles.value = [] }
+}
+
+async function saveVisualSettings(): Promise<void> {
+  if (visualSaving.value) return
+  visualSaving.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    await saveNativeParseSettings(props.kb.id, {
+      max_chunk_characters: props.kb.native_parse_settings?.max_chunk_characters ?? 512,
+      long_span_overlap_characters: props.kb.native_parse_settings?.long_span_overlap_characters ?? 64,
+      visual_parse_enabled: visualEnabled.value,
+      visual_profile_id: visualProfileId.value || null,
+    })
+    notice.value = '视觉解析档案已保存；后续索引任务使用新选择，已有文件需重新解析。'
+    emit('updated')
+  } catch (value) { error.value = value instanceof Error ? value.message : '视觉档案保存失败' }
+  finally { visualSaving.value = false }
 }
 
 function input(): KnowledgeBaseInput {
@@ -116,6 +149,42 @@ watch(() => props.kb.id, initialize, { immediate: true })
       >
         按文件格式提取正文，通过 {{ kb.embedding_model || '部署配置中的嵌入模型' }} 在 Qdrant 建立索引。
       </p>
+      <div
+        v-if="native"
+        class="parser-config-tab__fields"
+      >
+        <label>视觉 OCR 模型
+          <select
+            v-model="visualProfileId"
+            :disabled="visualSaving || !visualProfiles.length"
+          >
+            <option value="">跟随系统默认</option>
+            <option
+              v-for="profile in visualProfiles"
+              :key="profile.id"
+              :value="profile.id"
+              :disabled="!profile.enabled && profile.id !== visualProfileId"
+            >
+              {{ profile.model }} · {{ profile.revision }}{{ profile.enabled ? '' : ' · 已停用（已绑定库继续使用）' }}
+            </option>
+          </select>
+        </label>
+        <label class="parser-config-tab__check">
+          <input
+            v-model="visualEnabled"
+            type="checkbox"
+            :disabled="visualSaving"
+          />
+          图文混排页启用视觉解析
+        </label>
+        <button
+          type="button"
+          :disabled="visualSaving"
+          @click="saveVisualSettings"
+        >
+          {{ visualSaving ? '保存中…' : '保存视觉配置' }}
+        </button>
+      </div>
       <p
         v-else
         class="parser-config-tab__hint"
@@ -193,6 +262,8 @@ watch(() => props.kb.id, initialize, { immediate: true })
 .parser-config-tab {
   &__card { background: $surface; border: 1px solid $line; border-radius: 8px; padding: 22px; margin-bottom: 18px; h2 { font-size: 17px; font-weight: 500; margin-bottom: 16px; } }
   &__fields { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; label { color: $green; font-size: 12px; } input, select { display: block; width: 100%; margin-top: 8px; } }
+  &__fields button { align-self: end; min-height: 38px; border: 1px solid $line; border-radius: 6px; padding: 8px 12px; background: $green; color: $on-green; }
+  &__check { display: flex; align-items: center; gap: 8px; input { width: auto; margin: 0; } }
   input, select, textarea { border: 1px solid $line; border-radius: 5px; padding: 9px 11px; background: $paper; color: $ink; font: inherit; font-size: 12px; &:focus { outline: 2px solid $green; outline-offset: 2px; } }
   textarea { display: block; width: 100%; margin-top: 8px; resize: vertical; }
   &__description { display: block; margin-top: 18px; color: $green; font-size: 12px; }

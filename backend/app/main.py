@@ -62,6 +62,8 @@ from app.services.auth import AuthService
 from app.services.browser_read import BrowserReadService
 from app.services.chat_runtime import ChatRuntime
 from app.services.config_service import ConfigService
+from app.services.document_control import DocumentControlService
+from app.services.document_control_runtime import DocumentControlRuntime
 from app.services.embedding_profiles import EmbeddingProfiles
 from app.services.initial_setup import InitialSetupService
 from app.services.knowledge import KnowledgeService
@@ -162,11 +164,17 @@ def create_app(
             if config.knowledge_enabled and config.knowledge_native_enabled else None
         )
         knowledge_service = (
-            KnowledgeService(database.session_factory, config, ragflow, native)
+            KnowledgeService(database.session_factory, config, ragflow, native, config_service)
             if config.knowledge_enabled and (ragflow is not None or native is not None)
             else None
         )
         app.state.knowledge_service = knowledge_service
+        document_control_runtime = (
+            DocumentControlRuntime(DocumentControlService(knowledge_service)) if knowledge_service is not None else None
+        )
+        app.state.document_control_runtime = document_control_runtime
+        if document_control_runtime is not None:
+            await document_control_runtime.start()
         schedule_store = ScheduleStore(database.session_factory, config.schedule_timezone)
         registry = build_default_registry(config, knowledge_service, schedule_store)
         app.state.tool_registry = registry
@@ -243,6 +251,8 @@ def create_app(
             try:
                 await qq_onboarding.close()
                 await channel_runtime.close()
+                if document_control_runtime is not None:
+                    await document_control_runtime.close()
                 await schedule_runtime.close()
                 await task_runtime.close()
                 await runtime.close()

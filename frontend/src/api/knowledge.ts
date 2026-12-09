@@ -39,8 +39,11 @@ export interface KnowledgeBase {
   parser_id: string
   embedding_model: string
   embedding_revision?: string
+  vector_rebuild_status?: 'idle' | 'queued' | 'building' | 'validating' | 'completed' | 'failed'
   retrieval_top_k?: number
   retrieval_threshold?: number
+  answer_model_profile_id?: string | null
+  reranker_model_profile_id?: string | null
   native_parse_settings?: NativeParseSettings
   document_count: number
   chunk_count: number
@@ -50,19 +53,129 @@ export interface KnowledgeBase {
 export interface NativeParseSettings {
   max_chunk_characters: number
   long_span_overlap_characters: number
+  visual_parse_enabled?: boolean
+  visual_profile_id?: string | null
+}
+
+export interface KnowledgeVisualProfileChoice {
+  id: string
+  model: string
+  revision: string
+  source: 'deployment' | 'saved'
+  enabled: boolean
+}
+
+export interface KnowledgeVisualProfileChoices {
+  active_profile_id: string | null
+  profiles: KnowledgeVisualProfileChoice[]
+}
+
+export async function getKnowledgeVisualProfileChoices(): Promise<KnowledgeVisualProfileChoices> {
+  const value = await requestJson('/api/knowledge/visual-options')
+  if (!record(value) || !nullableString(value.active_profile_id) || !Array.isArray(value.profiles)
+    || !value.profiles.every(item => record(item) && typeof item.id === 'string'
+      && typeof item.model === 'string' && typeof item.revision === 'string'
+      && (item.source === 'deployment' || item.source === 'saved') && typeof item.enabled === 'boolean')) return invalid()
+  return value as unknown as KnowledgeVisualProfileChoices
 }
 export interface KnowledgeBaseInput {
   name: string
   description: string
   visibility: KnowledgeVisibility
   control_kind?: DocumentControlKind
+  control_publish_mode?: 'direct' | 'approval'
   control_owner?: string
   control_group_id?: string | null
   permissions?: LibraryPolicy
   parser_settings: ParserSettings
   parser_id: string
   embedding_model: string
+  embedding_revision?: string
   language: string
+}
+
+export interface KnowledgeEmbeddingOption {
+  model: string
+  revision: string
+  dimensions: number
+  is_default: boolean
+}
+
+export interface KnowledgeAnswerModelOption {
+  id: string
+  name: string
+  model_id: string
+}
+
+export async function getKnowledgeAnswerModelOptions(): Promise<KnowledgeAnswerModelOption[]> {
+  const value = await requestJson('/api/knowledge/answer-model-options')
+  if (!Array.isArray(value) || !value.every(item => record(item)
+    && typeof item.id === 'string' && typeof item.name === 'string' && typeof item.model_id === 'string')) return invalid()
+  return value as KnowledgeAnswerModelOption[]
+}
+
+export interface KnowledgeEmbeddingOptions {
+  profiles: KnowledgeEmbeddingOption[]
+  default_model: string
+  default_revision: string
+}
+
+export interface KnowledgeVectorRebuild {
+  id: string
+  source_model: string
+  source_revision: string
+  target_model: string
+  target_revision: string
+  status: 'queued' | 'building' | 'validating' | 'completed' | 'failed'
+  total_items: number
+  completed_items: number
+  failed_items: number
+  error_code: string | null
+  items: { document_id: string; document_name: string; status: string; error_code: string | null }[]
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+function parseVectorRebuild(value: unknown): KnowledgeVectorRebuild {
+  if (!record(value) || typeof value.id !== 'string' || typeof value.source_model !== 'string'
+    || typeof value.source_revision !== 'string' || typeof value.target_model !== 'string'
+    || typeof value.target_revision !== 'string' || !['queued', 'building', 'validating', 'completed', 'failed'].includes(String(value.status))
+    || !integerAtLeast(value.total_items, 0) || !integerAtLeast(value.completed_items, 0)
+    || !integerAtLeast(value.failed_items, 0) || !nullableString(value.error_code)
+    || !Array.isArray(value.items) || !value.items.every(item => record(item)
+      && typeof item.document_id === 'string' && typeof item.document_name === 'string'
+      && typeof item.status === 'string' && nullableString(item.error_code))
+    || typeof value.created_at !== 'string' || !nullableString(value.started_at) || !nullableString(value.finished_at)) {
+    return invalid()
+  }
+  return value as unknown as KnowledgeVectorRebuild
+}
+
+export async function startKnowledgeVectorRebuild(
+  kbId: string, model: string, revision: string,
+): Promise<KnowledgeVectorRebuild> {
+  return parseVectorRebuild(await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/vector-rebuild', {
+    method: 'POST', body: JSON.stringify({ model, revision }),
+  }))
+}
+
+export async function getKnowledgeVectorRebuild(kbId: string): Promise<KnowledgeVectorRebuild | null> {
+  const value = await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/vector-rebuild')
+  return value === null ? null : parseVectorRebuild(value)
+}
+
+export async function getKnowledgeEmbeddingOptions(): Promise<KnowledgeEmbeddingOptions> {
+  const value = await requestJson('/api/knowledge/embedding-options')
+  if (typeof value !== 'object' || value === null || !('profiles' in value) || !Array.isArray(value.profiles)
+    || !value.profiles.every(item => typeof item === 'object' && item !== null
+      && 'model' in item && typeof item.model === 'string' && 'revision' in item && typeof item.revision === 'string'
+      && 'dimensions' in item && typeof item.dimensions === 'number' && 'is_default' in item
+      && typeof item.is_default === 'boolean') || !('default_model' in value) || typeof value.default_model !== 'string'
+    || !('default_revision' in value) || typeof value.default_revision !== 'string') {
+    throw new ApiError('向量模型选项响应格式不正确', 502)
+  }
+  return value as KnowledgeEmbeddingOptions
 }
 export interface KnowledgeDocument {
   id: string
@@ -388,10 +501,14 @@ export async function saveNativeParseSettings(kbId: string, settings: NativePars
 }
 
 export async function saveKnowledgeRetrievalSettings(
-  kbId: string, topK: number, threshold: number,
+  kbId: string, topK: number, threshold: number, answerModelProfileId?: string | null,
+  rerankerModelProfileId?: string | null,
 ): Promise<KnowledgeBase> {
   return parseBase(await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/retrieval-settings', {
-    method: 'PATCH', body: JSON.stringify({ top_k: topK, threshold }),
+    method: 'PATCH', body: JSON.stringify({
+      top_k: topK, threshold, answer_model_profile_id: answerModelProfileId ?? null,
+      reranker_model_profile_id: rerankerModelProfileId ?? null,
+    }),
   }))
 }
 

@@ -39,10 +39,24 @@ class VisualProfileDraft(BaseModel):
 
 
 class VisualProfilesView(BaseModel):
-    """当前视觉解析配置与生效来源。"""
+    """系统视觉解析档案池、默认档案与部署兼容状态。"""
 
     profile: VisualProfileDraft | None
     source: Literal["deployment", "saved", "unset"]
+    active_profile_id: str | None = None
+    profiles: list["VisualProfileOption"] = Field(default_factory=list)
+
+
+class VisualProfileOption(BaseModel):
+    """一个可用于后续解析任务的视觉档案。"""
+
+    id: str
+    profile: VisualProfileDraft
+    source: Literal["deployment", "saved"]
+    reference_count: int = 0
+
+
+VisualProfilesView.model_rebuild()
 
 
 class VisualProfileTest(BaseModel):

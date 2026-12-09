@@ -8,6 +8,7 @@ import {
   getTextModelStatus,
   saveEmbedding,
   saveNativeEmbeddingSettings,
+  setNativeEmbeddingAvailability,
   syncTextModel,
   testNativeEmbeddingSettings,
   type EmbeddingPreset,
@@ -57,6 +58,7 @@ const nativeNotice = ref('')
 const nativeProbe = ref<NativeEmbeddingProbe | null>(null)
 const nativeFormElement = ref<HTMLFormElement | null>(null)
 const nativeDraft = ref({ url: '', model: '', revision: '', dimensions: 1, apiKey: '', clearKey: false })
+const nativeAvailabilityBusy = ref('')
 const nativeActive = computed(() => nativeSettings.value?.active)
 const nativeVisible = computed(() => !!(status.value?.native_model || nativeActive.value?.url || nativeActive.value?.model))
 
@@ -110,6 +112,19 @@ async function refreshNative(): Promise<void> {
     nativeLoadError.value = error instanceof Error ? error.message : '加载原生向量模型失败'
   } finally {
     nativeLoading.value = false
+  }
+}
+
+async function toggleNativeAvailability(profile: NativeEmbeddingProfile): Promise<void> {
+  if (nativeAvailabilityBusy.value) return
+  nativeAvailabilityBusy.value = profile.id
+  nativeActionError.value = ''
+  try {
+    nativeSettings.value = await setNativeEmbeddingAvailability(profile.id, !profile.available_to_members)
+  } catch (error) {
+    nativeActionError.value = error instanceof Error ? error.message : '更新档案可用状态失败'
+  } finally {
+    nativeAvailabilityBusy.value = ''
   }
 }
 
@@ -461,6 +476,41 @@ onMounted(() => {
         </div>
       </form>
     </section>
+    <section
+      v-if="nativeSettings && nativeProfiles.length"
+      class="knowledge-model__archive"
+      aria-labelledby="native-archive-title"
+    >
+      <h2 id="native-archive-title">
+        向量档案可用范围
+      </h2>
+      <p class="knowledge-model__hint">
+        停用后，新建知识库和向量重建不能再选该档案；已绑定的知识库会继续使用原档案。
+      </p>
+      <ul>
+        <li
+          v-for="profile in nativeProfiles"
+          :key="profile.id"
+        >
+          <span>{{ profile.model }} · {{ profile.revision }} · {{ profile.dimensions }} 维</span>
+          <span>已绑定 {{ profile.reference_count }} 个库</span>
+          <button
+            type="button"
+            :disabled="nativeAvailabilityBusy !== '' || profile.id === nativeSettings.active.id"
+            @click="toggleNativeAvailability(profile)"
+          >
+            {{ nativeAvailabilityBusy === profile.id ? '正在保存…' : profile.available_to_members ? '停用' : '开放给新库' }}
+          </button>
+        </li>
+      </ul>
+      <p
+        v-if="nativeActionError"
+        class="knowledge-model__error"
+        role="alert"
+      >
+        {{ nativeActionError }}
+      </p>
+    </section>
     <KnowledgeVisualProfilePanel />
     <div
       v-if="legacyEnabled"
@@ -702,6 +752,27 @@ onMounted(() => {
   }
   &__native {
     margin-bottom: 1rem;
+  }
+  &__archive {
+    padding: 1.25rem;
+    margin-bottom: 1rem;
+    border: 1px solid $line;
+    border-radius: $panel-radius;
+    background: $surface;
+    display: grid;
+    gap: .8rem;
+    ul { list-style: none; padding: 0; margin: 0; }
+    li {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      align-items: center;
+      gap: .8rem;
+      padding: .75rem 0;
+      border-top: 1px solid $line;
+    }
+    li span:nth-child(2) { color: $log-muted; font-size: .85rem; }
+    button { border: 1px solid $line; border-radius: .4rem; padding: .45rem .7rem; color: $green; background: $surface; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
   }
   &__text {
     padding: 1.4rem;

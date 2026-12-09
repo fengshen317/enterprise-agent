@@ -25,6 +25,9 @@ vi.mock('../../api/knowledge', () => ({
   listDocumentVersions: vi.fn(),
   getDocumentVersionDiff: vi.fn(),
   activateDocumentVersion: vi.fn(),
+  getKnowledgeEmbeddingOptions: vi.fn().mockResolvedValue({ profiles: [], default_model: '', default_revision: '' }),
+  getKnowledgeVectorRebuild: vi.fn().mockResolvedValue(null),
+  startKnowledgeVectorRebuild: vi.fn(),
 }))
 
 const base: api.KnowledgeBase = {
@@ -181,7 +184,7 @@ it('切换解析配置与检索测试 Tab', async () => {
   await flushPromises()
   expect(wrapper.find('[name="parserId"]').exists()).toBe(true)
   expect(wrapper.text()).toContain('应用到已有文档')
-  await wrapper.findAll('.knowledge-detail__tabs button')[2]!.trigger('click')
+  await wrapper.findAll('.knowledge-detail__tabs button')[3]!.trigger('click')
   await flushPromises()
   expect(wrapper.find('[name="retrievalQuery"]').exists()).toBe(true)
   wrapper.unmount()
@@ -189,7 +192,7 @@ it('切换解析配置与检索测试 Tab', async () => {
 
 it('检索测试展示命中来源和相似度', async () => {
   const { wrapper } = await setup()
-  await wrapper.findAll('.knowledge-detail__tabs button')[2]!.trigger('click')
+  await wrapper.findAll('.knowledge-detail__tabs button')[3]!.trigger('click')
   await flushPromises()
   await wrapper.get('[name="retrievalQuery"]').setValue('年假')
   await wrapper.get('form.retrieval-tab__form').trigger('submit')

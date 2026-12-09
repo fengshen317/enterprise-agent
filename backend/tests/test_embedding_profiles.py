@@ -25,8 +25,12 @@ async def embedding_factory(tmp_path: Path) -> AsyncIterator[async_sessionmaker[
     """为默认指针和档案提供可跨连接读取的测试存储。"""
     engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'profiles.db').as_posix()}")
     async with engine.begin() as connection:
-        table = Base.metadata.tables[IntegrationConfig.__tablename__]
-        await connection.run_sync(Base.metadata.create_all, tables=[table])
+        config_table = Base.metadata.tables[IntegrationConfig.__tablename__]
+        await connection.run_sync(Base.metadata.create_all, tables=[config_table])
+        # 只建视图统计实际读取的两列，避免 SQLite 编译知识库模型中的 PostgreSQL JSONB 字段。
+        await connection.exec_driver_sql(
+            "CREATE TABLE knowledge_bases (embedding_model VARCHAR(200), embedding_revision VARCHAR(200))"
+        )
     try:
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
@@ -86,9 +90,10 @@ async def test_model_selection_preserves_existing_connections(
         await profiles.save(wrong_baseline, user_id)
     assert calls == []
     saved = await profiles.save(draft(dimensions=3, api_key="new-private-token"), user_id)
-    assert saved.active.model_dump() == {
+    assert saved.active.id
+    assert saved.active.model_dump(exclude={"id"}) == {
         "url": "https://saved.test/v1", "model": "base-model", "revision": "saved-revision",
-        "dimensions": 3, "has_key": True, "source": "saved",
+        "dimensions": 3, "has_key": True, "source": "saved", "available_to_members": True, "reference_count": 0,
     }
     assert len(saved.profiles) == 2
     assert "new-private-token" not in saved.model_dump_json()

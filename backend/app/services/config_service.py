@@ -20,6 +20,7 @@ from app.core.errors import ApplicationError
 from app.core.secret_files import cipher_for
 from app.models.config import IntegrationConfig
 from app.models.conversation import Run
+from app.models.knowledge import KnowledgeBase
 from app.schemas.model_profiles import (
     ENTERPRISE_SELECTION_PREFIX,
     EnterpriseModelOption,
@@ -276,6 +277,7 @@ class ConfigService:
     @staticmethod
     def _profile_view(
         profile: ModelProfileDraft, profile_id: UUID, active: bool, available_to_members: bool = False,
+        reference_count: int = 0,
     ) -> ModelProfileView:
         """转换为可公开给管理页面的模型选项。"""
         return ModelProfileView(
@@ -283,6 +285,7 @@ class ConfigService:
             id=profile_id,
             active=active,
             available_to_members=available_to_members,
+            reference_count=reference_count,
             has_api_key=bool(profile.api_key.get_secret_value().strip()),
         )
 
@@ -315,12 +318,25 @@ class ConfigService:
             opened = set() if user_id else set(await session.scalars(
                 self._open_enterprise_profiles().with_only_columns(IntegrationConfig.key),
             ))
+            reference_counts: dict[UUID, int] = {}
+            if user_id is None:
+                references = await session.execute(
+                    select(KnowledgeBase.answer_model_profile_id, KnowledgeBase.reranker_model_profile_id).where(
+                        or_(KnowledgeBase.answer_model_profile_id.is_not(None),
+                            KnowledgeBase.reranker_model_profile_id.is_not(None))
+                    )
+                )
+                for answer_id, reranker_id in references:
+                    profile_ids = {profile_id for profile_id in (answer_id, reranker_id) if profile_id is not None}
+                    for profile_id in profile_ids:
+                        reference_counts[profile_id] = reference_counts.get(profile_id, 0) + 1
             cipher = await self._cipher(create=False)
             return [self._profile_view(
                 self._decode_profile(row, cipher),
                 UUID(row.key.removeprefix(prefix)),
                 active is not None and active.value == row.key.removeprefix(prefix),
                 row.key in opened,
+                reference_counts.get(UUID(row.key.removeprefix(prefix)), 0),
             ) for row in rows]
 
     @staticmethod
@@ -356,6 +372,20 @@ class ConfigService:
                     id=UUID(row.key.removeprefix(PROFILE_PREFIX)), name=draft.name, model_id=draft.model_id,
                 ))
             return options
+
+    async def settings_for_enterprise_profile(
+        self, profile_id: UUID, *, base: Settings | None = None, require_available: bool = True,
+    ) -> Settings:
+        """读取企业模型档案；库配置保存时要求开放，已绑定库可沿用停用档案。"""
+        async with self._lock, self._factory() as session:
+            key = f"{PROFILE_PREFIX}{profile_id}"
+            row = await session.scalar(self._open_enterprise_profiles().where(IntegrationConfig.key == key))
+            if row is None and not require_available:
+                row = await session.get(IntegrationConfig, key)
+            if row is None:
+                raise ApplicationError("ENTERPRISE_MODEL_UNAVAILABLE", "该企业模型已不可选，请重新选择模型", 409)
+            draft = self._decode_profile(row, await self._cipher(create=False))
+            return self._validate(draft.config_values(), enforce_profile=True, base=base)
 
     async def set_model_availability(self, profile_id: UUID, available: bool, user_id: UUID) -> None:
         """单独保存开放标记，以兼容已有档案及旧版本的密文结构。

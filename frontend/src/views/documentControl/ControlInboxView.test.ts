@@ -41,8 +41,8 @@ beforeEach(() => {
 
 it('审核对比使用送审时冻结的基线，批准不触发发布', async () => {
   vi.mocked(control.getControlInbox).mockResolvedValueOnce({
-    reviews: [{ document_id: 'v3', kb_id: 'quality', version_number: 3, name: revision.name, expected_current_id: 'v1' }], receipts: [],
-  }).mockResolvedValueOnce({ reviews: [], receipts: [] })
+    reviews: [{ document_id: 'v3', kb_id: 'quality', version_number: 3, name: revision.name, expected_current_id: 'v1' }], receipts: [], reminders: [],
+  }).mockResolvedValueOnce({ reviews: [], receipts: [], reminders: [] })
   const view = mount(ControlInboxView)
   await flushPromises()
   await view.findAll('button').find(button => button.text() === '打开审批')!.trigger('click')
@@ -52,15 +52,15 @@ it('审核对比使用送审时冻结的基线，批准不触发发布', async (
   expect(view.text()).not.toContain('发布并发放')
   await view.findAll('button').find(button => button.text() === '批准待发布')!.trigger('click')
   await flushPromises()
-  expect(control.decideControlledVersion).toHaveBeenCalledWith('v3', 'approve', '')
+  expect(control.decideControlledVersion).toHaveBeenCalledWith('v3', 'approve', '', undefined)
   expect(view.text()).toContain('等待文控管理员发布')
   view.unmount()
 })
 
 it('打开收文只读原文，确认操作才写入签收', async () => {
   const receipt = { issue_id: 'issue-3', document_id: 'v3', kb_id: 'quality', version_number: 3, name: revision.name }
-  vi.mocked(control.getControlInbox).mockResolvedValueOnce({ reviews: [], receipts: [{ ...receipt, acknowledged_at: null }] })
-    .mockResolvedValueOnce({ reviews: [], receipts: [{ ...receipt, acknowledged_at: '2026-12-01T00:00:00Z' }] })
+  vi.mocked(control.getControlInbox).mockResolvedValueOnce({ reviews: [], receipts: [{ ...receipt, acknowledged_at: null }], reminders: [] })
+    .mockResolvedValueOnce({ reviews: [], receipts: [{ ...receipt, acknowledged_at: '2026-12-01T00:00:00Z' }], reminders: [] })
   vi.mocked(knowledge.getKnowledgeDocument).mockResolvedValue({ ...revision, is_current: true })
   const view = mount(ControlInboxView, { global: { stubs: { DocumentPreview: true } } })
   await flushPromises()
@@ -85,6 +85,7 @@ it('详情中的草稿解析完毕后可直接送审', async () => {
         revisions: [{ document_id: 'v3', status: 'draft', reviewer_id: null, reviewer_name: null, comment: '', expected_current_id: null }],
         members: [{ user_id: 'owner', display_name: '文控员' }, { user_id: 'reviewer', display_name: '审核人' }],
         issues: [],
+        settings_version: 0,
       },
     },
     global: { stubs: { DocumentPreview: true } },

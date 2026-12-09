@@ -9,6 +9,14 @@ import {
 
 const profile = ref<KnowledgeVisualProfile>({ url: '', model: 'PP-OCRv5_mobile', revision: '1', enabled: true })
 const source = ref('unset')
+const profiles = ref<{
+  id: string
+  profile: KnowledgeVisualProfile
+  source: 'deployment' | 'saved'
+  reference_count?: number
+}[]>([])
+const activeProfileId = ref('')
+const selectedProfileId = ref('')
 const busy = ref(false)
 const message = ref('')
 const error = ref('')
@@ -16,6 +24,9 @@ const error = ref('')
 async function refresh(): Promise<void> {
   const result = await getKnowledgeVisualSettings()
   source.value = result.source
+  profiles.value = result.profiles ?? []
+  activeProfileId.value = result.active_profile_id ?? ''
+  selectedProfileId.value = activeProfileId.value
   if (result.profile) profile.value = { ...result.profile }
 }
 
@@ -30,6 +41,9 @@ async function run(action: 'test' | 'save'): Promise<void> {
     } else {
       const result = await saveKnowledgeVisualSettings(profile.value)
       source.value = result.source
+      profiles.value = result.profiles ?? []
+      activeProfileId.value = result.active_profile_id ?? ''
+      selectedProfileId.value = activeProfileId.value
       message.value = '已保存，新领取的解析任务会使用此配置；已开始任务不受影响。'
     }
   } catch (cause) {
@@ -37,6 +51,14 @@ async function run(action: 'test' | 'save'): Promise<void> {
   } finally {
     busy.value = false
   }
+}
+
+function selectProfile(event: Event): void {
+  const id = (event.target as HTMLSelectElement).value
+  const selected = profiles.value.find(item => item.id === id)
+  if (!selected) return
+  profile.value = { ...selected.profile }
+  source.value = selected.source
 }
 
 onMounted(() => { void refresh().catch((cause: unknown) => { error.value = cause instanceof Error ? cause.message : '读取配置失败' }) })
@@ -56,6 +78,24 @@ onMounted(() => { void refresh().catch((cause: unknown) => { error.value = cause
       </div>
       <span>{{ source === 'saved' ? '后台配置' : source === 'deployment' ? '部署配置' : '未配置' }}</span>
     </header>
+    <label
+      v-if="profiles.length"
+    >已有档案
+      <select
+        v-model="selectedProfileId"
+        :disabled="busy"
+        @change="selectProfile"
+      >
+        <option
+          v-for="item in profiles"
+          :key="item.id"
+          :value="item.id"
+        >{{ item.profile.model }} · 修订 {{ item.profile.revision }} · 已绑定 {{ item.reference_count ?? 0 }} 个库 · {{ item.source === 'deployment' ? '部署配置' : '已保存' }}</option>
+      </select>
+    </label>
+    <p v-if="selectedProfileId && selectedProfileId !== activeProfileId">
+      当前选择尚未生效；点击“验证并保存”后会切换为系统默认档案。
+    </p>
     <form @submit.prevent="run('save')">
       <label>服务地址<input
         v-model.trim="profile.url"

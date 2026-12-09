@@ -1,6 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { retrievalTest, saveKnowledgeRetrievalSettings, type KnowledgeBase, type KnowledgeDocument, type RetrievalTestResult } from '../../api/knowledge'
+import { computed, onMounted, ref, watch } from 'vue'
+import {
+  getKnowledgeAnswerModelOptions,
+  retrievalTest,
+  saveKnowledgeRetrievalSettings,
+  type KnowledgeAnswerModelOption,
+  type KnowledgeBase,
+  type KnowledgeDocument,
+  type RetrievalTestResult,
+} from '../../api/knowledge'
 import { knowledgeLocation } from '../../utils/knowledgeLocation'
 
 const props = defineProps<{ kb: KnowledgeBase; currentDocuments: KnowledgeDocument[] }>()
@@ -8,6 +16,9 @@ const emit = defineEmits<{ open: [id: string, page?: number] }>()
 const query = ref('')
 const topK = ref(props.kb.retrieval_top_k ?? 5)
 const threshold = ref(props.kb.retrieval_threshold ?? 0.2)
+const answerModelProfileId = ref(props.kb.answer_model_profile_id ?? '')
+const rerankerModelProfileId = ref(props.kb.reranker_model_profile_id ?? '')
+const answerModels = ref<KnowledgeAnswerModelOption[]>([])
 const saving = ref(false)
 const saved = ref(false)
 const result = ref<RetrievalTestResult>()
@@ -22,6 +33,13 @@ const matches = computed(() => result.value?.chunks.map(item => ({
 watch(() => props.kb.id, () => {
   topK.value = props.kb.retrieval_top_k ?? 5
   threshold.value = props.kb.retrieval_threshold ?? 0.2
+  answerModelProfileId.value = props.kb.answer_model_profile_id ?? ''
+  rerankerModelProfileId.value = props.kb.reranker_model_profile_id ?? ''
+})
+
+onMounted(async () => {
+  try { answerModels.value = await getKnowledgeAnswerModelOptions() }
+  catch (value) { error.value = value instanceof Error ? value.message : '无法加载知识库模型档案' }
 })
 
 async function saveDefaults(): Promise<void> {
@@ -30,7 +48,9 @@ async function saveDefaults(): Promise<void> {
   saved.value = false
   error.value = ''
   try {
-    await saveKnowledgeRetrievalSettings(props.kb.id, topK.value, threshold.value)
+    await saveKnowledgeRetrievalSettings(
+      props.kb.id, topK.value, threshold.value, answerModelProfileId.value || null, rerankerModelProfileId.value || null,
+    )
     saved.value = true
   } catch (value) {
     error.value = value instanceof Error ? value.message : '无法保存检索设置'
@@ -117,12 +137,52 @@ async function search(): Promise<void> {
         >
           {{ loading ? '检索中…' : '开始检索' }}
         </button>
+      </div>
+      <div class="document-control__retrieval-params">
+        <label>问答模型
+          <select
+            v-model="answerModelProfileId"
+            :disabled="saving || loading"
+          >
+            <option value="">沿用系统文控默认模型</option>
+            <option
+              v-if="answerModelProfileId && !answerModels.some(model => model.id === answerModelProfileId)"
+              :value="answerModelProfileId"
+            >当前已绑定的模型已停用 · {{ answerModelProfileId }}</option>
+            <option
+              v-for="model in answerModels"
+              :key="model.id"
+              :value="model.id"
+            >
+              {{ model.name }} · {{ model.model_id }}
+            </option>
+          </select>
+        </label>
+        <label>检索重排模型
+          <select
+            v-model="rerankerModelProfileId"
+            :disabled="saving || loading"
+          >
+            <option value="">关闭二次排序</option>
+            <option
+              v-if="rerankerModelProfileId && !answerModels.some(model => model.id === rerankerModelProfileId)"
+              :value="rerankerModelProfileId"
+            >当前已绑定的模型已停用 · {{ rerankerModelProfileId }}</option>
+            <option
+              v-for="model in answerModels"
+              :key="model.id"
+              :value="model.id"
+            >
+              {{ model.name }} · {{ model.model_id }}
+            </option>
+          </select>
+        </label>
         <button
           type="button"
           :disabled="saving || loading"
           @click="saveDefaults"
         >
-          {{ saving ? '保存中…' : '保存为本库默认值' }}
+          {{ saving ? '保存中…' : '保存为本库模型方案' }}
         </button>
       </div>
       <p
@@ -130,7 +190,7 @@ async function search(): Promise<void> {
         class="document-control__notice"
         role="status"
       >
-        本库检索默认值已保存，后续单库问答也使用这些参数。
+        本库检索、问答和重排配置已保存；问答和重排从下一次请求生效。
       </p>
     </form>
     <p

@@ -66,8 +66,12 @@ class KnowledgeBase(Base):
         Index("ix_knowledge_bases_owner_updated", "workspace_id", "owner_user_id", "updated_at", "id"),
         Index("ix_knowledge_bases_workspace_visibility", "workspace_id", "visibility", "updated_at", "id"),
         Index(
-            "uq_knowledge_bases_control_name", "workspace_id", "control_kind", text("lower(name)"),
-            unique=True, postgresql_where=text("control_kind IS NOT NULL"),
+            "uq_knowledge_bases_control_name",
+            "workspace_id",
+            "control_kind",
+            text("lower(name)"),
+            unique=True,
+            postgresql_where=text("control_kind IS NOT NULL"),
         ),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -97,13 +101,20 @@ class KnowledgeBase(Base):
     legacy_embedding_revision: Mapped[str | None] = mapped_column(String(100))
     embedding_model: Mapped[str] = mapped_column(String(200), default="", server_default="")
     embedding_revision: Mapped[str] = mapped_column(String(100), default="", server_default="")
+    vector_rebuild_status: Mapped[str] = mapped_column(String(16), default="idle", server_default="idle")
     parser_id: Mapped[str] = mapped_column(String(64), default="general", server_default="general")
     parse_type: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     parser_config: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     retrieval_top_k: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
     retrieval_threshold: Mapped[float] = mapped_column(Float, default=0.2, server_default="0.2")
+    answer_model_profile_id: Mapped[UUID | None] = mapped_column()
+    reranker_model_profile_id: Mapped[UUID | None] = mapped_column()
     native_chunk_characters: Mapped[int] = mapped_column(Integer, default=512, server_default="512")
     native_overlap_characters: Mapped[int] = mapped_column(Integer, default=64, server_default="64")
+    # 解析开关归属知识库，避免系统视觉服务强制应用到所有资料。
+    native_visual_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    native_visual_profile_id: Mapped[str | None] = mapped_column(String(32))
+    document_control_config: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, server_default="{}")
     config_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     error_code: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -131,11 +142,13 @@ class KnowledgeGroupMember(Base):
     __tablename__ = "knowledge_group_members"
     __table_args__ = (
         ForeignKeyConstraint(
-            ["group_id", "workspace_id"], ["knowledge_member_groups.id", "knowledge_member_groups.workspace_id"],
+            ["group_id", "workspace_id"],
+            ["knowledge_member_groups.id", "knowledge_member_groups.workspace_id"],
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["workspace_id", "user_id"], ["workspace_memberships.workspace_id", "workspace_memberships.user_id"],
+            ["workspace_id", "user_id"],
+            ["workspace_memberships.workspace_id", "workspace_memberships.user_id"],
             ondelete="CASCADE",
         ),
         Index("ix_knowledge_group_members_user", "workspace_id", "user_id", "group_id"),
@@ -151,7 +164,9 @@ class KnowledgeLibraryGrant(Base):
     __tablename__ = "knowledge_library_grants"
     __table_args__ = (
         ForeignKeyConstraint(
-            ["kb_id", "workspace_id"], ["knowledge_bases.id", "knowledge_bases.workspace_id"], ondelete="CASCADE",
+            ["kb_id", "workspace_id"],
+            ["knowledge_bases.id", "knowledge_bases.workspace_id"],
+            ondelete="CASCADE",
         ),
         CheckConstraint("subject_type IN ('user', 'group')", name="subject_type"),
         CheckConstraint("role IN ('reader','contributor','reviewer','publisher','manager','history')", name="role"),
@@ -184,9 +199,7 @@ class KnowledgeIndexRun(Base):
     """原生索引每次领取的持久化状态和解析配置快照。"""
 
     __tablename__ = "knowledge_index_runs"
-    __table_args__ = (
-        Index("ix_knowledge_index_runs_library", "workspace_id", "kb_id", "started_at", "id"),
-    )
+    __table_args__ = (Index("ix_knowledge_index_runs_library", "workspace_id", "kb_id", "started_at", "id"),)
     id: Mapped[UUID] = mapped_column(primary_key=True)
     workspace_id: Mapped[UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))
     kb_id: Mapped[UUID] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"))
@@ -198,9 +211,88 @@ class KnowledgeIndexRun(Base):
     visual_service_url: Mapped[str | None] = mapped_column(String(500))
     visual_model: Mapped[str | None] = mapped_column(String(100))
     visual_revision: Mapped[str | None] = mapped_column(String(100))
+    embedding_model: Mapped[str | None] = mapped_column(String(200))
+    embedding_revision: Mapped[str | None] = mapped_column(String(100))
     chunk_count: Mapped[int | None] = mapped_column(Integer)
     error_code: Mapped[str | None] = mapped_column(String(64))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class KnowledgeVectorRebuildJob(Base):
+    """一次知识库向量模型切换任务及其全库校验状态。"""
+
+    __tablename__ = "knowledge_vector_rebuild_jobs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["kb_id", "workspace_id"],
+            ["knowledge_bases.id", "knowledge_bases.workspace_id"],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "requested_by"],
+            ["workspace_memberships.workspace_id", "workspace_memberships.user_id"],
+        ),
+        CheckConstraint("status IN ('queued','building','validating','completed','failed')", name="status"),
+        UniqueConstraint("id", "kb_id", "workspace_id", name="uq_knowledge_vector_rebuild_jobs_scope"),
+        Index("ix_knowledge_vector_rebuild_jobs_library", "workspace_id", "kb_id", "created_at", "id"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    kb_id: Mapped[UUID] = mapped_column()
+    workspace_id: Mapped[UUID] = mapped_column()
+    requested_by: Mapped[UUID] = mapped_column()
+    source_model: Mapped[str] = mapped_column(String(200))
+    source_revision: Mapped[str] = mapped_column(String(100))
+    target_model: Mapped[str] = mapped_column(String(200))
+    target_revision: Mapped[str] = mapped_column(String(100))
+    target_dimensions: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
+    total_items: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    completed_items: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    failed_items: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class KnowledgeVectorRebuildItem(Base):
+    """一个原生文档在候选向量空间中的独立重建任务。"""
+
+    __tablename__ = "knowledge_vector_rebuild_items"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["job_id", "kb_id", "workspace_id"],
+            [
+                "knowledge_vector_rebuild_jobs.id",
+                "knowledge_vector_rebuild_jobs.kb_id",
+                "knowledge_vector_rebuild_jobs.workspace_id",
+            ],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["document_id", "workspace_id"],
+            ["knowledge_documents.id", "knowledge_documents.workspace_id"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("status IN ('queued','building','completed','failed')", name="status"),
+        UniqueConstraint("job_id", "document_id", name="uq_knowledge_vector_rebuild_items_document"),
+        Index("ix_knowledge_vector_rebuild_items_queue", "status", "created_at", "id"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    job_id: Mapped[UUID] = mapped_column()
+    kb_id: Mapped[UUID] = mapped_column()
+    workspace_id: Mapped[UUID] = mapped_column()
+    document_id: Mapped[UUID] = mapped_column()
+    source_run_id: Mapped[UUID] = mapped_column(ForeignKey("knowledge_index_runs.id", ondelete="RESTRICT"))
+    source_sha256: Mapped[str] = mapped_column(String(64))
+    expected_chunk_count: Mapped[int] = mapped_column(Integer)
+    target_run_id: Mapped[UUID | None] = mapped_column(ForeignKey("knowledge_index_runs.id", ondelete="SET NULL"))
+    status: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
@@ -241,16 +333,20 @@ class KnowledgeDocument(Base):
         ForeignKeyConstraint(
             ["folder_id", "kb_id", "workspace_id"],
             ["knowledge_folders.id", "knowledge_folders.kb_id", "knowledge_folders.workspace_id"],
-            name="fk_knowledge_documents_folder_scope", ondelete="RESTRICT",
+            name="fk_knowledge_documents_folder_scope",
+            ondelete="RESTRICT",
         ),
         UniqueConstraint("id", "workspace_id", name="uq_knowledge_documents_id_workspace"),
         ForeignKeyConstraint(
-            ["version_root_id", "workspace_id"], ["knowledge_documents.id", "knowledge_documents.workspace_id"],
+            ["version_root_id", "workspace_id"],
+            ["knowledge_documents.id", "knowledge_documents.workspace_id"],
             name="fk_knowledge_documents_version_root",
         ),
         UniqueConstraint("version_root_id", "version_number", name="uq_knowledge_documents_version"),
         Index(
-            "uq_knowledge_documents_current_version", text("coalesce(version_root_id, id)"), unique=True,
+            "uq_knowledge_documents_current_version",
+            text("coalesce(version_root_id, id)"),
+            unique=True,
             postgresql_where=text("is_current"),
         ),
         Index("ix_knowledge_documents_restricted_kb", "kb_id", postgresql_where=text("restricted")),
@@ -294,6 +390,7 @@ class KnowledgeDocument(Base):
     progress: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
     error_message: Mapped[str | None] = mapped_column(Text)
     parse_config: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    native_config_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     parse_config_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     token_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
@@ -307,18 +404,24 @@ class KnowledgeFolder(Base):
     __tablename__ = "knowledge_folders"
     __table_args__ = (
         ForeignKeyConstraint(
-            ["kb_id", "workspace_id"], ["knowledge_bases.id", "knowledge_bases.workspace_id"],
-            name="fk_knowledge_folders_library", ondelete="CASCADE",
+            ["kb_id", "workspace_id"],
+            ["knowledge_bases.id", "knowledge_bases.workspace_id"],
+            name="fk_knowledge_folders_library",
+            ondelete="CASCADE",
         ),
         UniqueConstraint("id", "kb_id", "workspace_id", name="uq_knowledge_folders_scope"),
         ForeignKeyConstraint(
             ["parent_id", "kb_id", "workspace_id"],
             ["knowledge_folders.id", "knowledge_folders.kb_id", "knowledge_folders.workspace_id"],
-            name="fk_knowledge_folders_parent", ondelete="RESTRICT",
+            name="fk_knowledge_folders_parent",
+            ondelete="RESTRICT",
         ),
         CheckConstraint("length(trim(name)) > 0", name="name_nonempty"),
         Index(
-            "uq_knowledge_folders_sibling", "kb_id", text("coalesce(parent_id::text, '')"), text("lower(name)"),
+            "uq_knowledge_folders_sibling",
+            "kb_id",
+            text("coalesce(parent_id::text, '')"),
+            text("lower(name)"),
             unique=True,
         ),
     )
@@ -355,7 +458,6 @@ class KnowledgeIndexedChunk(Base):
     content: Mapped[str] = mapped_column(Text)
     positions: Mapped[list[object]] = mapped_column(JSONB)
     identifier_terms: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
-
 
 
 class KnowledgeDocumentGrant(Base):

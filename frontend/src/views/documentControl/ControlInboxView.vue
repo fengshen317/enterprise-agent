@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { getControlInbox, type ControlInbox, type ReceiptTask, type ReviewTask } from '../../api/documentControl'
+import {
+  getControlInbox, markControlReminderRead, type ControlInbox, type ReceiptTask, type ReviewTask,
+} from '../../api/documentControl'
 import { timeLabel } from '../knowledge/knowledgeUi'
 import ControlVersion from './ControlVersion.vue'
 
-const inbox = ref<ControlInbox>({ reviews: [], receipts: [] })
+const inbox = ref<ControlInbox>({ reviews: [], receipts: [], reminders: [] })
 const unread = computed(() => inbox.value.receipts.filter(item => !item.acknowledged_at).length)
 const receipts = computed(() => [...inbox.value.receipts].sort((first, second) =>
   Number(!!first.acknowledged_at) - Number(!!second.acknowledged_at)))
-const section = ref<'reviews' | 'receipts'>('reviews')
+const section = ref<'reviews' | 'receipts' | 'reminders'>('reviews')
 const review = ref<ReviewTask>()
 const receipt = ref<ReceiptTask>()
 const loading = ref(false)
@@ -24,12 +26,25 @@ async function load(): Promise<void> {
     const flow = await getControlInbox()
     if (!alive) return
     inbox.value = flow
-    if (!loaded && !flow.reviews.length && flow.receipts.length) section.value = 'receipts'
+    if (!loaded && !flow.reviews.length) {
+      if (flow.receipts.length) section.value = 'receipts'
+      else if (flow.reminders.length) section.value = 'reminders'
+    }
     loaded = true
   } catch (value) {
     if (alive) error.value = value instanceof Error ? value.message : '无法读取我的待办'
   } finally {
     loading.value = false
+  }
+}
+
+async function openReminder(item: ControlInbox['reminders'][number]): Promise<void> {
+  try {
+    await markControlReminderRead(item.id)
+    review.value = { ...item }
+    await load()
+  } catch (value) {
+    error.value = value instanceof Error ? value.message : '无法打开催办对应的审批'
   }
 }
 
@@ -73,6 +88,13 @@ onBeforeUnmount(() => { alive = false })
         @click="section = 'reviews'"
       >
         待我审批 <span>{{ inbox.reviews.length }}</span>
+      </button>
+      <button
+        type="button"
+        :aria-pressed="section === 'reminders'"
+        @click="section = 'reminders'"
+      >
+        审批催办 <span>{{ inbox.reminders.length }}</span>
       </button>
       <button
         type="button"
@@ -136,7 +158,7 @@ onBeforeUnmount(() => { alive = false })
     </ul>
   </section>
   <section
-    v-else
+    v-else-if="section === 'receipts'"
     class="document-control__panel"
     aria-label="我的收文"
   >
@@ -163,6 +185,39 @@ onBeforeUnmount(() => { alive = false })
           @click="receipt = task"
         >
           {{ task.acknowledged_at ? '查看收文' : '查看并签收' }}
+        </button>
+      </li>
+    </ul>
+  </section>
+
+  <section
+    v-else
+    class="document-control__panel"
+    aria-label="审批催办"
+  >
+    <p
+      v-if="!inbox.reminders.length"
+      class="document-control__empty"
+    >
+      当前没有未读的审批催办。
+    </p>
+    <ul
+      v-else
+      class="document-control__inbox-list"
+    >
+      <li
+        v-for="item in inbox.reminders"
+        :key="item.id"
+      >
+        <div>
+          <strong>{{ item.name }}</strong>
+          <p>V{{ item.version_number }} · {{ item.sender_name }}：{{ item.reason }} · {{ timeLabel(item.created_at) }}</p>
+        </div>
+        <button
+          type="button"
+          @click="openReminder(item)"
+        >
+          查看审批
         </button>
       </li>
     </ul>

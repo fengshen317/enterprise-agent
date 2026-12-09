@@ -2,13 +2,13 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { expect, it, vi } from 'vitest'
-import { createKnowledgeBase, type KnowledgeBase } from '../../api/knowledge'
+import { createKnowledgeBase, getKnowledgeEmbeddingOptions, type KnowledgeBase } from '../../api/knowledge'
 import { loadPermissionSubjects } from '../../api/knowledgePermissions'
 import { useAuthStore } from '../../stores/auth'
 import CreateLibraryDialog from './CreateLibraryDialog.vue'
 
 vi.mock('../../api/knowledge', async original => ({
-  ...await original<typeof import('../../api/knowledge')>(), createKnowledgeBase: vi.fn(),
+  ...await original<typeof import('../../api/knowledge')>(), createKnowledgeBase: vi.fn(), getKnowledgeEmbeddingOptions: vi.fn(),
 }))
 vi.mock('../../api/knowledgePermissions', async original => ({
   ...await original<typeof import('../../api/knowledgePermissions')>(), loadPermissionSubjects: vi.fn(),
@@ -18,6 +18,10 @@ it.each([false, true])('按最终选择的归属提交类型和授权（手填 %
   vi.mocked(loadPermissionSubjects).mockResolvedValue({ users: [], groups: [
     { id: 'group-a', name: '产线组', kind: 'project', member_ids: [] },
   ] })
+  vi.mocked(getKnowledgeEmbeddingOptions).mockResolvedValue({
+    profiles: [{ model: 'embed-model', revision: 'v2', dimensions: 1024, is_default: true }],
+    default_model: 'embed-model', default_revision: 'v2',
+  })
   vi.mocked(createKnowledgeBase).mockResolvedValue({ id: 'new-library' } as KnowledgeBase)
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/', component: CreateLibraryDialog },
@@ -45,6 +49,8 @@ it.each([false, true])('按最终选择的归属提交类型和授权（手填 %
     expect(createKnowledgeBase).toHaveBeenCalledWith(expect.objectContaining({
       name: '装配记录', control_owner: manual ? '一车间' : '产线组',
       control_kind: manual ? 'department' : 'project', control_group_id: manual ? undefined : 'group-a',
+      control_publish_mode: 'approval',
+      embedding_model: 'embed-model', embedding_revision: 'v2',
       permissions: { visibility: 'restricted', revision: 0,
         grants: [
           { subject_type: 'user', subject_id: 'creator', roles: ['contributor'] },

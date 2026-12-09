@@ -22,6 +22,10 @@ export interface ControlledRevision {
   ineligible_reviewer_ids?: string[]
   can_submit?: boolean
   can_reassign?: boolean
+  state_version?: number | null
+  scheduled_release_at?: string | null
+  scheduled_release_status?: 'queued' | 'processing' | 'released' | 'failed' | 'cancelled' | null
+  scheduled_release_error?: string | null
   document_id: string
   status: RevisionStatus
   reviewer_id: string | null
@@ -30,6 +34,11 @@ export interface ControlledRevision {
   expected_current_id: string | null
   submitted_at?: string | null
   decided_at?: string | null
+  approval_round?: number | null
+  current_node_index?: number | null
+  current_node_name?: string | null
+  current_assignees?: ControlMember[]
+  approval_nodes?: ApprovalNodeProgress[]
 }
 
 export interface ControlMember {
@@ -37,11 +46,56 @@ export interface ControlMember {
   display_name: string
 }
 
+export interface ApprovalNodeSettings {
+  name: string
+  decision_mode: 'all' | 'any'
+  reviewer_ids: string[]
+  due_hours: number | null
+}
+
+export interface ApprovalNodeProgress {
+  index: number
+  name: string
+  decision_mode: 'all' | 'any'
+  status: 'completed' | 'current' | 'future' | 'returned' | 'needs_reassignment'
+  entered_at: string | null
+  due_at: string | null
+  tasks: {
+    task_id: string | null
+    user_id: string
+    display_name: string
+    eligible: boolean
+    status: 'pending' | 'approved' | 'returned' | 'closed'
+    comment: string | null
+    assigned_at: string | null
+    due_at: string | null
+    decided_at: string | null
+  }[]
+}
+
+export interface DocumentControlSettings {
+  publish_mode: 'direct' | 'approval'
+  nodes: ApprovalNodeSettings[]
+  release_mode: 'manual' | 'after_approval'
+  allow_scheduled_release: boolean
+  require_publisher_distinct: boolean
+  require_acknowledgment: boolean
+  auto_release_actor_id?: string | null
+  auto_release_recipient_ids?: string[]
+}
+
 export interface ControlIssue {
   id: string
   document_id: string
   released_at?: string
-  recipients: (ControlMember & { acknowledged_at: string | null })[]
+  batch_number: number
+  batch_reason: string | null
+  recipients: (ControlMember & {
+    acknowledged_at: string | null
+    waived_at: string | null
+    waiver_reason: string | null
+    waived_by_name: string | null
+  })[]
 }
 
 export interface LibraryWorkflow {
@@ -49,6 +103,8 @@ export interface LibraryWorkflow {
   revisions: ControlledRevision[]
   members: ControlMember[]
   issues: ControlIssue[]
+  settings?: DocumentControlSettings | null
+  settings_version: number
 }
 
 export interface ControlEvent {
@@ -114,6 +170,15 @@ export interface ReceiptTask extends InboxDocument {
 export interface ControlInbox {
   reviews: ReviewTask[]
   receipts: ReceiptTask[]
+  reminders: ControlReminder[]
+}
+
+export interface ControlReminder extends ReviewTask {
+  id: string
+  task_id: string
+  sender_name: string
+  reason: string
+  created_at: string
 }
 
 export interface ControlledAnswer {
@@ -152,13 +217,16 @@ function isRevision(value: unknown): value is ControlledRevision {
     && (value.decided_at === undefined || nullableText(value.decided_at))
     && (value.ineligible_reviewer_ids === undefined || (Array.isArray(value.ineligible_reviewer_ids)
       && value.ineligible_reviewer_ids.every(id => typeof id === 'string')))
+    && (value.approval_nodes === undefined || Array.isArray(value.approval_nodes))
 }
 
 function isIssue(value: unknown): value is ControlIssue {
   return record(value) && typeof value.id === 'string' && typeof value.document_id === 'string'
     && (value.released_at === undefined || typeof value.released_at === 'string')
+    && typeof value.batch_number === 'number' && nullableText(value.batch_reason)
     && Array.isArray(value.recipients) && value.recipients.every((entry: unknown) =>
-      record(entry) && nullableText(entry.acknowledged_at) && isMember(entry))
+      record(entry) && nullableText(entry.acknowledged_at) && nullableText(entry.waived_at)
+      && nullableText(entry.waiver_reason) && nullableText(entry.waived_by_name) && isMember(entry))
 }
 
 function isInboxDocument(value: Record<string, unknown>): boolean {
@@ -175,17 +243,56 @@ export async function getLibraryWorkflow(id: string): Promise<LibraryWorkflow> {
   if (!record(body) || !Array.isArray(body.revisions) || !body.revisions.every(isRevision)
     || !Array.isArray(body.members) || !body.members.every(isMember)
     || !Array.isArray(body.issues) || !body.issues.every(isIssue)
+    || typeof body.settings_version !== 'number'
     || (body.reviewers != null && (!Array.isArray(body.reviewers) || !body.reviewers.every(isMember)))) return invalid()
-  return { revisions: body.revisions, members: body.members, issues: body.issues, reviewers: body.reviewers as ControlMember[] | undefined }
+  const settings = body.settings == null ? body.settings as null | undefined : parseDocumentControlSettings(body.settings)
+  return {
+    revisions: body.revisions, members: body.members, issues: body.issues,
+    reviewers: body.reviewers as ControlMember[] | undefined, settings,
+    settings_version: body.settings_version,
+  }
+}
+
+function parseDocumentControlSettings(value: unknown): DocumentControlSettings {
+  if (!record(value)) return invalid()
+  const recipientIds = value.auto_release_recipient_ids
+  const recipientsValid = recipientIds == null
+    || (Array.isArray(recipientIds) && recipientIds.every(id => typeof id === 'string'))
+  if ((value.publish_mode !== 'direct' && value.publish_mode !== 'approval')
+    || !Array.isArray(value.nodes) || !['manual', 'after_approval'].includes(String(value.release_mode))
+    || typeof value.allow_scheduled_release !== 'boolean'
+    || typeof value.require_publisher_distinct !== 'boolean' || typeof value.require_acknowledgment !== 'boolean'
+    || (value.auto_release_actor_id != null && typeof value.auto_release_actor_id !== 'string')
+    || !recipientsValid) {
+    return invalid()
+  }
+  const nodes = value.nodes.map((item: unknown) => {
+    if (!record(item) || typeof item.name !== 'string' || (item.decision_mode !== 'all' && item.decision_mode !== 'any')
+      || !Array.isArray(item.reviewer_ids) || !item.reviewer_ids.every(id => typeof id === 'string')
+      || (item.due_hours !== null && typeof item.due_hours !== 'number')) return invalid()
+    return item as unknown as ApprovalNodeSettings
+  })
+  return { ...value, nodes } as DocumentControlSettings
 }
 
 export async function getControlInbox(): Promise<ControlInbox> {
   const body = await requestJson(`${basePath}/inbox`)
-  if (!record(body) || !Array.isArray(body.reviews) || !Array.isArray(body.receipts)
+  if (!record(body) || !Array.isArray(body.reviews) || !Array.isArray(body.receipts) || !Array.isArray(body.reminders)
     || !body.reviews.every((entry: unknown) => record(entry) && isInboxDocument(entry) && nullableText(entry.expected_current_id))
     || !body.receipts.every((entry: unknown) => record(entry) && isInboxDocument(entry)
-      && typeof entry.issue_id === 'string' && nullableText(entry.acknowledged_at))) return invalid()
-  return { reviews: body.reviews, receipts: body.receipts }
+      && typeof entry.issue_id === 'string' && nullableText(entry.acknowledged_at))
+    || !body.reminders.every((entry: unknown) => record(entry) && isInboxDocument(entry)
+      && typeof entry.id === 'string' && typeof entry.task_id === 'string' && typeof entry.sender_name === 'string'
+      && typeof entry.reason === 'string' && typeof entry.created_at === 'string')) return invalid()
+  return { reviews: body.reviews, receipts: body.receipts, reminders: body.reminders }
+}
+
+export function markControlReminderRead(id: string): Promise<void> {
+  return write(`/reminders/${encodeURIComponent(id)}/read`, {})
+}
+
+export function sendControlReminder(documentId: string, taskId: string, reason: string): Promise<void> {
+  return write(`/documents/${encodeURIComponent(documentId)}/reminders`, { task_id: taskId, reason })
 }
 
 export async function askControlledLibrary(id: string, question: string): Promise<ControlledAnswer> {
@@ -205,17 +312,52 @@ async function write(path: string, body: object): Promise<void> {
 }
 
 export function submitControlledVersion(id: string, reviewerId: string): Promise<void> {
-  return write(`/documents/${encodeURIComponent(id)}/submit`, { reviewer_id: reviewerId })
+  return write(`/documents/${encodeURIComponent(id)}/submit`, { reviewer_id: reviewerId || null })
 }
 
-export function decideControlledVersion(id: string, decision: 'approve' | 'return', comment: string): Promise<void> {
-  return write(`/documents/${encodeURIComponent(id)}/decide`, { decision, comment })
+export async function saveLibraryControlSettings(
+  id: string, settings: DocumentControlSettings, expectedConfigVersion: number,
+): Promise<DocumentControlSettings> {
+  const value = await requestJson(`${basePath}/libraries/${encodeURIComponent(id)}/settings`, {
+    method: 'PUT', body: JSON.stringify({ ...settings, expected_config_version: expectedConfigVersion }),
+  })
+  return parseDocumentControlSettings(value)
 }
 
-export function releaseControlledVersion(id: string, recipientIds: string[]): Promise<void> {
-  return write(`/documents/${encodeURIComponent(id)}/release`, { recipient_ids: recipientIds })
+export function decideControlledVersion(
+  id: string, decision: 'approve' | 'return', comment: string, expectedStateVersion?: number | null,
+): Promise<void> {
+  return write(`/documents/${encodeURIComponent(id)}/decide`, {
+    decision, comment, expected_state_version: expectedStateVersion ?? null,
+  })
+}
+
+export function reassignControlTask(
+  documentId: string,
+  taskId: string,
+  assigneeId: string,
+  reason: string,
+  expectedStateVersion: number,
+): Promise<void> {
+  return write(`/documents/${encodeURIComponent(documentId)}/tasks/${encodeURIComponent(taskId)}/reassign`, {
+    assignee_id: assigneeId, reason, expected_state_version: expectedStateVersion,
+  })
+}
+
+export function releaseControlledVersion(id: string, recipientIds: string[], scheduledAt?: string | null): Promise<void> {
+  return write(`/documents/${encodeURIComponent(id)}/release`, {
+    recipient_ids: recipientIds, scheduled_at: scheduledAt ?? null,
+  })
 }
 
 export function acknowledgeControlIssue(id: string): Promise<void> {
   return write(`/issues/${encodeURIComponent(id)}/acknowledge`, {})
+}
+
+export function resendControlledVersion(id: string, recipientIds: string[], reason: string): Promise<void> {
+  return write(`/documents/${encodeURIComponent(id)}/resend`, { recipient_ids: recipientIds, reason })
+}
+
+export function waiveControlReceipt(issueId: string, userId: string, reason: string): Promise<void> {
+  return write(`/issues/${encodeURIComponent(issueId)}/waive`, { user_id: userId, reason })
 }

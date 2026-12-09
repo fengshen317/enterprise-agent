@@ -6,12 +6,14 @@ import KnowledgeModelSettingsView from './KnowledgeModelSettingsView.vue'
 vi.mock('../../api/knowledgeModel')
 
 const deployedProfile: api.NativeEmbeddingProfile = {
+  id: 'deployment-profile',
   url: 'http://embedding:8000/v1', model: 'bge-small-zh-v1.5', revision: '2', dimensions: 512,
-  source: 'deployment', has_key: true,
+  source: 'deployment', has_key: true, available_to_members: true, reference_count: 1,
 }
 const savedProfile: api.NativeEmbeddingProfile = {
+  id: 'saved-profile',
   url: 'https://embedding.example.com/v1', model: 'bge-m3', revision: '1', dimensions: 1024,
-  source: 'saved', has_key: true,
+  source: 'saved', has_key: true, available_to_members: true, reference_count: 0,
 }
 
 function mockNativeDeployment(): void {
@@ -60,12 +62,12 @@ describe('知识库模型设置', () => {
     })
     const view = mount(KnowledgeModelSettingsView, { global: { stubs: ['RouterLink'] } })
     await flushPromises()
-    await view.get('input[type=password]').setValue('fixture-key')
-    await view.get('form').trigger('submit')
+    await view.get('.knowledge-model__layout:not(.knowledge-model__native) input[type=password]').setValue('fixture-key')
+    await view.get('.knowledge-model__layout:not(.knowledge-model__native) form').trigger('submit')
     await flushPromises()
     expect(api.saveEmbedding).toHaveBeenCalledWith({ preset: 'siliconflow_bge_m3', api_key: 'fixture-key' })
     expect(view.text()).toContain('已启用')
-    expect((view.get('input[type=password]').element as HTMLInputElement).value).toBe('')
+    expect((view.get('.knowledge-model__layout:not(.knowledge-model__native) input[type=password]').element as HTMLInputElement).value).toBe('')
   })
 
   it('部署固定模型时隐藏更换表单', async () => {
@@ -75,7 +77,7 @@ describe('知识库模型设置', () => {
     const view = mount(KnowledgeModelSettingsView, { global: { stubs: ['RouterLink'] } })
     await flushPromises()
     expect(view.text()).toContain('fixed-model')
-    expect(view.find('form').exists()).toBe(false)
+    expect(view.find('.knowledge-model__layout:not(.knowledge-model__native) form').exists()).toBe(false)
   })
 
   it('纯原生部署显示当前向量配置并停止查询旧模型', async () => {

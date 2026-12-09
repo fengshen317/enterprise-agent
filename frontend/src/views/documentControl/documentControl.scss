@@ -151,10 +151,19 @@
   &__folder-list button { border: 0; background: transparent; cursor: pointer; }
   &__folder-form { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 11px; }
   &__folder-form input { flex: 1 1 130px; }
+  &__check-setting { display: inline-flex; align-items: center; gap: 8px; flex-basis: 100%; color: $ink; }
+  &__check-setting input { flex: 0 0 auto; }
   &__folder-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 12px; }
   &__folder-heading span, &__settings small { display: block; color: $muted; font-size: 12px; }
   &__settings { padding: 18px; margin-bottom: 16px; }
   &__settings h2 { margin-top: 0; }
+  &__approval-settings { display: grid; gap: 16px; max-width: 780px; }
+  &__approval-settings fieldset, &__approval-node { display: grid; gap: 10px; padding: 14px; border: 1px solid $line; border-radius: $control-radius; }
+  &__approval-settings fieldset label { display: flex; align-items: center; gap: 8px; }
+  &__approval-nodes { display: grid; gap: 12px; }
+  &__approval-node h3 { margin: 0; font-size: 14px; }
+  &__approval-node label { display: grid; gap: 5px; }
+  &__approval-node select[multiple] { min-height: 92px; }
   &__settings .document-control__receipt-list li { padding-inline: 0; }
   &__move { display: grid; gap: 3px; color: $muted; font-size: 12px; }
   &__actions { justify-content: flex-end; }
@@ -225,6 +234,16 @@
   &__review-target > span { flex-shrink: 0; }
   &__members { margin: 0; padding: 10px; min-width: 0; border: 1px solid $line; border-radius: $control-radius; }
   &__members legend { padding-inline: 4px; color: $green; font-weight: 650; }
+  &__scheduled-release { display: grid; gap: 6px; max-width: 360px; font-size: 13px; font-weight: 650; }
+  &__scheduled-release small { color: $log-error; font-weight: 400; overflow-wrap: anywhere; }
+  &__reassignment { display: grid; gap: 8px; margin-top: 10px; padding: 10px; border: 1px solid $line; border-radius: $control-radius; background: $paper; }
+  &__reassignment label { display: grid; gap: 5px; font-size: 13px; font-weight: 650; }
+  &__receipt-batches { display: grid; gap: 10px; margin-top: 12px; padding: 12px; border: 1px solid $line; border-radius: $control-radius; background: $paper; }
+  &__receipt-batches h3 { margin: 0; }
+  &__receipt-batches article { padding: 10px; border: 1px solid $line; border-radius: $control-radius; background: #fff; }
+  &__receipt-batches article > strong, &__receipt-batches article > small { display: block; }
+  &__receipt-batches ul { display: grid; gap: 7px; margin: 8px 0 0; padding-left: 20px; }
+  &__receipt-batches li small { display: block; color: $muted; }
   &__member-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 7px 14px; margin-top: 9px; max-height: 12rem; overflow: auto; }
   &__member-grid label { display: flex; align-items: center; gap: 6px; min-height: 28px; overflow-wrap: anywhere; }
   &__member-grid input { accent-color: $green; }

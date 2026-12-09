@@ -61,6 +61,7 @@ class ModelProfileView(ModelProfileFields):
     active: bool
     has_api_key: bool
     available_to_members: bool = False
+    reference_count: int = 0
 
 
 class ModelAvailability(BaseModel):

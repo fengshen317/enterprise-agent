@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import {
-  acknowledgeControlIssue, canSubmitControlRevision, decideControlledVersion, releaseControlledVersion, revisionLabels, submitControlledVersion,
-  type LibraryWorkflow, type ReceiptTask, type ReviewTask, type RevisionStatus,
+  acknowledgeControlIssue, canSubmitControlRevision, decideControlledVersion, reassignControlTask, releaseControlledVersion, resendControlledVersion, sendControlReminder, waiveControlReceipt, revisionLabels, submitControlledVersion,
+  type ApprovalNodeProgress, type LibraryWorkflow, type ReceiptTask, type ReviewTask, type RevisionStatus,
 } from '../../api/documentControl'
 import {
   getDocumentPreviewPageCount, getDocumentVersionDiff, getKnowledgeDocument, listDocumentVersions, parseKnowledgeDocument,
@@ -39,34 +39,72 @@ const versions = ref<KnowledgeDocument[]>([])
 const selected = ref<KnowledgeDocument>()
 const current = computed(() => versions.value.find(item => item.is_current))
 const revision = computed(() => props.workflow?.revisions.find(item => item.document_id === selected.value?.id))
+const reminderReason = ref('请尽快处理该审批')
 const issue = computed(() => props.workflow?.issues.find(item => item.document_id === selected.value?.id))
+const issues = computed(() => props.workflow?.issues.filter(item => item.document_id === selected.value?.id) ?? [])
 const activeStatus = computed<RevisionStatus>(() => {
   if (props.review) return 'review'
   return revision.value?.status ?? (selected.value?.is_current ? 'released' : 'superseded')
 })
 const processSteps = computed(() => {
   const status = activeStatus.value
-  const recipients = issue.value?.recipients ?? []
+  const recipients = issues.value.flatMap(item => item.recipients)
   const receiptNeeded = recipients.length > 0
-  const receiptDone = receiptNeeded && recipients.every(item => item.acknowledged_at)
+  const receiptDone = receiptNeeded && recipients.every(item => item.acknowledged_at || item.waived_at)
+  const nodes = revision.value?.approval_nodes ?? []
+  if (nodes.length) {
+    return [
+      { label: '原件已提交', done: status !== 'draft', current: status === 'draft' },
+      ...nodes.map(node => ({
+        label: node.name + (node.decision_mode === 'all' ? ' · 会签' : ' · 或签'),
+        done: node.status === 'completed',
+        current: ['current', 'returned', 'needs_reassignment'].includes(node.status),
+      })),
+      {
+        label: status === 'approved' && revision.value?.scheduled_release_status === 'queued'
+          ? '待生效 · ' + (revision.value.scheduled_release_at ? timeLabel(revision.value.scheduled_release_at) : '预约中')
+          : '待发布',
+        done: ['released', 'superseded'].includes(status), current: status === 'approved',
+      },
+      { label: '正式生效', done: ['released', 'superseded'].includes(status), current: false },
+      { label: '签收', done: receiptDone || !receiptNeeded, current: status === 'released' && receiptNeeded && !receiptDone },
+    ]
+  }
   return [
     { label: '草稿', done: status !== 'draft', current: status === 'draft' },
     { label: '审批', done: ['approved', 'released', 'superseded'].includes(status), current: status === 'review' || status === 'returned' },
-    { label: '待发布', done: ['released', 'superseded'].includes(status), current: status === 'approved' },
+    {
+      label: status === 'approved' && revision.value?.scheduled_release_status === 'queued'
+        ? '待生效 · ' + (revision.value.scheduled_release_at ? timeLabel(revision.value.scheduled_release_at) : '预约中')
+        : '待发布',
+      done: ['released', 'superseded'].includes(status), current: status === 'approved',
+    },
     { label: '正式生效', done: ['released', 'superseded'].includes(status), current: false },
     { label: '签收', done: receiptDone || !receiptNeeded, current: status === 'released' && receiptNeeded && !receiptDone },
   ]
 })
 const currentNode = computed(() => {
   if (activeStatus.value === 'draft') return '待送审'
-  if (activeStatus.value === 'review') return revision.value?.reviewer_name ? `待 ${revision.value.reviewer_name} 审批` : '审批中'
+  if (activeStatus.value === 'review') {
+    if (revision.value?.approval_nodes?.some(node => node.status === 'needs_reassignment')) {
+      return `${revision.value.current_node_name || '当前节点'} · 待改派审批人`
+    }
+    const assignees = revision.value?.current_assignees?.map(item => item.display_name).join('、')
+    const node = revision.value?.current_node_name
+    return node ? node + (assignees ? ' · 待 ' + assignees : '') : revision.value?.reviewer_name ? '待 ' + revision.value.reviewer_name + ' 审批' : '审批中'
+  }
   if (activeStatus.value === 'returned') return '已退回，等待修改后重新送审'
+  if (activeStatus.value === 'approved' && revision.value?.scheduled_release_status === 'queued') {
+    return `待生效 · ${revision.value.scheduled_release_at ? timeLabel(revision.value.scheduled_release_at) : '预约中'}`
+  }
+  if (activeStatus.value === 'approved' && revision.value?.scheduled_release_status === 'failed') return '预约生效失败，等待重新处理'
   if (activeStatus.value === 'approved') return '待发布'
-  if (activeStatus.value === 'released' && issue.value?.recipients.some(item => !item.acknowledged_at)) return '已生效，等待签收'
+  if (activeStatus.value === 'released' && issues.value.some(batch => batch.recipients.some(item => !item.acknowledged_at && !item.waived_at))) return '已生效，等待签收'
   if (activeStatus.value === 'released') return '已生效'
   return '历史版本'
 })
-const nodeSince = computed(() => activeStatus.value === 'review' ? revision.value?.submitted_at
+const nodeSince = computed(() => activeStatus.value === 'review'
+  ? revision.value?.approval_nodes?.find(node => node.status === 'current')?.entered_at ?? revision.value?.submitted_at
   : activeStatus.value === 'approved' || activeStatus.value === 'returned' ? revision.value?.decided_at
     : activeStatus.value === 'released' ? issue.value?.released_at : selected.value?.updated_at)
 
@@ -118,6 +156,11 @@ const parseNotice = ref('')
 const busy = ref(false)
 const retryDiff = ref(0)
 const comment = ref('')
+const reassignmentTarget = ref('')
+const reassignmentReason = ref('')
+const releaseAt = ref('')
+const resendReason = ref('')
+const waiverReason = ref('')
 const recipientIds = ref<string[]>([])
 const recipientSearch = ref('')
 const members = computed(() => props.workflow?.members ?? [])
@@ -126,7 +169,7 @@ const reviewers = computed(() => (props.workflow?.reviewers ?? members.value).fi
 const filteredMembers = computed(() => members.value.filter(item => item.display_name.toLowerCase().includes(recipientSearch.value.trim().toLowerCase())))
 const canSubmit = computed(() => (revision.value?.can_submit ?? props.canContribute ?? props.canManage)
   && selected.value?.original_available !== false
-  && canSubmitControlRevision(selected.value?.status, activeStatus.value, revision.value?.can_reassign))
+  && canSubmitControlRevision(selected.value?.status, activeStatus.value, false))
 const canCompare = computed(() => !!comparisonTarget.value && !!baseline.value && comparisonTarget.value.id !== baseline.value)
 const canReview = computed(() => props.review && selected.value?.id === props.review.document_id
   && selected.value.original_available !== false && ['ready', 'failed'].includes(selected.value.status))
@@ -189,6 +232,9 @@ function selectVersion(event: Event): void {
   parseNotice.value = ''
   recipientIds.value = []
   recipientSearch.value = ''
+  releaseAt.value = ''
+  resendReason.value = ''
+  waiverReason.value = ''
 }
 
 function clearSelectedChunk(): void {
@@ -282,7 +328,11 @@ async function perform(action: () => Promise<void>, notice: string): Promise<voi
 function submit(reviewerId: string): void {
   const doc = selected.value
   if (doc && canSubmit.value) {
-    void perform(() => submitControlledVersion(doc.id, reviewerId), revision.value?.can_reassign ? '已改派审批人。' : '已提交审批。')
+    const direct = props.workflow?.settings?.publish_mode === 'direct'
+    void perform(
+      () => submitControlledVersion(doc.id, reviewerId),
+      revision.value?.can_reassign ? '已改派审批人。' : direct ? '已提交待发布。' : '已提交审批。',
+    )
   }
 }
 
@@ -295,13 +345,44 @@ function decide(decision: 'approve' | 'return'): void {
     return
   }
   const message = decision === 'approve' ? '审批已通过，等待文控管理员发布。' : '已退回，请文控管理员处理。'
-  void perform(() => decideControlledVersion(task.document_id, decision, note), message)
+  void perform(() => decideControlledVersion(
+    task.document_id, decision, note, revision.value?.state_version,
+  ), message)
+}
+
+function reassign(task: ApprovalNodeProgress['tasks'][number]): void {
+  const current = revision.value
+  if (!current?.state_version || !task.task_id || !reassignmentTarget.value || !reassignmentReason.value.trim()) {
+    actionError.value = '请选择新审批人并填写改派原因。'
+    return
+  }
+  void perform(() => reassignControlTask(
+    current.document_id, task.task_id!, reassignmentTarget.value, reassignmentReason.value.trim(), current.state_version!,
+  ), '审批人已改派，原因和原任务已留档。')
+}
+
+function remind(task: ApprovalNodeProgress['tasks'][number]): void {
+  const doc = selected.value
+  if (!doc || !task.task_id || !reminderReason.value.trim()) {
+    actionError.value = '请填写催办内容。'
+    return
+  }
+  void perform(
+    () => sendControlReminder(doc.id, task.task_id!, reminderReason.value.trim()),
+    `已催办 ${task.display_name}；同一待办两小时内不能重复催办。`,
+  )
 }
 
 function release(): void {
   const doc = selected.value
-  if (doc && canPublish.value && activeStatus.value === 'approved' && recipientIds.value.length) {
-    void perform(() => releaseControlledVersion(doc.id, recipientIds.value), '已发布为现行版，并向所选成员发放。')
+  const acknowledgmentRequired = props.workflow?.settings?.require_acknowledgment === true
+  if (doc && canPublish.value && activeStatus.value === 'approved'
+    && (recipientIds.value.length || !acknowledgmentRequired)) {
+    const scheduledAt = releaseAt.value ? new Date(releaseAt.value).toISOString() : null
+    const success = scheduledAt
+      ? `已预约于 ${timeLabel(scheduledAt)} 生效，系统会在到期后复核并执行。`
+      : recipientIds.value.length ? '已发布为现行版，并向所选成员发放。' : '版本已发布为现行版。'
+    void perform(() => releaseControlledVersion(doc.id, recipientIds.value, scheduledAt), success)
   }
 }
 
@@ -310,6 +391,31 @@ function acknowledge(): void {
   if (receipt && !receipt.acknowledged_at && selected.value?.id === receipt.document_id) {
     void perform(() => acknowledgeControlIssue(receipt.issue_id), '已签收此版本。')
   }
+}
+
+function resend(): void {
+  const doc = selected.value
+  const previouslyIssued = new Set(issues.value.flatMap(batch => batch.recipients.map(person => person.user_id)))
+  const freshRecipients = recipientIds.value.filter(id => !previouslyIssued.has(id))
+  if (!doc || !canPublish.value || !freshRecipients.length || !resendReason.value.trim()) {
+    actionError.value = '请选择未收到此版本的成员，并填写补发原因。'
+    return
+  }
+  void perform(
+    () => resendControlledVersion(doc.id, freshRecipients, resendReason.value.trim()),
+    '补发批次已建立，原有签收记录保持不变。',
+  )
+}
+
+function waive(issueId: string, userId: string): void {
+  if (!waiverReason.value.trim()) {
+    actionError.value = '请填写免签原因。'
+    return
+  }
+  void perform(
+    () => waiveControlReceipt(issueId, userId, waiverReason.value.trim()),
+    '已记录免签原因，此记录不会计入实际签收。',
+  )
 }
 
 function updateDocument(document: KnowledgeDocument): void {
@@ -489,6 +595,167 @@ onBeforeUnmount(() => { alive = false })
             {{ step.label }}
           </li>
         </ol>
+        <div
+          v-if="revision?.approval_nodes?.length"
+          class="document-control__flow-details"
+        >
+          <article
+            v-for="node in revision.approval_nodes"
+            :key="node.index"
+            :data-state="node.status"
+          >
+            <strong>节点 {{ node.index + 1 }} · {{ node.name }}</strong>
+            <span>{{ node.status === 'completed' ? '已完成' : node.status === 'current' ? '当前处理' : node.status === 'returned' ? '已退回' : node.status === 'needs_reassignment' ? '待改派' : '尚未开始' }}</span>
+            <small v-if="node.entered_at">进入 {{ timeLabel(node.entered_at) }}<template v-if="node.due_at"> · 截止 {{ timeLabel(node.due_at) }}</template></small>
+            <small v-else>等待前序节点通过</small>
+            <ul>
+              <li
+                v-for="task in node.tasks"
+                :key="task.user_id"
+              >
+                {{ task.display_name }} · {{ task.status === 'approved' ? '已同意' : task.status === 'returned' ? '已退回' : task.status === 'closed' ? '无需处理' : '待处理' }}
+                <small v-if="task.comment">{{ task.comment }}</small>
+                <button
+                  v-if="canManage && node.status === 'current' && task.status === 'pending' && task.task_id"
+                  type="button"
+                  :disabled="busy || !reminderReason.trim()"
+                  @click="remind(task)"
+                >
+                  催办
+                </button>
+              </li>
+            </ul>
+            <label
+              v-if="canManage && node.status === 'current'"
+              class="document-control__reminder-reason"
+            >
+              催办内容
+              <input
+                v-model.trim="reminderReason"
+                maxlength="500"
+                :disabled="busy"
+              />
+            </label>
+            <div
+              v-if="canManage && node.status === 'needs_reassignment'"
+              class="document-control__reassignment"
+            >
+              <label>
+                新审批人
+                <select
+                  v-model="reassignmentTarget"
+                  :disabled="busy"
+                >
+                  <option value="">选择有效审批成员</option>
+                  <option
+                    v-for="member in reviewers"
+                    :key="member.user_id"
+                    :value="member.user_id"
+                  >
+                    {{ member.display_name }}
+                  </option>
+                </select>
+              </label>
+              <label>
+                改派原因
+                <input
+                  v-model.trim="reassignmentReason"
+                  maxlength="1000"
+                  :disabled="busy"
+                  placeholder="例如：原审批人已调离该部门"
+                />
+              </label>
+              <button
+                v-for="task in node.tasks.filter(item => item.status === 'pending' && item.task_id && !item.eligible)"
+                :key="task.task_id ?? task.user_id"
+                type="button"
+                class="document-control__primary"
+                :disabled="busy || !reassignmentTarget || !reassignmentReason.trim()"
+                @click="reassign(task)"
+              >
+                改派 {{ task.display_name }}
+              </button>
+            </div>
+          </article>
+        </div>
+        <section
+          v-if="issues.length"
+          class="document-control__receipt-batches"
+          aria-label="发布和签收批次"
+        >
+          <h3>发布与签收批次</h3>
+          <article
+            v-for="batch in issues"
+            :key="batch.id"
+          >
+            <strong>第 {{ batch.batch_number }} 批 · {{ batch.batch_reason || '首次发布' }}</strong>
+            <small>{{ batch.released_at ? timeLabel(batch.released_at) : '时间不可用' }}</small>
+            <ul>
+              <li
+                v-for="person in batch.recipients"
+                :key="person.user_id"
+              >
+                {{ person.display_name }} · {{ person.acknowledged_at ? '已签收' : person.waived_at ? '已免签' : '待签收' }}
+                <small v-if="person.waiver_reason">
+                  免签原因：{{ person.waiver_reason }}<template v-if="person.waived_by_name"> · 操作人：{{ person.waived_by_name }}</template>
+                </small>
+                <button
+                  v-if="canPublish && !person.acknowledged_at && !person.waived_at"
+                  type="button"
+                  :disabled="busy || !waiverReason.trim()"
+                  @click="waive(batch.id, person.user_id)"
+                >
+                  记录免签
+                </button>
+              </li>
+            </ul>
+          </article>
+          <template v-if="canPublish && selected?.is_current">
+            <label class="document-control__scheduled-release">
+              补发原因
+              <input
+                v-model.trim="resendReason"
+                maxlength="1000"
+                :disabled="busy"
+                placeholder="例如：新员工入职或原收件名单遗漏"
+              />
+            </label>
+            <div class="document-control__member-grid">
+              <label
+                v-for="member in members.filter(person => !issues.some(batch => batch.recipients.some(entry => entry.user_id === person.user_id)))"
+                :key="member.user_id"
+              >
+                <input
+                  v-model="recipientIds"
+                  type="checkbox"
+                  :value="member.user_id"
+                  :disabled="busy"
+                />
+                {{ member.display_name }}
+              </label>
+            </div>
+            <button
+              type="button"
+              class="document-control__primary"
+              :disabled="busy || !recipientIds.length || !resendReason.trim()"
+              @click="resend"
+            >
+              创建补发批次
+            </button>
+          </template>
+          <label
+            v-if="canPublish && issues.some(batch => batch.recipients.some(person => !person.acknowledged_at && !person.waived_at))"
+            class="document-control__scheduled-release"
+          >
+            免签原因
+            <input
+              v-model.trim="waiverReason"
+              maxlength="1000"
+              :disabled="busy"
+              placeholder="填写审批或业务原因"
+            />
+          </label>
+        </section>
         <p v-if="selected.status === 'failed'">
           解析失败不阻止查看原件和审批；发布后解析完成前，该版本暂不可用于问答。
         </p>
@@ -915,6 +1182,8 @@ v-for="(line, index) in content.lines"
         :members="reviewers"
         :busy="busy"
         :reassign="revision?.can_reassign"
+        :configured="!!workflow?.settings"
+        :publish-mode="workflow?.settings?.publish_mode"
         @submit="submit"
       />
       <form
@@ -923,7 +1192,10 @@ v-for="(line, index) in content.lines"
         @submit.prevent="release"
       >
         <fieldset class="document-control__members">
-          <legend>发放接收人</legend>
+          <legend>签收对象</legend>
+          <p class="document-control__muted">
+            发布后会收到此版本并可签收；名单不授予文件阅读权限。
+          </p>
           <input
             v-model="recipientSearch"
             type="search"
@@ -952,14 +1224,28 @@ v-for="(line, index) in content.lines"
             </p>
           </div>
         </fieldset>
+        <label
+          v-if="workflow?.settings?.allow_scheduled_release !== false"
+          class="document-control__scheduled-release"
+        >
+          预约生效时间（留空表示立即生效）
+          <input
+            v-model="releaseAt"
+            type="datetime-local"
+            :disabled="busy"
+          />
+          <small v-if="revision?.scheduled_release_status === 'failed'">
+            上次预约失败（{{ revision.scheduled_release_error || '执行条件发生变化' }}）。请检查现行基线和权限后重新安排。
+          </small>
+        </label>
         <div class="document-control__actions">
-          <span class="document-control__muted">已选 {{ recipientIds.length }} 人，发布后立即生效。</span>
+          <span class="document-control__muted">已选 {{ recipientIds.length }} 人，{{ releaseAt ? '按预约时间生效' : '立即生效' }}。签收{{ workflow?.settings?.require_acknowledgment ? '必需' : '按需' }}。</span>
           <button
             type="submit"
             class="document-control__primary"
-            :disabled="busy || !recipientIds.length"
+            :disabled="busy || (!recipientIds.length && workflow?.settings?.require_acknowledgment === true)"
           >
-            发布并发放
+            {{ releaseAt ? '预约发布' : recipientIds.length ? '发布并发放' : '直接发布' }}
           </button>
         </div>
       </form>
@@ -1007,6 +1293,20 @@ v-for="(line, index) in content.lines"
   li[data-state='done'] { color: $green; }
   li[data-state='current'] { color: $ink; font-weight: 700; }
   p { margin: 10px 0 0; }
+}
+
+.document-control__flow-details {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+
+  article { display: grid; grid-template-columns: 1fr auto; gap: 5px 12px; padding: 9px 10px; border: 1px solid $line; border-radius: 7px; }
+  article[data-state='current'] { border-color: $green; background: $selection; }
+  strong { color: $ink; font-size: 12px; }
+  span, small { color: $muted; font-size: 11px; }
+  article > small, ul { grid-column: 1 / -1; }
+  ul { display: flex; flex-wrap: wrap; gap: 5px 14px; padding: 0; margin: 0; list-style: none; }
+  li { display: grid; gap: 2px; color: $ink; font-size: 11px; }
 }
 
 @media (max-width: 900px) {

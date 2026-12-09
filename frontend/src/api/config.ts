@@ -42,6 +42,7 @@ export interface ModelProfile extends ModelProfileFields {
   active: boolean
   has_api_key: boolean
   available_to_members?: boolean
+  reference_count?: number
 }
 
 export interface ModelProviderPreset {
