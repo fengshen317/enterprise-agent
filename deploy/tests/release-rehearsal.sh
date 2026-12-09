@@ -89,7 +89,7 @@ document_control_snapshot() {
   # 0041 的旧数据快照只比较既有字段；后续迁移新增列的兼容默认值在升级后单独核验。
   sql "$1" <<'SQL'
 SELECT jsonb_build_object(
-  'libraries', (SELECT jsonb_agg(to_jsonb(b) - '{access_scope,permissions_revision,control_group_id,online_editing_enabled,retrieval_top_k,retrieval_threshold,native_chunk_characters,native_overlap_characters,document_control_config,vector_rebuild_status,native_visual_profile_id,answer_model_profile_id,reranker_model_profile_id}'::text[] ORDER BY b.id) FROM knowledge_bases b),
+  'libraries', (SELECT jsonb_agg(to_jsonb(b) - '{access_scope,permissions_revision,control_group_id,online_editing_enabled,retrieval_top_k,retrieval_threshold,native_chunk_characters,native_overlap_characters,native_visual_enabled,document_control_config,vector_rebuild_status,native_visual_profile_id,answer_model_profile_id,reranker_model_profile_id}'::text[] ORDER BY b.id) FROM knowledge_bases b),
   'versions', (SELECT jsonb_agg(to_jsonb(d) - '{edit_baseline_id,enforce_edit_baseline,editor_user_ids,folder_id,native_config_snapshot}'::text[] ORDER BY d.id) FROM knowledge_documents d),
   'grants', (SELECT jsonb_agg(g ORDER BY g.document_id, g.user_id) FROM knowledge_document_grants g),
   'reviews', (SELECT jsonb_agg(to_jsonb(r) - 'candidate_sha256' ORDER BY r.document_id) FROM document_control_revisions r),
@@ -125,7 +125,8 @@ SELECT
   AND (SELECT count(*) = 1 AND bool_and(access_scope = 'workspace' AND permissions_revision = 0
                                        AND NOT online_editing_enabled AND retrieval_top_k = 5
                                        AND retrieval_threshold = 0.2 AND native_chunk_characters = 512
-                                       AND native_overlap_characters = 64 AND document_control_config = '{}'
+                                       AND native_overlap_characters = 64 AND native_visual_enabled
+                                       AND document_control_config = '{}'
                                        AND vector_rebuild_status = 'idle' AND native_visual_profile_id IS NULL
                                        AND answer_model_profile_id IS NULL AND reranker_model_profile_id IS NULL)
       FROM knowledge_bases)
