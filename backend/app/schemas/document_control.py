@@ -65,6 +65,8 @@ class DocumentControlRevisionView(BaseModel):
     ineligible_reviewer_ids: list[UUID] = Field(default_factory=list)
     can_submit: bool = False
     can_reassign: bool = False
+    submitted_at: datetime | None = None
+    decided_at: datetime | None = None
 
 
 class DocumentControlIssueView(BaseModel):
@@ -72,6 +74,7 @@ class DocumentControlIssueView(BaseModel):
 
     id: UUID
     document_id: UUID
+    released_at: datetime
     recipients: list[DocumentControlRecipient]
 
 

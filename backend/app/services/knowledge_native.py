@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import ApplicationError
+from app.models.config import IntegrationConfig
 from app.models.knowledge import (
     KnowledgeBase,
     KnowledgeDocument,
@@ -24,6 +25,7 @@ from app.models.knowledge import (
 )
 from app.schemas.auth import ResourceScope
 from app.schemas.knowledge import KnowledgeChunk
+from app.schemas.knowledge_visual_profiles import VisualProfileDraft
 from app.services.embedding_profiles import EmbeddingProfiles
 from app.services.knowledge_migration import (
     READ_ONLY_MIGRATION_PHASES,
@@ -81,6 +83,7 @@ class KnowledgeBuild:
     shadow: bool = False
     max_chunk_characters: int = 512
     overlap_characters: int = 64
+    visual_service_url: str | None = None
 
 
 async def has_retirement_blockers(session: AsyncSession) -> bool:
@@ -331,6 +334,18 @@ class NativeKnowledge:
             if row is None:
                 return None
             doc, kb = row
+            visual_config = await session.get(IntegrationConfig, "knowledge-visual-profile")
+            visual_service_url = self.settings.knowledge_visual_service_url or None
+            visual_model, visual_revision = ("deployment", "legacy") if visual_service_url else (None, None)
+            if visual_config is not None:
+                try:
+                    visual_profile = VisualProfileDraft.model_validate_json(visual_config.value)
+                except ValueError as exc:
+                    raise ApplicationError(
+                        "KNOWLEDGE_VISUAL_PROFILE_INVALID", "视觉解析配置无效，请联系管理员", 503,
+                    ) from exc
+                visual_service_url = visual_profile.url if visual_profile.enabled else None
+                visual_model, visual_revision = visual_profile.model, visual_profile.revision
             if doc.index_attempt >= MAX_ATTEMPTS:
                 previous_run_id = doc.pending_run_id
                 doc.status = "failed"
@@ -364,11 +379,13 @@ class NativeKnowledge:
                 id=run_id, workspace_id=kb.workspace_id, kb_id=kb.id, document_id=doc.id,
                 attempt=doc.index_attempt, status="running", max_chunk_characters=kb.native_chunk_characters,
                 overlap_characters=kb.native_overlap_characters,
+                visual_service_url=visual_service_url, visual_model=visual_model, visual_revision=visual_revision,
             ))
             return KnowledgeBuild(
                 run_id, doc.id, kb.id, kb.workspace_id, doc.name, doc.object_key, doc.sha256,
                 kb.embedding_model, kb.embedding_revision, doc.index_attempt,
                 max_chunk_characters=kb.native_chunk_characters, overlap_characters=kb.native_overlap_characters,
+                visual_service_url=visual_service_url,
             )
 
     async def stage(self, document_id: UUID, object_key: str, digest: str) -> str:
@@ -420,7 +437,7 @@ class NativeKnowledge:
             tesseract_command=self.settings.knowledge_tesseract_command or None,
             pdftoppm_command=self.settings.knowledge_pdftoppm_command or None,
             ocr_language=self.settings.knowledge_ocr_language,
-            visual_service_url=self.settings.knowledge_visual_service_url or None,
+            visual_service_url=work.visual_service_url,
             max_chunk_characters=work.max_chunk_characters,
             long_span_overlap_characters=work.overlap_characters,
         )

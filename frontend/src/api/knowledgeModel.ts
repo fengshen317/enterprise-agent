@@ -2,6 +2,7 @@ import { ApiError, requestJson } from './client'
 
 const settingsPath = '/api/admin/knowledge-model'
 const nativeSettingsPath = '/api/admin/knowledge-embedding'
+const visualSettingsPath = '/api/admin/knowledge-visual'
 const modelSetupTimeout = 90_000
 
 export interface NativeEmbeddingSetup {
@@ -28,6 +29,36 @@ export interface NativeEmbeddingProbe {
   actual_dimensions: number | null
   latency_ms: number
   message: string
+}
+
+export interface KnowledgeVisualProfile {
+  url: string
+  model: string
+  revision: string
+  enabled: boolean
+}
+
+export interface KnowledgeVisualSettings {
+  profile: KnowledgeVisualProfile | null
+  source: 'deployment' | 'saved' | 'unset'
+}
+
+export interface KnowledgeVisualProbe {
+  ok: boolean
+  latency_ms: number
+  message: string
+}
+
+export async function getKnowledgeVisualSettings(): Promise<KnowledgeVisualSettings> {
+  return await requestJson(visualSettingsPath) as KnowledgeVisualSettings
+}
+
+export async function testKnowledgeVisualSettings(profile: KnowledgeVisualProfile): Promise<KnowledgeVisualProbe> {
+  return await requestJson(visualSettingsPath + '/test', { method: 'POST', body: JSON.stringify(profile) }) as KnowledgeVisualProbe
+}
+
+export async function saveKnowledgeVisualSettings(profile: KnowledgeVisualProfile): Promise<KnowledgeVisualSettings> {
+  return await requestJson(visualSettingsPath, { method: 'PUT', body: JSON.stringify(profile) }) as KnowledgeVisualSettings
 }
 
 function isNativeEmbeddingProfile(value: unknown): value is NativeEmbeddingProfile {

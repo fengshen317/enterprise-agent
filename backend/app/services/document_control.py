@@ -211,6 +211,8 @@ class DocumentControlService:
                     ineligible_reviewer_ids=sorted(excluded), can_submit=can_submit,
                     can_reassign=bool(can_submit and row and row.status == "review"
                                       and row.reviewer_id not in candidate_ids - excluded),
+                    submitted_at=row.submitted_at if row else None,
+                    decided_at=row.decided_at if row else None,
                 ))
             issue_map: dict[UUID, DocumentControlIssueView] = {}
             for issue, _, receipt, name in await session.execute(receipts.order_by(
@@ -218,7 +220,7 @@ class DocumentControlService:
             )):
                 if issue.id not in issue_map:
                     issue_map[issue.id] = DocumentControlIssueView(
-                        id=issue.id, document_id=issue.document_id, recipients=[],
+                        id=issue.id, document_id=issue.document_id, released_at=issue.released_at, recipients=[],
                     )
                 issue_map[issue.id].recipients.append(DocumentControlRecipient(
                     user_id=receipt.user_id, display_name=name, acknowledged_at=receipt.acknowledged_at,

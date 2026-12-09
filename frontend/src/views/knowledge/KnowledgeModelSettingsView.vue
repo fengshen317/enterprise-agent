@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
+import KnowledgeVisualProfilePanel from './KnowledgeVisualProfilePanel.vue'
 import {
   getEmbeddingStatus,
   getNativeEmbeddingSettings,
@@ -460,6 +461,7 @@ onMounted(() => {
         </div>
       </form>
     </section>
+    <KnowledgeVisualProfilePanel />
     <div
       v-if="legacyEnabled"
       class="knowledge-model__layout"

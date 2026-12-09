@@ -28,6 +28,8 @@ export interface ControlledRevision {
   reviewer_name: string | null
   comment: string | null
   expected_current_id: string | null
+  submitted_at?: string | null
+  decided_at?: string | null
 }
 
 export interface ControlMember {
@@ -38,6 +40,7 @@ export interface ControlMember {
 export interface ControlIssue {
   id: string
   document_id: string
+  released_at?: string
   recipients: (ControlMember & { acknowledged_at: string | null })[]
 }
 
@@ -145,12 +148,15 @@ function isRevision(value: unknown): value is ControlledRevision {
     && nullableText(value.reviewer_name) && nullableText(value.comment) && nullableText(value.expected_current_id)
     && (value.can_submit === undefined || typeof value.can_submit === 'boolean')
     && (value.can_reassign === undefined || typeof value.can_reassign === 'boolean')
+    && (value.submitted_at === undefined || nullableText(value.submitted_at))
+    && (value.decided_at === undefined || nullableText(value.decided_at))
     && (value.ineligible_reviewer_ids === undefined || (Array.isArray(value.ineligible_reviewer_ids)
       && value.ineligible_reviewer_ids.every(id => typeof id === 'string')))
 }
 
 function isIssue(value: unknown): value is ControlIssue {
   return record(value) && typeof value.id === 'string' && typeof value.document_id === 'string'
+    && (value.released_at === undefined || typeof value.released_at === 'string')
     && Array.isArray(value.recipients) && value.recipients.every((entry: unknown) =>
       record(entry) && nullableText(entry.acknowledged_at) && isMember(entry))
 }

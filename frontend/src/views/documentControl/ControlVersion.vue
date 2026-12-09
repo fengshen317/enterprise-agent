@@ -39,10 +39,44 @@ const versions = ref<KnowledgeDocument[]>([])
 const selected = ref<KnowledgeDocument>()
 const current = computed(() => versions.value.find(item => item.is_current))
 const revision = computed(() => props.workflow?.revisions.find(item => item.document_id === selected.value?.id))
+const issue = computed(() => props.workflow?.issues.find(item => item.document_id === selected.value?.id))
 const activeStatus = computed<RevisionStatus>(() => {
   if (props.review) return 'review'
   return revision.value?.status ?? (selected.value?.is_current ? 'released' : 'superseded')
 })
+const processSteps = computed(() => {
+  const status = activeStatus.value
+  const recipients = issue.value?.recipients ?? []
+  const receiptNeeded = recipients.length > 0
+  const receiptDone = receiptNeeded && recipients.every(item => item.acknowledged_at)
+  return [
+    { label: '草稿', done: status !== 'draft', current: status === 'draft' },
+    { label: '审批', done: ['approved', 'released', 'superseded'].includes(status), current: status === 'review' || status === 'returned' },
+    { label: '待发布', done: ['released', 'superseded'].includes(status), current: status === 'approved' },
+    { label: '正式生效', done: ['released', 'superseded'].includes(status), current: false },
+    { label: '签收', done: receiptDone || !receiptNeeded, current: status === 'released' && receiptNeeded && !receiptDone },
+  ]
+})
+const currentNode = computed(() => {
+  if (activeStatus.value === 'draft') return '待送审'
+  if (activeStatus.value === 'review') return revision.value?.reviewer_name ? `待 ${revision.value.reviewer_name} 审批` : '审批中'
+  if (activeStatus.value === 'returned') return '已退回，等待修改后重新送审'
+  if (activeStatus.value === 'approved') return '待发布'
+  if (activeStatus.value === 'released' && issue.value?.recipients.some(item => !item.acknowledged_at)) return '已生效，等待签收'
+  if (activeStatus.value === 'released') return '已生效'
+  return '历史版本'
+})
+const nodeSince = computed(() => activeStatus.value === 'review' ? revision.value?.submitted_at
+  : activeStatus.value === 'approved' || activeStatus.value === 'returned' ? revision.value?.decided_at
+    : activeStatus.value === 'released' ? issue.value?.released_at : selected.value?.updated_at)
+
+function elapsedSince(value?: string | null): string {
+  if (!value) return '时间不可用'
+  const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(value)) / 1000))
+  if (seconds < 3600) return `已等待 ${Math.max(1, Math.floor(seconds / 60))} 分钟`
+  if (seconds < 86400) return `已等待 ${Math.floor(seconds / 3600)} 小时`
+  return `已等待 ${Math.floor(seconds / 86400)} 天`
+}
 const comparedAgainst = ref('')
 const comparedTarget = ref('')
 const comparisonTarget = computed(() => versions.value.find(item => item.id === comparedTarget.value) ?? selected.value)
@@ -437,6 +471,28 @@ onBeforeUnmount(() => { alive = false })
           </button>
         </div>
       </div>
+      <section
+        class="document-control__flow"
+        aria-label="文件发布流程"
+      >
+        <div class="document-control__flow-current">
+          <strong>当前节点：{{ currentNode }}</strong>
+          <span>{{ elapsedSince(nodeSince) }}</span>
+        </div>
+        <ol>
+          <li
+            v-for="step in processSteps"
+            :key="step.label"
+            :data-state="step.current ? 'current' : step.done ? 'done' : 'pending'"
+          >
+            <span>{{ step.done ? '✓' : step.current ? '●' : '○' }}</span>
+            {{ step.label }}
+          </li>
+        </ol>
+        <p v-if="selected.status === 'failed'">
+          解析失败不阻止查看原件和审批；发布后解析完成前，该版本暂不可用于问答。
+        </p>
+      </section>
       <p
         v-if="editorError"
         class="document-control__error"
@@ -935,6 +991,22 @@ v-for="(line, index) in content.lines"
   &--split :deep(.control-chunks) { min-width: 0; padding: 0; border: 0; }
   &--split :deep(.control-chunks__list) { max-height: min(54dvh, 690px); }
   &-switch { display: none; }
+}
+
+.document-control__flow {
+  margin: 12px 0 16px;
+  padding: 12px 14px;
+  border: 1px solid $line;
+  border-radius: 10px;
+  background: $surface;
+
+  &-current { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: $ink; }
+  &-current span, p { color: $muted; font-size: 12px; }
+  ol { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 0; margin: 12px 0 0; list-style: none; }
+  li { display: inline-flex; gap: 6px; align-items: center; color: $muted; font-size: 12px; }
+  li[data-state='done'] { color: $green; }
+  li[data-state='current'] { color: $ink; font-weight: 700; }
+  p { margin: 10px 0 0; }
 }
 
 @media (max-width: 900px) {

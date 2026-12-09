@@ -29,6 +29,7 @@ from app.api.initial_setup import router as initial_setup_router
 from app.api.knowledge import router as knowledge_router
 from app.api.knowledge_editing import router as knowledge_editing_router
 from app.api.knowledge_embeddings import router as knowledge_embeddings_router
+from app.api.knowledge_visual_profiles import router as knowledge_visual_profiles_router
 from app.api.materials import router as material_router
 from app.api.personal_models import router as personal_models_router
 from app.api.ragflow_admin import router as ragflow_admin_router
@@ -66,6 +67,7 @@ from app.services.initial_setup import InitialSetupService
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_editing import KnowledgeEditingService
 from app.services.knowledge_native import NativeKnowledge
+from app.services.knowledge_visual_profiles import KnowledgeVisualProfiles
 from app.services.ragflow import RagflowClient, RagflowClientProtocol
 from app.services.ragflow_models import RagflowModelService
 from app.services.schedule_runtime import ScheduleRuntime
@@ -129,6 +131,7 @@ def create_app(
             logger.warning("config_load_failed", extra={"reason": "DB 不可用或表未创建"})
         app.state.config_service = config_service
         app.state.embedding_profiles = EmbeddingProfiles(database.session_factory, config)
+        app.state.knowledge_visual_profiles = KnowledgeVisualProfiles(database.session_factory, config)
         ragflow_settings = config
         use_generated_key = (
             ragflow_client is None
@@ -341,6 +344,7 @@ def create_app(
     app.include_router(knowledge_router)
     app.include_router(knowledge_editing_router)
     app.include_router(knowledge_embeddings_router)
+    app.include_router(knowledge_visual_profiles_router)
     app.include_router(document_control_router)
     app.include_router(document_control_qa_router)
     app.include_router(ragflow_models_router)
