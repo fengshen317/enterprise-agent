@@ -86,15 +86,15 @@ check_message() {
 }
 
 document_control_snapshot() {
-  # 0041 的旧数据快照只比较既有字段；新增列的默认值在升级后单独核验。
+  # 0041 的旧数据快照只比较既有字段；后续迁移新增列的兼容默认值在升级后单独核验。
   sql "$1" <<'SQL'
 SELECT jsonb_build_object(
-  'libraries', (SELECT jsonb_agg(to_jsonb(b) - '{access_scope,permissions_revision,control_group_id,online_editing_enabled,retrieval_top_k,retrieval_threshold,native_chunk_characters,native_overlap_characters}'::text[] ORDER BY b.id) FROM knowledge_bases b),
-  'versions', (SELECT jsonb_agg(to_jsonb(d) - '{edit_baseline_id,enforce_edit_baseline,editor_user_ids,folder_id}'::text[] ORDER BY d.id) FROM knowledge_documents d),
+  'libraries', (SELECT jsonb_agg(to_jsonb(b) - '{access_scope,permissions_revision,control_group_id,online_editing_enabled,retrieval_top_k,retrieval_threshold,native_chunk_characters,native_overlap_characters,document_control_config,vector_rebuild_status,native_visual_profile_id,answer_model_profile_id,reranker_model_profile_id}'::text[] ORDER BY b.id) FROM knowledge_bases b),
+  'versions', (SELECT jsonb_agg(to_jsonb(d) - '{edit_baseline_id,enforce_edit_baseline,editor_user_ids,folder_id,native_config_snapshot}'::text[] ORDER BY d.id) FROM knowledge_documents d),
   'grants', (SELECT jsonb_agg(g ORDER BY g.document_id, g.user_id) FROM knowledge_document_grants g),
   'reviews', (SELECT jsonb_agg(to_jsonb(r) - 'candidate_sha256' ORDER BY r.document_id) FROM document_control_revisions r),
-  'issues', (SELECT jsonb_agg(i ORDER BY i.id) FROM document_control_issues i),
-  'receipts', (SELECT jsonb_agg(s ORDER BY s.issue_id, s.user_id) FROM document_control_receipts s),
+  'issues', (SELECT jsonb_agg(to_jsonb(i) - '{batch_number,batch_reason}'::text[] ORDER BY i.id) FROM document_control_issues i),
+  'receipts', (SELECT jsonb_agg(to_jsonb(s) - '{waived_at,waived_by,waiver_reason}'::text[] ORDER BY s.issue_id, s.user_id) FROM document_control_receipts s),
   'events', (SELECT jsonb_agg(to_jsonb(e) - 'candidate_sha256' ORDER BY e.id) FROM document_control_events e)
 );
 SQL
@@ -125,8 +125,16 @@ SELECT
   AND (SELECT count(*) = 1 AND bool_and(access_scope = 'workspace' AND permissions_revision = 0
                                        AND NOT online_editing_enabled AND retrieval_top_k = 5
                                        AND retrieval_threshold = 0.2 AND native_chunk_characters = 512
-                                       AND native_overlap_characters = 64) FROM knowledge_bases)
-  AND (SELECT count(*) = 2 AND bool_and(folder_id IS NULL) FROM knowledge_documents);
+                                       AND native_overlap_characters = 64 AND document_control_config = '{}'
+                                       AND vector_rebuild_status = 'idle' AND native_visual_profile_id IS NULL
+                                       AND answer_model_profile_id IS NULL AND reranker_model_profile_id IS NULL)
+      FROM knowledge_bases)
+  AND (SELECT count(*) = 2 AND bool_and(folder_id IS NULL AND native_config_snapshot IS NULL)
+       FROM knowledge_documents)
+  AND (SELECT count(*) = 1 AND bool_and(batch_number = 1 AND batch_reason IS NULL)
+       FROM document_control_issues)
+  AND (SELECT count(*) = 1 AND bool_and(waived_at IS NULL AND waived_by IS NULL AND waiver_reason IS NULL)
+       FROM document_control_receipts);
 SQL
   )" == t ]]
 
