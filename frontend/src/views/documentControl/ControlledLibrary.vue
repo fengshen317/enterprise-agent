@@ -52,6 +52,7 @@ const visualParseEnabled = ref(true)
 const visualProfileId = ref('')
 const visualProfiles = ref<KnowledgeVisualProfileChoice[]>([])
 const visualActiveProfileId = ref<string | null>(null)
+const visualProfilesError = ref('')
 const controlSettingsBusy = ref(false)
 const controlSettingsError = ref('')
 const parseSettingsLibraryId = ref('')
@@ -237,9 +238,11 @@ async function load(quiet = false): Promise<void> {
         const choices = await getKnowledgeVisualProfileChoices()
         visualProfiles.value = choices.profiles
         visualActiveProfileId.value = choices.active_profile_id
-      } catch {
+        visualProfilesError.value = ''
+      } catch (cause) {
         visualProfiles.value = []
         visualActiveProfileId.value = null
+        visualProfilesError.value = cause instanceof Error ? cause.message : '视觉模型档案加载失败'
       }
       selectedFiles.value = []
       events.value = []
@@ -785,6 +788,14 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         <RouterLink :to="{ name: 'document-control-inbox' }">我的待办</RouterLink>
         <RouterLink :to="{ path: '/chat', query: { knowledge_base_id: kb.id } }">在此库提问</RouterLink>
         <button
+          v-if="canManage"
+          type="button"
+          :aria-current="workflowTab === 'parsing' ? 'page' : undefined"
+          @click="switchTab('parsing')"
+        >
+          模型与解析
+        </button>
+        <button
           v-if="canContribute && editorAvailable"
           type="button"
           @click="openDraftForm"
@@ -794,7 +805,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         <details
           v-if="canManage"
           class="document-control__tree-settings"
-          :open="['retrieval', 'parsing', 'release', 'access', 'logs'].includes(workflowTab)"
+          :open="['retrieval', 'release', 'access', 'logs'].includes(workflowTab)"
         >
           <summary>库设置</summary>
           <nav aria-label="知识库配置">
@@ -803,12 +814,6 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
               @click="switchTab('retrieval')"
             >
               检索与问答
-            </button>
-            <button
-              type="button"
-              @click="switchTab('parsing')"
-            >
-              解析与分块
             </button>
             <button
               type="button"
@@ -951,6 +956,11 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     aria-label="解析配置"
   >
     <h2>解析与索引</h2>
+    <p class="document-control__muted">
+      本库在这里选择向量模型、视觉 OCR 模型和分块策略。系统管理员可在
+      <RouterLink to="/admin/knowledge-model">管理后台 → 知识库模型</RouterLink>
+      配置模型服务地址并测试连接。
+    </p>
     <p>引擎：{{ kb.engine === 'native' ? '原生文档解析与向量索引' : kb.engine }} · 解析器：{{ kb.parser_id }}</p>
     <p>嵌入模型：{{ kb.embedding_model || '部署配置中的模型' }} <span v-if="kb.embedding_revision">· {{ kb.embedding_revision }}</span></p>
     <p class="document-control__muted">
@@ -1009,6 +1019,20 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           </option>
         </select>
       </label>
+      <p
+        v-if="visualProfilesError"
+        role="alert"
+      >
+        视觉模型档案加载失败：{{ visualProfilesError }}
+      </p>
+      <p
+        v-else-if="!visualProfiles.length"
+        class="document-control__muted"
+      >
+        暂无可选视觉模型档案。请系统管理员前往
+        <RouterLink to="/admin/knowledge-model">知识库模型</RouterLink>
+        配置并测试视觉解析服务；保存后重新进入本库。
+      </p>
       <button
         type="submit"
         :disabled="parseBusy"

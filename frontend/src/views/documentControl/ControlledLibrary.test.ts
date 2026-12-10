@@ -26,6 +26,7 @@ vi.mock('../../api/documentControl', async importOriginal => ({
 vi.mock('../../api/knowledge', async importOriginal => ({
   ...await importOriginal<typeof knowledge>(),
   getKnowledgeBase: vi.fn(),
+  getKnowledgeVisualProfileChoices: vi.fn(),
   getKnowledgeDocument: vi.fn(),
   listKnowledgeFolders: vi.fn(),
   listAllKnowledgeBases: vi.fn(),
@@ -93,6 +94,7 @@ beforeEach(() => {
   vi.resetAllMocks()
   vi.mocked(getLibraryWorkflow).mockResolvedValue(workflow)
   vi.mocked(knowledge.getKnowledgeBase).mockResolvedValue(library)
+  vi.mocked(knowledge.getKnowledgeVisualProfileChoices).mockResolvedValue({ profiles: [], active_profile_id: null })
   vi.mocked(knowledge.getKnowledgeDocument).mockImplementation(async id => id === 'v3' ? draft : published)
   vi.mocked(knowledge.listDocumentVersions).mockResolvedValue([draft, published])
   vi.mocked(knowledge.listKnowledgeDocuments).mockResolvedValue([published])
@@ -130,7 +132,10 @@ it('库级解析策略保存后，日志页读取真实时间线', async () => {
   const view = openLibrary(true)
   try {
     await flushPromises()
-    await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
+    expect(view.findAll('button').some(button => button.text() === '模型与解析')).toBe(true)
+    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
+    expect(view.get('[aria-label="解析配置"]').text()).toContain('管理后台 → 知识库模型')
+    expect(view.get('[aria-label="解析配置"]').text()).toContain('暂无可选视觉模型档案')
     expect((view.get('input[min="256"]').element as HTMLInputElement).value).toBe('768')
     await view.get('input[min="256"]').setValue('1024')
     await view.get('[aria-label="解析配置"] form').trigger('submit')
@@ -143,7 +148,7 @@ it('库级解析策略保存后，日志页读取真实时间线', async () => {
     await flushPromises()
     expect(listControlActivity).toHaveBeenCalledWith('quality', 0)
     expect(view.get('[aria-label="操作日志"]').text()).toContain('索引完成')
-    await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
     await view.findAll('button').find(button => button.text() === '运行日志')!.trigger('click')
     await flushPromises()
     expect(listControlActivity).toHaveBeenCalledTimes(2)
@@ -157,7 +162,7 @@ it('管理员可从解析配置批量重解析现行原件', async () => {
   const view = openLibrary(true)
   try {
     await flushPromises()
-    await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
     await view.findAll('button').find(button => button.text() === '重新解析全部现行文件')!.trigger('click')
     await flushPromises()
     expect(knowledge.reparseAllDocuments).toHaveBeenCalledExactlyOnceWith('quality')

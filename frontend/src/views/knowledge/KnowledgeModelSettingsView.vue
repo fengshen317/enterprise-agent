@@ -246,7 +246,7 @@ onMounted(() => {
         </h1>
       </div>
       <RouterLink
-        to="/knowledge"
+        to="/document-control"
         class="knowledge-model__link"
       >进入知识库 <span aria-hidden="true">↗</span></RouterLink>
     </header>
