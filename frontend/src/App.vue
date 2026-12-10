@@ -15,7 +15,6 @@ const workspaceAdmin = computed(() => auth.activeWorkspace?.role === 'admin' && 
 const canManage = computed(() => workspaceAdmin.value || auth.session?.system_admin === true)
 const title = computed(() => String(route.meta.title ?? '问答'))
 const conversationOpen = computed(() => route.name === 'chat' && Boolean(route.params.conversationId))
-const condensedRail = computed(() => route.path.startsWith('/document-control') && !menuOpen.value)
 const links = [
   { path: '/chat', title: '问答', icon: 'chat' },
   { path: '/document-control', title: '知识库', icon: 'documentControl' },
@@ -24,14 +23,6 @@ const links = [
   { path: '/capabilities', title: '能力中心', icon: 'capabilities' },
   { path: '/channels', title: '通讯通道', icon: 'channels' },
 ] as const
-
-function navigationTitle(link: typeof links[number]): string {
-  if (!condensedRail.value) return link.title
-  if (link.path === '/document-control') return '文件'
-  if (link.path === '/materials') return '材料'
-  if (link.path === '/schedules') return '任务'
-  return link.title
-}
 
 const adminArea = computed(() => route.path.startsWith('/admin') || route.path === '/system')
 const parent = computed(() => {
@@ -81,7 +72,6 @@ async function changeWorkspace(event: Event): Promise<void> {
     :class="{
       'workspace--menu-open': menuOpen,
       'workspace--conversation': conversationOpen,
-      'workspace--document-control': route.path.startsWith('/document-control'),
     }"
     @keydown.esc="menuOpen && toggleMenu()"
   >
@@ -127,16 +117,16 @@ async function changeWorkspace(event: Event): Promise<void> {
         @click="menuOpen = false"
       >
         <RouterLink
-          v-for="link in (condensedRail ? links.slice(0, 4) : links)"
+          v-for="link in links"
           :key="link.path"
           :to="link.path"
           class="workspace__nav"
           :class="{ 'workspace__nav--current': selected(link.path) }"
         >
-          <NavigationIcon :icon="link.icon" />{{ navigationTitle(link) }}
+          <NavigationIcon :icon="link.icon" />{{ link.title }}
         </RouterLink>
         <RouterLink
-          v-if="canManage && !condensedRail"
+          v-if="canManage"
           to="/admin"
           class="workspace__nav workspace__nav--management"
           :class="{ 'workspace__nav--current': adminArea }"
@@ -144,7 +134,7 @@ async function changeWorkspace(event: Event): Promise<void> {
           <NavigationIcon icon="admin" />管理后台
         </RouterLink>
         <RouterLink
-          v-else-if="!condensedRail"
+          v-else
           to="/system"
           class="workspace__nav workspace__nav--management"
         >
@@ -152,25 +142,7 @@ async function changeWorkspace(event: Event): Promise<void> {
         </RouterLink>
       </nav>
       <div class="workspace__personal">
-        <details
-          v-if="condensedRail"
-          class="workspace__rail-more"
-        >
-          <summary aria-label="更多导航">
-            ···
-          </summary>
-          <nav aria-label="更多导航">
-            <RouterLink
-              v-for="link in links.slice(4)"
-              :key="link.path"
-              :to="link.path"
-            >{{ link.title }}</RouterLink>
-            <RouterLink :to="canManage ? '/admin' : '/system'">{{ canManage ? '管理后台' : '系统概览' }}</RouterLink>
-            <RouterLink to="/account/models">模型配置</RouterLink>
-          </nav>
-        </details>
         <RouterLink
-          v-if="!condensedRail"
           to="/account/models"
           class="workspace__nav"
           @click="menuOpen = false"

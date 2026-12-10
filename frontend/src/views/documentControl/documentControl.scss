@@ -6,18 +6,18 @@
   max-width: 1260px;
   color: $ink;
 
-  // 文档工作台以原型的 174px 目录树和 27px 内容边距为基准。
-  &--library { position: relative; max-width: none; min-height: 100dvh; padding: 0 27px 40px 201px; background: #f7f9f6; }
+  // 主导航与问答共用；库内导航只承载当前库的目录和操作。
+  &--library { position: relative; max-width: none; min-height: 100dvh; padding: 0 27px 40px 251px; background: #f7f9f6; }
   &--library &__explorer {
     position: absolute; inset: 0 auto 0 0; display: flex; flex-direction: column; gap: 6px;
-    width: 174px; min-height: 100%; margin: 0; padding: 25px 12px 18px;
+    width: 224px; min-height: 100%; margin: 0; padding: 18px 12px;
     border: 0; border-right: 1px solid #e0e7dc; border-radius: 0;
     background: #edf2eb;
   }
   &--library &__explorer-libraries, &--library &__explorer-folders {
     padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none;
   }
-  &--library &__explorer h3 { margin: 0; padding: 20px 10px 5px; color: #687b6e; font-size: 11px; font-weight: 500; letter-spacing: 1px; }
+  &--library &__explorer h3 { display: flex; justify-content: space-between; margin: 0; padding: 16px 10px 5px; color: #687b6e; font-size: 11px; font-weight: 600; letter-spacing: .03em; }
   &--library &__folder-list { max-height: 455px; }
   &--library &__heading { margin: 0 0 18px; padding-top: 27px; }
   &--library &__heading h1 { font: 650 26px/1.3 'Segoe UI', 'PingFang SC', sans-serif; letter-spacing: -.6px; }
@@ -46,19 +46,22 @@
   & &__breadcrumb button:last-child { color: #203c32; font-weight: 600; }
   &__workspace-select { display: grid; gap: 4px; padding: 0 8px 15px; border-bottom: 1px solid #e0e7dc; color: #687b6e; font-size: 12px; }
   &__workspace-select select { width: 100%; padding: 0 1px; border: 0; background: transparent; color: #203c32; font-size: 12px; }
-  &__tree-title { padding: 10px; font-size: 17px !important; font-weight: 650; }
-  &__explorer-libraries a, &__tree-views > a, &__tree-views > button, &__tree-settings summary, &__tree-settings nav button {
-    display: flex; align-items: center; width: 100%; min-height: 31px; padding: 7px 10px; border: 0; border-radius: 7px;
+  &__tree-title { padding: 10px; overflow-wrap: anywhere; font-size: 16px !important; font-weight: 650; }
+  &__explorer-libraries a, &__tree-views > a, &__tree-views > button, &__tree-settings summary, &__tree-settings nav button, &__tree-settings nav a {
+    display: flex; align-items: center; width: 100%; min-height: 34px; padding: 7px 10px; border: 0; border-radius: 7px;
     background: transparent; color: #203c32; font-size: 12px; text-align: left; text-decoration: none;
   }
-  &__explorer-libraries a[aria-current='page'], &__tree-views > button[aria-current='page'] { background: #fff; color: #17664f; box-shadow: 0 1px 3px #163a2926; font-weight: 600; }
+  &__explorer-libraries a[aria-current='page'], &__tree-views > button[aria-current='page'] { background: #dce9dc; color: #17664f; font-weight: 650; }
+  &__tree-views > a:hover, &__tree-views > button:hover, &__tree-settings summary:hover, &__tree-settings nav :is(a, button):hover { background: #e2ece1; }
+  &__tree-count { margin-left: auto; color: #687b6e; font-variant-numeric: tabular-nums; }
   &__explorer-libraries small { font-size: 10px; }
   &--library &__folder-list button { min-height: 31px; padding-block: 7px; font-size: 12px; }
   &__tree-settings summary { cursor: pointer; }
+  &__tree-settings { margin-top: 12px; padding-top: 8px; border-top: 1px solid #dbe4d8; }
+  &__tree-settings summary::after { content: '⌄'; margin-left: auto; transition: transform .18s ease; }
+  &__tree-settings[open] summary::after { transform: rotate(180deg); }
   &__tree-settings nav { padding-left: 8px; }
   &__tree-settings nav button { font-size: 11px; }
-  &__tree-bottom { margin-top: auto; padding: 16px 9px 0; border-top: 1px solid #e0e7dc; color: #687b6e; font-size: 11px; }
-  &__tree-bottom strong { display: block; margin-bottom: 5px; color: #203c32; font-size: 12px; font-weight: 500; }
   &__folder-tools { display: flex; flex-wrap: wrap; gap: 4px; }
   & &__folder-tools button { padding: 4px; font-size: 10px; }
   &--library &__summary { display: none; }
@@ -305,12 +308,18 @@
     &__heading &__actions { justify-content: flex-start; }
   }
 
+  @media (max-width: 1100px) {
+    &--library { padding: 0 20px 28px; }
+    &--library &__explorer { position: static; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: auto; min-height: 0; margin: 0 -20px 16px; padding: 12px 20px; border-right: 0; border-bottom: 1px solid #e0e7dc; }
+    &--library &__tree-title, &--library &__explorer-libraries { grid-column: 1 / -1; }
+    &--library &__topbar { margin: 0 -20px; padding-inline: 20px; }
+  }
+
   @media (max-width: 760px) {
     &--library { padding: 0 16px 28px; }
-    &--library &__explorer { position: static; width: auto; min-height: 0; padding: 12px; margin: 0 -16px 14px; border-right: 0; border-bottom: 1px solid #e0e7dc; }
+    &--library &__explorer { position: static; grid-template-columns: minmax(0, 1fr); width: auto; min-height: 0; padding: 12px; margin: 0 -16px 14px; border-right: 0; border-bottom: 1px solid #e0e7dc; }
     &--library &__folder-list { display: flex; gap: 4px; max-height: none; overflow-x: auto; }
     &--library &__folder-list button { flex: none; width: auto; white-space: nowrap; }
-    &--library &__tree-bottom { display: none; }
     &--library &__topbar { margin: 0 -16px; padding-inline: 16px; }
     &--library &__table-footer { flex-wrap: wrap; }
   }

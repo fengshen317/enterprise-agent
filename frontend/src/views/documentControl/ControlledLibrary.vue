@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { RouterLink } from 'vue-router'
 import { ApiError } from '../../api/client'
 import { canSubmitControlRevision, getLibraryWorkflow, listControlActivity, revisionLabels, saveLibraryControlSettings, submitControlledVersion, type ControlActivity, type DocumentControlSettings, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
 import { createKnowledgeFolder, deleteKnowledgeFolder, getKnowledgeBase, getKnowledgeVisualProfileChoices, getKnowledgeDocument, listAllKnowledgeBases, listKnowledgeDocuments, listKnowledgeFolders, moveKnowledgeDocument, moveKnowledgeDocuments, renameKnowledgeFolder, reparseAllDocuments, saveNativeParseSettings, type KnowledgeBase, type KnowledgeDocument, type KnowledgeFolder, type KnowledgeVisualProfileChoice } from '../../api/knowledge'
@@ -22,7 +22,6 @@ import KnowledgeVectorRebuildPanel from '../knowledge/KnowledgeVectorRebuildPane
 
 const props = defineProps<{ kbId: string }>()
 const auth = useAuthStore()
-const router = useRouter()
 const kb = ref<KnowledgeBase>()
 const documents = ref<KnowledgeDocument[]>([])
 const libraries = ref<KnowledgeBase[]>([])
@@ -190,11 +189,6 @@ let timer: ReturnType<typeof setTimeout> | undefined
 
 function hasCapability(action: LibraryCapability): boolean {
   return kb.value?.capabilities?.includes(action) ?? !!kb.value?.can_manage
-}
-
-async function changeWorkspace(event: Event): Promise<void> {
-  auth.selectWorkspace((event.target as HTMLSelectElement).value)
-  await router.replace({ name: 'document-control' })
 }
 
 function openFolderDialog(action: 'create' | 'rename'): void {
@@ -607,7 +601,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
 <template>
   <div class="document-control__topbar">
     <div class="document-control__breadcrumb">
-      <span>文控中心</span><span aria-hidden="true">›</span>
+      <span>知识库</span><span aria-hidden="true">›</span>
       <button
         type="button"
         @click="selectFolder(null)"
@@ -627,12 +621,12 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </button>
       </template>
     </div>
-    <RouterLink :to="{ name: 'document-control', query: { view: 'all' } }">管理受控库</RouterLink>
+    <RouterLink :to="{ name: 'document-control' }">全部知识库</RouterLink>
   </div>
   <template v-if="kb">
     <header class="document-control__heading">
       <div>
-        <h1>文控中心</h1>
+        <h1>{{ kb.name }}</h1>
         <p>按目录归档受控文件。原文、审批、版本与知识检索归属同一份文件。</p>
       </div>
       <div class="document-control__actions">
@@ -696,21 +690,8 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       class="document-control__explorer"
       aria-label="文件库和目录"
     >
-      <label class="document-control__workspace-select">工作空间
-        <select
-          :value="auth.selectedWorkspaceId"
-          aria-label="切换工作空间"
-          @change="changeWorkspace"
-        >
-          <option
-            v-for="space in auth.session?.workspaces"
-            :key="space.id"
-            :value="space.id"
-          >{{ space.name }}</option>
-        </select>
-      </label>
       <h2 class="document-control__tree-title">
-        文控中心
+        {{ kb.name }}
       </h2>
       <nav
         v-if="libraries.length > 1"
@@ -726,7 +707,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         >{{ library.name }} <small>{{ library.control_kind === 'project' ? '项目' : '部门' }}</small></RouterLink>
       </nav>
       <div class="document-control__explorer-folders">
-        <h3>文控目录 · 分类 / 部门 / 主题</h3>
+        <h3>文件目录 <span>{{ folders.length }}</span></h3>
         <div
           class="document-control__folder-list"
           role="group"
@@ -778,66 +759,56 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       </div>
       <div class="document-control__tree-views">
         <h3>工作视图</h3>
-        <RouterLink :to="{ name: 'document-control-inbox' }">我的待办</RouterLink>
         <button
-          v-if="canManage"
           type="button"
-          @click="switchTab('retrieval')"
+          :aria-current="workflowTab === 'current' ? 'page' : undefined"
+          @click="switchTab('current')"
         >
-          检索就绪
+          文件与文控
         </button>
-        <details class="document-control__tree-settings">
-          <summary>更多工作视图</summary>
-          <nav aria-label="更多文控操作">
-            <button
-              type="button"
-              @click="switchTab('current')"
-            >
-              文件与文控
-            </button>
-            <button
-              v-if="canSeeWorking"
-              type="button"
-              @click="switchTab('working'); controlFilter = 'all'"
-            >
-              待处理版本
-            </button>
-            <button
-              v-if="canPublish"
-              type="button"
-              @click="switchTab('issues')"
-            >
-              分发与签收
-            </button>
-            <button
-              v-if="canContribute && editorAvailable"
-              type="button"
-              @click="openDraftForm"
-            >
-              新建在线文档
-            </button>
-            <RouterLink :to="{ path: '/chat', query: { knowledge_base_id: kb.id } }">
-              在此库提问
-            </RouterLink>
-          </nav>
-        </details>
+        <button
+          v-if="canSeeWorking"
+          type="button"
+          :aria-current="workflowTab === 'working' ? 'page' : undefined"
+          @click="switchTab('working'); controlFilter = 'all'"
+        >
+          待处理版本 <span class="document-control__tree-count">{{ pendingDocuments.length }}</span>
+        </button>
+        <button
+          v-if="canPublish"
+          type="button"
+          :aria-current="workflowTab === 'issues' ? 'page' : undefined"
+          @click="switchTab('issues')"
+        >
+          分发与签收
+        </button>
+        <RouterLink :to="{ name: 'document-control-inbox' }">我的待办</RouterLink>
+        <RouterLink :to="{ path: '/chat', query: { knowledge_base_id: kb.id } }">在此库提问</RouterLink>
+        <button
+          v-if="canContribute && editorAvailable"
+          type="button"
+          @click="openDraftForm"
+        >
+          新建在线文档
+        </button>
         <details
           v-if="canManage"
           class="document-control__tree-settings"
+          :open="['retrieval', 'parsing', 'release', 'access', 'logs'].includes(workflowTab)"
         >
-          <summary>知识库配置</summary>
+          <summary>库设置</summary>
           <nav aria-label="知识库配置">
             <button
               type="button"
               @click="switchTab('retrieval')"
             >
-              检索配置
+              检索与问答
             </button>
             <button
               type="button"
               @click="switchTab('parsing')"
             >
-              解析配置
+              解析与分块
             </button>
             <button
               type="button"
@@ -849,7 +820,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
               type="button"
               @click="switchTab('access')"
             >
-              权限
+              库权限
             </button>
             <button
               type="button"
@@ -866,9 +837,6 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           </nav>
         </details>
       </div>
-      <p class="document-control__tree-bottom">
-        <strong>一个文件，一条完整记录</strong>原文、版本、审批、检索都在这里
-      </p>
     </section>
     <div
       v-if="inFileWorkspace"
