@@ -21,6 +21,8 @@ from app.services.model_catalog import (
     discover_model_ids,
     list_model_providers,
 )
+from app.services.model_discovery import CatalogConnection, CatalogItem
+from app.services.model_discovery import discover as inspect_models
 
 router = APIRouter(prefix="/api/me/models", tags=["个人模型"])
 
@@ -70,6 +72,17 @@ async def discover(
     """用本次提交的个人凭据读取指定厂商目录。"""
     response.headers["Cache-Control"] = "no-store"
     return await discover_model_ids(provider_id, body.api_key)
+
+
+@router.post("/catalog")
+async def personal_catalog(
+    body: CatalogConnection, response: Response, identity: IdentityDependency,
+) -> list[CatalogItem]:
+    """个人凭据只发往内置厂商。"""
+    response.headers["Cache-Control"] = "no-store"
+    if body.url not in {item.base_url for item in list_model_providers()}:
+        raise ApplicationError("MODEL_CATALOG_UNSUPPORTED", "请选择内置厂商地址", 422)
+    return await inspect_models(body)
 
 
 @router.post("/test", response_model=list[ConfigCheck])

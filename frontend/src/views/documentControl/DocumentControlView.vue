@@ -38,6 +38,7 @@ const inInbox = computed(() => route.name === 'document-control-inbox')
       v-else-if="kbId"
       :key="kbId"
       :kb-id="kbId"
+      :editing-failed="route.query.editing === 'failed'"
     />
     <ControlCatalog v-else />
   </section>

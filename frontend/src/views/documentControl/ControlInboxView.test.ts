@@ -10,6 +10,7 @@ import DocumentPreview from '../knowledge/DocumentPreview.vue'
 vi.mock('../../api/documentControl', async importOriginal => ({
   ...await importOriginal<typeof control>(),
   getControlInbox: vi.fn(),
+  getLibraryWorkflow: vi.fn(),
   decideControlledVersion: vi.fn(),
   acknowledgeControlIssue: vi.fn(),
 }))
@@ -34,6 +35,12 @@ const strategy: knowledge.KnowledgeChunkStrategy = {
 
 beforeEach(() => {
   vi.resetAllMocks()
+  vi.mocked(control.getLibraryWorkflow).mockResolvedValue({
+    issues: [], members: [], settings_version: 1,
+    revisions: [{ document_id: 'v3', status: 'review', expected_current_id: 'v1', reviewer_id: 'r',
+      reviewer_name: '王敏', current_node_name: '质量复核', current_assignees: [{ user_id: 'r', display_name: '王敏' }],
+      comment: null, state_version: 5 }],
+  })
   vi.mocked(knowledge.getKnowledgeDocument).mockResolvedValue(revision)
   vi.mocked(knowledge.listDocumentVersions).mockResolvedValue([revision, { ...revision, id: 'v2', version_number: 2, is_current: true }])
   vi.mocked(knowledge.getDocumentVersionDiff).mockResolvedValue({ lines: ['-待复核', '+当天复核'], truncated: false })
@@ -49,10 +56,12 @@ it('审核对比使用送审时冻结的基线，批准不触发发布', async (
   await flushPromises()
   expect(knowledge.getDocumentVersionDiff).toHaveBeenCalledWith('v3', 'v1')
   expect(view.text()).toContain('+当天复核')
+  expect(view.text()).toContain('质量复核 · 待 王敏')
+  expect(view.find('[aria-label="并排正文差异"]').exists()).toBe(true)
   expect(view.text()).not.toContain('发布并发放')
   await view.findAll('button').find(button => button.text() === '批准待发布')!.trigger('click')
   await flushPromises()
-  expect(control.decideControlledVersion).toHaveBeenCalledWith('v3', 'approve', '', undefined)
+  expect(control.decideControlledVersion).toHaveBeenCalledWith('v3', 'approve', '', 5)
   expect(view.text()).toContain('等待文控管理员发布')
   view.unmount()
 })

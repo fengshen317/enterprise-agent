@@ -358,7 +358,11 @@ class EmbeddingProfiles:
             active.updated_at = now
         return await self.view()
 
-    async def _probe(self, connection: EmbeddingConnection) -> EmbeddingConnectionTest:
+    async def measure(self, url: str, model: str, key: SecretStr) -> EmbeddingConnectionTest:
+        """仅使用本次提供的凭据，避免探测时复用已有档案密钥。"""
+        return await self._probe(EmbeddingConnection(url, model, "", 0, key), measure=True)
+
+    async def _probe(self, connection: EmbeddingConnection, *, measure: bool = False) -> EmbeddingConnectionTest:
         """以固定输入探测连通性，限制时间、响应大小和错误内容。"""
         start = monotonic()
 
@@ -406,10 +410,12 @@ class EmbeddingProfiles:
             if type(index) is not int or index != 0 or not isinstance(vector, list):
                 return result(False, "嵌入服务未返回有效的单条向量")
             dimensions = len(vector)
-            if dimensions != connection.dimensions:
+            if measure and not 1 <= dimensions <= 65536:
+                return result(False, "服务返回的维度超出允许范围")
+            if not measure and dimensions != connection.dimensions:
                 return result(False, f"期望 {connection.dimensions} 维，服务返回 {dimensions} 维", dimensions)
             if not all(type(value) in {int, float} and math.isfinite(value) for value in vector) or not any(vector):
                 return result(False, "嵌入向量必须包含有限数值且不能全为零", dimensions)
         except (ValueError, OverflowError, RecursionError):
             return result(False, "嵌入服务返回的向量数据无效")
-        return result(True, "连接成功，向量维度与配置一致", dimensions)
+        return result(True, "已测得向量维度" if measure else "连接成功，向量维度与配置一致", dimensions)

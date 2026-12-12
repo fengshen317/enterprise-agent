@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import {
-  activateModelProfile, addModelProfile, discoverModelCatalog, listModelProfiles, listModelProviders, testModelProfile,
+  activateModelProfile, addModelProfile, listModelProfiles, listModelProviders, testModelProfile,
   editModelProfile, listConfigs, setModelAvailability, testEditedModelProfile,
   type ConfigCheck, type ConfigItem, type ModelProfile, type ModelProfileDraft, type ModelProviderPreset,
 } from '../api/config'
 import * as personalApi from '../api/personalModels'
+import { readModels, modelLimits, type CatalogItem } from '../api/modelDiscovery'
 
 const props = defineProps<{
   disabled: boolean
@@ -48,6 +49,8 @@ const checks = ref<ConfigCheck[]>([])
 const providerId = ref('')
 const draft = ref<ModelProfileDraft>(blankDraft())
 const models = ref<string[]>([])
+const details = ref<CatalogItem[]>([])
+const selectedInfo = computed(() => details.value.find(item => item.id === draft.value.model_id))
 const modelQuery = ref('')
 const manualModel = ref(false)
 const catalogLoaded = ref(false)
@@ -60,7 +63,7 @@ function applyPersonal(value: personalApi.PersonalModels): void {
 }
 
 const selected = computed(() => presets.value.find(item => item.id === providerId.value))
-const automatic = computed(() => selected.value?.supports_discovery === true && !manualModel.value)
+const automatic = computed(() => !!providerId.value && !manualModel.value)
 const currentProfile = computed(() => profiles.value.find(item => item.active))
 const filteredModels = computed(() => {
   const query = modelQuery.value.trim().toLowerCase()
@@ -121,6 +124,7 @@ function clearFeedback(): void {
 
 function clearCatalog(): void {
   models.value = []
+  details.value = []
   modelQuery.value = ''
   catalogLoaded.value = false
 }
@@ -189,13 +193,13 @@ function toggleManual(): void {
 }
 
 async function fetchModels(): Promise<void> {
-  if (!automatic.value || busy.value || props.disabled || !draft.value.api_key) return
+  if (!automatic.value || busy.value || props.disabled) return
   busy.value = 'fetch'
   clearFeedback()
   try {
-    const items = await (props.personal
-      ? personalApi.discoverPersonalModels(providerId.value, draft.value.api_key)
-      : discoverModelCatalog(providerId.value, draft.value.api_key))
+    const address = selected.value?.base_url || draft.value.base_url
+    details.value = await readModels(address, draft.value.api_key, props.personal)
+    const items = details.value.map(item => item.id)
     models.value = items
     catalogLoaded.value = true
     if (!items.includes(draft.value.model_id)) draft.value.model_id = items.length === 1 ? items[0] : ''
@@ -428,7 +432,7 @@ watch(() => props.revision, load)
                 maxlength="500"
                 required
                 placeholder="https://api.example.com/v1"
-                @input="clearFeedback"
+                @input="draft.api_key = ''; keyChanged()"
               />
             </label>
             <label :for="elementId('model-api-key')">API Key</label>
@@ -446,14 +450,14 @@ watch(() => props.revision, load)
               <button
                 v-if="automatic"
                 type="button"
-                :disabled="!draft.api_key"
+                :disabled="providerId === CUSTOM_PROVIDER ? !draft.base_url : !draft.api_key"
                 @click="fetchModels"
               >
                 {{ busy === 'fetch' ? '获取中…' : '获取模型' }}
               </button>
             </div>
             <button
-              v-if="selected?.supports_discovery"
+              v-if="providerId"
               type="button"
               class="model-profiles__text-button"
               @click="toggleManual"
@@ -487,11 +491,14 @@ watch(() => props.revision, load)
                     :key="id"
                     :value="id"
                   >
-                    {{ id }}
+                    {{ id }} · {{ details.find(item => item.id === id)?.kind }}{{ details.find(item => item.id === id)?.inferred ? '（推测）' : '' }}
                   </option>
                 </select>
               </template>
             </template>
+            <p v-if="automatic && selectedInfo">
+              {{ modelLimits(selectedInfo) }}
+            </p>
             <label v-if="!automatic">模型 ID
               <input
                 v-model.trim="draft.model_id"

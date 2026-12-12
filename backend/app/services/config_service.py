@@ -6,7 +6,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Literal
 from urllib.parse import urlsplit
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import BaseModel, SecretStr, ValidationError
@@ -31,6 +31,7 @@ from app.schemas.model_profiles import (
     ModelSelection,
 )
 from app.services.accounts import MAX_MEMBER_PASSWORD_LENGTH, MIN_MEMBER_PASSWORD_LENGTH
+from app.services.model_discovery import MediaDraft, MediaView
 
 logger = logging.getLogger(__name__)
 ENCRYPTED_PREFIX = "fernet:v1:"
@@ -59,6 +60,7 @@ MANAGED_KEYS: dict[str, tuple[bool, str]] = {
 ConfigGroup = Literal["llm", "search"]
 SEARCH_KEYS = frozenset({"tavily_api_key", "web_search_timeout_seconds", "web_search_max_results"})
 PROFILE_PREFIX = "llm-profile:"
+MEDIA_PREFIX = "media-model:"
 ENTERPRISE_POOL_PREFIX = "llm-pool:"
 ACTIVE_PROFILE_KEY = "llm-active-profile"
 PERSONAL_PROFILE_PREFIX = "personal-model:"
@@ -106,6 +108,7 @@ class ConfigService:
                     or_(
                         IntegrationConfig.key.in_(SECRET_KEYS), IntegrationConfig.key.startswith(PROFILE_PREFIX),
                         IntegrationConfig.key.startswith(PERSONAL_PROFILE_PREFIX),
+                        IntegrationConfig.key.startswith(MEDIA_PREFIX),
                     ),
                     IntegrationConfig.value.startswith(ENCRYPTED_PREFIX),
                 )))
@@ -402,6 +405,34 @@ class ConfigService:
             await self._write(
                 session, {f"{ENTERPRISE_POOL_PREFIX}{profile_id}": "true" if available else "false"}, user_id,
             )
+
+    async def save_media(self, draft: MediaDraft, user_id: UUID) -> MediaView:
+        """同一地址、用途和模型更新原档案，密钥沿用配置加密机制。"""
+        key = MEDIA_PREFIX + uuid5(NAMESPACE_URL, json.dumps([draft.url, draft.kind, draft.model])).hex
+        async with self._lock:
+            cipher = await self._cipher(create=True)
+            payload = {**draft.model_dump(), "api_key": draft.api_key.get_secret_value()}
+            encrypted = ENCRYPTED_PREFIX + cipher.encrypt(json.dumps(payload).encode()).decode()
+            async with self._factory.begin() as session:
+                await self._write(session, {key: encrypted}, user_id)
+        return MediaView(url=draft.url, model=draft.model, kind=draft.kind, has_key=bool(payload["api_key"]))
+
+    async def media_models(self) -> list[MediaView]:
+        """只返回管理员可见的连接摘要。"""
+        async with self._factory() as session:
+            rows = (await session.scalars(
+                select(IntegrationConfig.value).where(IntegrationConfig.key.startswith(MEDIA_PREFIX))
+            )).all()
+        if not rows:
+            return []
+        cipher = await self._cipher(create=False)
+        result = []
+        for row in rows:
+            draft = MediaDraft.model_validate_json(cipher.decrypt(row.removeprefix(ENCRYPTED_PREFIX).encode()))
+            result.append(MediaView(
+                url=draft.url, model=draft.model, kind=draft.kind, has_key=bool(draft.api_key.get_secret_value()),
+            ))
+        return result
 
     async def add_model_profile(
         self, draft: ModelProfileDraft, user_id: UUID, *, personal: bool = False, make_default: bool = False,

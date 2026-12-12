@@ -49,6 +49,25 @@ async def prepare_revisions(
         return slug, kb_id, doc_ids
 
 
+async def test_reviewer_progress_without_candidates(
+    knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow],
+) -> None:
+    """仅有审批权的用户能看到自己的有效待办，但不能列举其他候选人。"""
+    app, admin, _ = knowledge_app
+    slug, kb_id, documents = await prepare_revisions(app, app.state.test_scope)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as reviewer:
+        approver = await add_identity(app, reviewer, workspace=slug)
+        response = await admin.post(
+            f"{API}/documents/{documents[0]}/submit", json={"reviewer_id": str(approver.user_id)},
+        )
+        assert response.status_code == 204
+        flow = (await reviewer.get(f"{API}/libraries/{kb_id}/workflow")).json()
+        assert flow.get("reviewers", []) == []
+        node = flow["revisions"][0]["approval_nodes"][0]
+        assert node["status"] == "current"
+        assert node["tasks"][0]["eligible"]
+
+
 async def test_concurrent_release_preserves_review_audit(
     knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow],
 ) -> None:
@@ -73,6 +92,7 @@ async def test_concurrent_release_preserves_review_audit(
         assert (await admin.post(f"{first_url}/submit", json=submit)).status_code == 204
         assert (await recipient.get(workflow_url)).json() == {
             "revisions": [], "members": [], "reviewers": [], "issues": [],
+            "settings": None, "settings_version": 0,
         }
         assert len((await reviewer.get(workflow_url)).json()["revisions"]) == 1
         assert (await recipient.post(f"{first_url}/decide", json={"decision": "approve"})).status_code == 404
@@ -262,21 +282,34 @@ async def test_reassign_pending_review_after_file_access_changes(
         assert (await admin.post(readers_url, json=readers)).status_code == 200
         before = (await contributor.get(workflow_url)).json()["revisions"]
         review = next(item for item in before if item["document_id"] == str(first))
-        assert review["status"] == "review" and review["can_reassign"]
+        assert review["status"] == "review" and not review["can_reassign"]
+        assert review["approval_nodes"][0]["status"] == "needs_reassignment"
         assert str(previous.user_id) in review["ineligible_reviewer_ids"]
         assert (await previous_reviewer.get(f"{API}/inbox")).json()["reviews"] == []
         assert (await previous_reviewer.post(f"{versions}/decide", json={"decision": "approve"})).status_code == 404
-        changed = await contributor.post(f"{versions}/submit", json={"reviewer_id": str(replacement.user_id)})
+        manager_view = (await admin.get(workflow_url)).json()["revisions"]
+        pending_view = next(item for item in manager_view if item["document_id"] == str(first))
+        assert pending_view["can_reassign"]
+        task_id = pending_view["approval_nodes"][0]["tasks"][0]["task_id"]
+        target = f"{versions}/tasks/{task_id}/reassign"
+        payload = {
+            "assignee_id": str(replacement.user_id),
+            "reason": "原审批人已无文件读取权",
+            "expected_state_version": pending_view["state_version"],
+        }
+        assert (await contributor.post(target, json=payload)).status_code == 403
+        changed = await admin.post(target, json=payload)
         assert changed.status_code == 204, changed.text
         updated = (await contributor.get(workflow_url)).json()["revisions"]
         review = next(item for item in updated if item["document_id"] == str(first))
         assert review["reviewer_id"] == str(replacement.user_id) and not review["can_reassign"]
+        assert review["current_assignees"][0]["user_id"] == str(replacement.user_id)
         assert (await next_reviewer.post(f"{versions}/decide", json={"decision": "approve"})).status_code == 204
         release = await admin.post(f"{versions}/release", json={"recipient_ids": [str(writer.user_id)]})
         assert release.status_code == 204
     async with app.state.database.session_factory() as session:
         submissions = list(await session.scalars(select(DocumentControlEvent).where(
-            DocumentControlEvent.document_id == first, DocumentControlEvent.event_type == "submitted",
+            DocumentControlEvent.document_id == first, DocumentControlEvent.event_type.in_(("submitted", "reassigned")),
         ).order_by(DocumentControlEvent.occurred_at)))
         assert [event.reviewer_id for event in submissions] == [previous.user_id, replacement.user_id]
         assert all(event.candidate_sha256 == "a" * 64 for event in submissions)

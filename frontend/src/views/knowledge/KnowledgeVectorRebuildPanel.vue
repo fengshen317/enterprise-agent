@@ -9,9 +9,16 @@ import {
   type KnowledgeVectorRebuild,
 } from '../../api/knowledge'
 
-const props = defineProps<{ kb: KnowledgeBase }>()
+const props = defineProps<{ kb: KnowledgeBase, locked?: boolean, manageModels?: boolean }>()
 const emit = defineEmits<{ updated: [] }>()
 const profiles = ref<KnowledgeEmbeddingOption[]>([])
+
+function revisionLabel(item: KnowledgeEmbeddingOption) {
+  const prefix = item.revision.slice(0, 10)
+  // 同名模型的修订号可能共享前缀，避免用户重建时选错版本。
+  return profiles.value.some(other => other.model === item.model && other.revision !== item.revision
+    && other.revision.startsWith(prefix)) ? item.revision : prefix
+}
 const selected = ref('')
 const job = ref<KnowledgeVectorRebuild | null>(null)
 const busy = ref(false)
@@ -20,7 +27,9 @@ let timer: ReturnType<typeof setInterval> | undefined
 
 const active = computed(() => ['queued', 'building', 'validating'].includes(job.value?.status ?? ''))
 const selectedProfile = computed(() => profiles.value.find(item => `${item.model}\n${item.revision}` === selected.value))
-const canStart = computed(() => !busy.value && !active.value && !!selectedProfile.value
+const current = computed(() => profiles.value.find(item => item.model === props.kb.embedding_model
+  && item.revision === (props.kb.embedding_revision ?? '')))
+const canStart = computed(() => !props.locked && !busy.value && !active.value && !!selectedProfile.value
   && (selectedProfile.value.model !== props.kb.embedding_model || selectedProfile.value.revision !== (props.kb.embedding_revision ?? '')))
 const progress = computed(() => job.value?.total_items
   ? Math.round(job.value.completed_items * 100 / job.value.total_items)
@@ -35,7 +44,10 @@ const itemStatusText: Record<string, string> = {
 
 async function refresh(): Promise<void> {
   try {
+    const wasActive = active.value
     job.value = await getKnowledgeVectorRebuild(props.kb.id)
+    if (disposed) return
+    if (wasActive && job.value?.status === 'completed') emit('updated')
     if (!active.value && timer) { clearInterval(timer); timer = undefined }
     else if (active.value && !timer) timer = setInterval(() => { void refresh() }, 3000)
   } catch (value) {
@@ -49,10 +61,7 @@ async function load(): Promise<void> {
   try {
     const [options] = await Promise.all([getKnowledgeEmbeddingOptions(), refresh()])
     profiles.value = options.profiles
-    const current = options.profiles.find(item => item.model === props.kb.embedding_model
-      && item.revision === (props.kb.embedding_revision ?? ''))
-    const fallback = options.profiles.find(item => item.is_default) ?? options.profiles[0]
-    const initial = current ?? fallback
+    const initial = current.value
     selected.value = initial ? `${initial.model}\n${initial.revision}` : ''
   } catch (value) {
     error.value = value instanceof Error ? value.message : '无法读取向量模型档案'
@@ -67,6 +76,7 @@ async function submit(): Promise<void> {
   error.value = ''
   try {
     job.value = await startKnowledgeVectorRebuild(props.kb.id, selectedProfile.value.model, selectedProfile.value.revision)
+    if (disposed) return
     emit('updated')
     if (active.value && !timer) timer = setInterval(() => { void refresh() }, 3000)
   } catch (value) {
@@ -76,8 +86,9 @@ async function submit(): Promise<void> {
   }
 }
 
+let disposed = false
 onMounted(() => { void load() })
-onBeforeUnmount(() => { if (timer) clearInterval(timer) })
+onBeforeUnmount(() => { disposed = true; if (timer) clearInterval(timer) })
 </script>
 
 <template>
@@ -85,43 +96,58 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
     class="vector-rebuild"
     aria-labelledby="vector-rebuild-title"
   >
-    <div class="vector-rebuild__heading">
-      <div>
-        <p class="vector-rebuild__eyebrow">
-          向量模型
-        </p>
-        <h2 id="vector-rebuild-title">
-          切换知识库的嵌入模型
-        </h2>
-        <p>切换会使用现有分块重新生成向量。校验完成前，问答继续使用当前模型和索引。</p>
-      </div>
-      <span class="vector-rebuild__current">当前：{{ kb.embedding_model || '未配置' }}<small>{{ kb.embedding_revision || '无修订号' }}</small></span>
+    <h2 id="vector-rebuild-title">
+      向量模型
+    </h2>
+    <div class="vector-rebuild__current">
+      <strong>{{ kb.embedding_model || '未配置' }}</strong>
+      <small>{{ current ? current.dimensions + ' 维 · ' : '' }}当前索引使用</small>
     </div>
-
-    <div class="vector-rebuild__form">
-      <label for="vector-profile">目标模型档案</label>
-      <select
-        id="vector-profile"
-        v-model="selected"
-        :disabled="busy || active"
-      >
-        <option
-          v-for="item in profiles"
-          :key="item.model + item.revision"
-          :value="`${item.model}\n${item.revision}`"
+    <details
+      v-if="kb.embedding_revision"
+      class="vector-rebuild__revision"
+    >
+      <summary>模型修订号</summary>
+      <code>{{ kb.embedding_revision }}</code>
+    </details>
+    <details class="vector-rebuild__switch">
+      <summary>切换向量模型</summary>
+      <div class="vector-rebuild__form">
+        <label for="vector-profile">目标模型</label>
+        <select
+          id="vector-profile"
+          v-model="selected"
+          :disabled="busy || active || locked"
         >
-          {{ item.model }} · {{ item.revision || '无修订号' }} · {{ item.dimensions }} 维{{ item.is_default ? ' · 系统默认' : '' }}
-        </option>
-      </select>
-      <button
-        type="button"
-        :disabled="!canStart"
-        @click="submit"
-      >
-        {{ busy ? '处理中…' : '开始重建并校验' }}
-      </button>
-    </div>
-
+          <option
+            value=""
+            disabled
+          >
+            选择可用模型
+          </option>
+          <option
+            v-for="item in profiles"
+            :key="item.model + item.revision"
+            :value="`${item.model}\n${item.revision}`"
+          >
+            {{ item.model }} · {{ item.dimensions }} 维 · {{ revisionLabel(item) }}{{ item.is_default ? ' · 默认' : '' }}
+          </option>
+        </select>
+        <code v-if="selectedProfile && selectedProfile !== current">{{ selectedProfile.revision }}</code>
+        <p>使用已有分块重新生成向量，校验通过后才切换。期间继续使用原索引。</p>
+        <button
+          type="button"
+          :disabled="!canStart"
+          @click="submit"
+        >
+          {{ busy ? '处理中…' : '开始重建并校验' }}
+        </button>
+      </div>
+    </details>
+    <RouterLink
+      v-if="manageModels"
+      to="/account/models?section=embedding"
+    >管理向量模型 ↗</RouterLink>
     <p
       v-if="error"
       class="vector-rebuild__error"
@@ -178,15 +204,13 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
 <style scoped lang="scss">
 @use '../../styles/variables' as *;
 .vector-rebuild {
-  display: grid; gap: 18px; padding: 22px; border: 1px solid $line; border-radius: 18px; background: #fff;
-  &__heading { display: flex; justify-content: space-between; gap: 20px; align-items: start; }
-  &__heading h2 { margin: 0; color: $ink; font-size: 19px; }
-  &__heading p:not(.vector-rebuild__eyebrow) { margin: 7px 0 0; color: $muted; font-size: 13px; line-height: 1.6; }
-  &__eyebrow { margin: 0 0 6px; color: $green; font-size: 12px; font-weight: 700; }
-  &__current { display: grid; min-width: 170px; gap: 4px; padding: 10px 12px; border-radius: 12px; background: $selection; color: $green; font-size: 12px; }
-  &__current small { color: $muted; }
-  &__form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
-  &__form label { display: grid; flex: 1 1 260px; gap: 6px; color: $ink; font-size: 12px; font-weight: 650; }
+  display: grid; gap: 14px; min-width: 0; padding: 20px; border: 1px solid $line; border-radius: 12px; background: $surface;
+  h2 { margin: 0; font-size: 17px; }
+  small, p, code { margin: 0; color: $muted; font-size: 13px; line-height: 1.6; }
+  code, strong { overflow-wrap: anywhere; }
+  summary, a { cursor: pointer; color: $green; font-size: 13px; }
+  &__current { display: grid; gap: 4px; padding: 12px; background: $selection; border-radius: 8px; color: $green; }
+  &__form { display: grid; gap: 10px; margin-top: 12px; min-width: 0; }
   &__form select { width: 100%; min-height: 42px; padding: 0 12px; border: 1px solid $line; border-radius: 10px; background: #fff; color: $ink; }
   &__form button { min-height: 42px; padding: 0 16px; border: 0; border-radius: 10px; background: $green; color: #fff; font-weight: 650; cursor: pointer; }
   &__form button:disabled { opacity: .48; cursor: not-allowed; }

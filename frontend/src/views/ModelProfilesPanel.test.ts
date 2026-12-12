@@ -1,7 +1,11 @@
+import { readModels } from '../api/modelDiscovery'
+vi.mock('../api/modelDiscovery', async importOriginal => ({
+  ...await importOriginal<typeof import('../api/modelDiscovery')>(), readModels: vi.fn(),
+}))
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
-  activateModelProfile, addModelProfile, discoverModelCatalog, listModelProfiles, listModelProviders, testModelProfile,
+  activateModelProfile, addModelProfile, listModelProfiles, listModelProviders, testModelProfile,
   setModelAvailability,
   type ModelProfile, type ModelProviderPreset,
 } from '../api/config'
@@ -73,7 +77,9 @@ it('小米 MiMo 只需 API Key 即可加载模型，保存和启用分别操作'
     base_url: mimo.base_url, vision_model_id: '',
   }
   const saved: ModelProfile = { ...payload, id: 'fixture', active: false, has_api_key: true }
-  vi.mocked(discoverModelCatalog).mockResolvedValue(['fixture-flash', 'fixture-pro'])
+  vi.mocked(readModels).mockResolvedValue(['fixture-flash', 'fixture-pro'].map(id => ({
+    id, kind: '语言', inferred: false, context: 8192, max_input: null, max_output: 2048, dimensions: null,
+  })))
   vi.mocked(addModelProfile).mockResolvedValue(saved)
   const { view, button, supplier } = await setup()
   try {
@@ -88,9 +94,10 @@ it('小米 MiMo 只需 API Key 即可加载模型，保存和启用分别操作'
     await key.setValue('fixture-secret')
     await button('获取模型').trigger('click')
     await flushPromises()
-    expect(discoverModelCatalog).toHaveBeenCalledExactlyOnceWith('mimo', 'fixture-secret')
+    expect(readModels).toHaveBeenCalledExactlyOnceWith(mimo.base_url, 'fixture-secret', false)
     const model = view.findAll('select')[1]
     await model.setValue('fixture-pro')
+    expect(view.text()).toContain('最大输出 2048')
     await button('测试连接').trigger('click')
     await flushPromises()
     expect(testModelProfile).toHaveBeenCalledWith({ ...payload, api_key: 'fixture-secret' })
@@ -113,7 +120,7 @@ it('小米 MiMo 只需 API Key 即可加载模型，保存和启用分别操作'
 })
 
 it('目录不可用时可以手动填写，切换自定义接口会清空上一家厂商的凭据', async () => {
-  vi.mocked(discoverModelCatalog).mockRejectedValueOnce(new Error('厂商拒绝请求'))
+  vi.mocked(readModels).mockRejectedValueOnce(new Error('厂商拒绝请求'))
   const { view, button, supplier } = await setup()
   try {
     await supplier.setValue('mimo')

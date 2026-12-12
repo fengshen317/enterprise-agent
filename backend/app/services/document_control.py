@@ -330,7 +330,14 @@ class DocumentControlService:
             restricted_roots = {doc.version_root_id or doc.id for doc, _, _ in revision_rows if doc.restricted}
             reader_map: dict[UUID, set[UUID]] = defaultdict(set)
             candidate_ids = {member.user_id for member in reviewers}
-            if restricted_roots and candidate_ids:
+            # 审批人未必有权列举候选人。仅校验已出现在可见流程中的人员，避免误报改派或扩大名单。
+            eligible_ids = candidate_ids
+            if display_names and not {"contribute", "manage"}.intersection(actions):
+                assigned_members = self._active_members(scope, kb, reviewers=True).where(
+                    User.id.in_(list(display_names))
+                )
+                eligible_ids = set(await session.scalars(assigned_members))
+            if restricted_roots and eligible_ids:
                 readers = await session.execute(
                     select(
                         KnowledgeDocumentGrant.document_id,
@@ -338,13 +345,14 @@ class DocumentControlService:
                     ).where(
                         KnowledgeDocumentGrant.workspace_id == scope.workspace_id,
                         KnowledgeDocumentGrant.document_id.in_(restricted_roots),
-                        KnowledgeDocumentGrant.user_id.in_(candidate_ids),
+                        KnowledgeDocumentGrant.user_id.in_(eligible_ids),
                     )
                 )
                 for root_id, user_id in readers:
                     reader_map[root_id].add(user_id)
             revision_views = []
             for doc, row, name in revision_rows:
+                valid_ids = eligible_ids & reader_map[doc.version_root_id or doc.id] if doc.restricted else eligible_ids
                 current_run = latest_runs.get(doc.id)
                 approval_nodes: list[DocumentControlApprovalNodeView] = []
                 current_assignees: list[DocumentControlMember] = []
@@ -392,7 +400,7 @@ class DocumentControlService:
                             DocumentControlApprovalTaskView(
                                 task_id=assigned_by_id[user_id][0].id if user_id in assigned_by_id else None,
                                 user_id=user_id,
-                                eligible=user_id in candidate_ids,
+                                eligible=user_id in valid_ids,
                                 display_name=(
                                     assigned_by_id[user_id][1]
                                     if user_id in assigned_by_id
@@ -417,7 +425,7 @@ class DocumentControlService:
                             current_run.status == "review"
                             and node_index == current_run.current_node_index
                             and any(
-                                task.status == "pending" and task.assignee_id not in candidate_ids
+                                task.status == "pending" and task.assignee_id not in valid_ids
                                 for task, _ in assigned
                             )
                         ):
@@ -1412,11 +1420,15 @@ class DocumentControlService:
                 raise ApplicationError("DOCUMENT_CONTROL_REASSIGNMENT_NOOP", "新审批人与当前审批人相同", 422)
             now = datetime.now(UTC)
             task.assignee_id = assignee_id
-            node = run.template_snapshot["nodes"][run.current_node_index]
-            node["reviewer_ids"] = [
+            # 替换整个 JSON 值才能让 ORM 记录改派后的快照，避免刷新后仍显示原处理人。
+            nodes = list(run.template_snapshot["nodes"])
+            node = nodes[run.current_node_index]
+            reviewer_ids = [
                 str(assignee_id) if UUID(str(person_id)) == previous_assignee_id else str(person_id)
                 for person_id in node["reviewer_ids"]
             ]
+            nodes[run.current_node_index] = {**node, "reviewer_ids": reviewer_ids}
+            run.template_snapshot = {**run.template_snapshot, "nodes": nodes}
             revision = await session.get(DocumentControlRevision, doc.id)
             if revision is not None and revision.reviewer_id == previous_assignee_id:
                 revision.reviewer_id = assignee_id

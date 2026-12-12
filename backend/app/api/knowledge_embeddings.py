@@ -13,6 +13,7 @@ from app.schemas.knowledge_embeddings import (
     EmbeddingProfilesView,
 )
 from app.services.embedding_profiles import EmbeddingProfiles
+from app.services.model_discovery import DimensionRequest
 
 router = APIRouter(prefix="/api/admin/knowledge-embedding", tags=["知识库嵌入配置"])
 
@@ -22,6 +23,14 @@ def _profiles(request: Request, response: Response) -> EmbeddingProfiles:
     response.headers["Cache-Control"] = "no-store"
     profiles: EmbeddingProfiles = request.app.state.embedding_profiles
     return profiles
+
+
+@router.post("/measure")
+async def measure_dimensions(
+    body: DimensionRequest, request: Request, response: Response, identity: SystemAdminDependency,
+) -> EmbeddingConnectionTest:
+    """无需预填维度即可实测选中模型。"""
+    return await _profiles(request, response).measure(body.url, body.model, body.api_key)
 
 
 @router.get("", response_model=EmbeddingProfilesView)

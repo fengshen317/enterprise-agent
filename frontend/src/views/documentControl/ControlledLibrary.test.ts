@@ -134,8 +134,17 @@ it('库级解析策略保存后，日志页读取真实时间线', async () => {
     await flushPromises()
     expect(view.findAll('button').some(button => button.text() === '模型与解析')).toBe(true)
     await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
-    expect(view.get('[aria-label="解析配置"]').text()).toContain('模型配置 → 向量模型')
+    expect(view.get('[aria-label="解析配置"]').text()).toContain('文档识别')
+    expect(view.get('[aria-label="解析配置"]').text()).toContain('分块策略')
+    expect(view.findAll('button').some(button => button.text() === '上传到目录')).toBe(false)
     expect(view.get('[aria-label="解析配置"]').text()).toContain('暂无可选视觉模型档案')
+    expect((view.get('input[min="256"]').element as HTMLInputElement).value).toBe('768')
+    await view.get('[data-preset="detail"]').trigger('click')
+    expect((view.get('input[min="256"]').element as HTMLInputElement).value).toBe('320')
+    expect(view.get('[aria-label="分块示意"]').text()).toContain('32')
+    await view.get('[data-preset="balanced"]').trigger('click')
+    expect((view.get('input[min="0"][max="128"]').element as HTMLInputElement).value).toBe('64')
+    await view.findAll('button').find(button => button.text() === '撤销更改')!.trigger('click')
     expect((view.get('input[min="256"]').element as HTMLInputElement).value).toBe('768')
     await view.get('input[min="256"]').setValue('1024')
     await view.get('[aria-label="解析配置"] form').trigger('submit')
@@ -164,6 +173,8 @@ it('管理员可从解析配置批量重解析现行原件', async () => {
     await flushPromises()
     await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
     await view.findAll('button').find(button => button.text() === '重新解析全部现行文件')!.trigger('click')
+    expect(knowledge.reparseAllDocuments).not.toHaveBeenCalled()
+    await view.findAll('button').find(button => button.text() === '确认重新解析')!.trigger('click')
     await flushPromises()
     expect(knowledge.reparseAllDocuments).toHaveBeenCalledExactlyOnceWith('quality')
     expect(view.text()).toContain('已为 1 份现行文件安排重新解析')
@@ -206,9 +217,12 @@ it('文档工作台按原型展示六列与真实文控状态筛选', async () =
   try {
     await flushPromises()
     expect(view.findAll('thead th').map(cell => cell.text())).toEqual([
-      '文件名称 / 归档路径', '文控状态', '版本', '责任部门', '知识能力', '操作',
+      '文件名称 / 归档路径', '当前进度', '现行版', '当前处理人', '知识检索', '操作',
     ])
-    expect(view.findAll('tbody tr')).toHaveLength(2)
+    expect(view.findAll('tbody tr')).toHaveLength(1)
+    expect(view.get('tbody tr').text()).toContain('V2')
+    expect(view.get('tbody tr').text()).toContain('V3')
+    expect(view.find('.document-control__workflow-strip').exists()).toBe(false)
     expect(view.get('[aria-label="按文控状态筛选"]').text()).toContain('待审核 1')
     await view.findAll('[aria-label="按文控状态筛选"] button')
       .find(button => button.text().startsWith('待审核'))!.trigger('click')
@@ -319,7 +333,9 @@ it('解析完成后从待处理列表直接选择审批人并送审', async () =
     latest = draft
     await vi.advanceTimersByTimeAsync(5000)
     expect(row.text()).toContain('待送审')
-    await row.findAll('button').find(button => button.text() === '提交审批')!.trigger('click')
+    const submit = row.findAll('button').find(button => button.text() === '提交审批')!
+    expect(submit.element.closest('details')).toBeNull()
+    await submit.trigger('click')
     const dialog = view.get('dialog')
     expect(dialog.text()).toContain(draft.name)
     expect(dialog.get('button[type="submit"]').attributes('disabled')).toBeDefined()

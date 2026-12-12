@@ -1,6 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { expect, it, vi } from 'vitest'
 import * as api from '../api/personalModels'
+import { readModels } from '../api/modelDiscovery'
+vi.mock('../api/modelDiscovery', () => ({ readModels: vi.fn(), modelLimits: vi.fn() }))
 import ModelProfilesPanel from './ModelProfilesPanel.vue'
 
 vi.mock('../api/personalModels', () => ({
@@ -15,7 +17,8 @@ it('成员用个人凭据发现模型，保存为本人默认并恢复公共模�
   vi.mocked(api.listPersonalModels).mockResolvedValue({ profiles: [], shared_default: shared })
   vi.mocked(api.personalProviders).mockResolvedValue([{ id: 'mimo', label: '小米 MiMo', base_url: profile.base_url,
     docs_url: 'https://mimo.mi.com/', supports_discovery: true }])
-  vi.mocked(api.discoverPersonalModels).mockResolvedValue([profile.model_id])
+  vi.mocked(readModels).mockResolvedValue([{ id: profile.model_id, kind: '语言', inferred: false,
+    context: null, max_input: null, max_output: null, dimensions: null }])
   vi.mocked(api.addPersonalModel).mockResolvedValue({ profiles: [profile], shared_default: shared })
   vi.mocked(api.followSharedModel).mockResolvedValue({ profiles: [{ ...profile, active: false }], shared_default: shared })
   const view = mount(ModelProfilesPanel, { props: { personal: true, disabled: false, revision: 0 }, attachTo: document.body })
@@ -33,7 +36,7 @@ it('成员用个人凭据发现模型，保存为本人默认并恢复公共模�
     await view.get('#model-api-key').setValue('personal-secret')
     await button('获取模型').trigger('click')
     await flushPromises()
-    expect(api.discoverPersonalModels).toHaveBeenCalledWith('mimo', 'personal-secret')
+    expect(readModels).toHaveBeenCalledWith(profile.base_url, 'personal-secret', true)
     await view.get('form').trigger('submit')
     await flushPromises()
     expect(api.addPersonalModel).toHaveBeenCalledWith({

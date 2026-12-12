@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import {
-  acknowledgeControlIssue, canSubmitControlRevision, decideControlledVersion, reassignControlTask, releaseControlledVersion, resendControlledVersion, sendControlReminder, waiveControlReceipt, revisionLabels, submitControlledVersion,
+  acknowledgeControlIssue, getLibraryWorkflow, canSubmitControlRevision, decideControlledVersion, reassignControlTask, releaseControlledVersion, resendControlledVersion, sendControlReminder, waiveControlReceipt, revisionLabels, submitControlledVersion,
   type ApprovalNodeProgress, type LibraryWorkflow, type ReceiptTask, type ReviewTask, type RevisionStatus,
 } from '../../api/documentControl'
 import {
@@ -38,7 +38,8 @@ const emit = defineEmits<{ close: []; updated: [message: string]; revise: [paren
 const versions = ref<KnowledgeDocument[]>([])
 const selected = ref<KnowledgeDocument>()
 const current = computed(() => versions.value.find(item => item.is_current))
-const revision = computed(() => props.workflow?.revisions.find(item => item.document_id === selected.value?.id))
+const reviewWorkflow = ref<LibraryWorkflow>()
+const revision = computed(() => (props.workflow ?? reviewWorkflow.value)?.revisions.find(item => item.document_id === selected.value?.id))
 const reminderReason = ref('请尽快处理该审批')
 const issue = computed(() => props.workflow?.issues.find(item => item.document_id === selected.value?.id))
 const issues = computed(() => props.workflow?.issues.filter(item => item.document_id === selected.value?.id) ?? [])
@@ -49,42 +50,45 @@ const activeStatus = computed<RevisionStatus>(() => {
 const processSteps = computed(() => {
   const status = activeStatus.value
   const recipients = issues.value.flatMap(item => item.recipients)
-  const receiptNeeded = recipients.length > 0
-  const receiptDone = receiptNeeded && recipients.every(item => item.acknowledged_at || item.waived_at)
-  const nodes = revision.value?.approval_nodes ?? []
-  if (nodes.length) {
-    return [
-      { label: '原件已提交', done: status !== 'draft', current: status === 'draft' },
-      ...nodes.map(node => ({
-        label: node.name + (node.decision_mode === 'all' ? ' · 会签' : ' · 或签'),
-        done: node.status === 'completed',
-        current: ['current', 'returned', 'needs_reassignment'].includes(node.status),
-      })),
-      {
-        label: status === 'approved' && revision.value?.scheduled_release_status === 'queued'
-          ? '待生效 · ' + (revision.value.scheduled_release_at ? timeLabel(revision.value.scheduled_release_at) : '预约中')
-          : '待发布',
-        done: ['released', 'superseded'].includes(status), current: status === 'approved',
-      },
-      { label: '正式生效', done: ['released', 'superseded'].includes(status), current: false },
-      { label: '签收', done: receiptDone || !receiptNeeded, current: status === 'released' && receiptNeeded && !receiptDone },
-    ]
-  }
-  return [
-    { label: '草稿', done: status !== 'draft', current: status === 'draft' },
-    { label: '审批', done: ['approved', 'released', 'superseded'].includes(status), current: status === 'review' || status === 'returned' },
-    {
-      label: status === 'approved' && revision.value?.scheduled_release_status === 'queued'
-        ? '待生效 · ' + (revision.value.scheduled_release_at ? timeLabel(revision.value.scheduled_release_at) : '预约中')
-        : '待发布',
-      done: ['released', 'superseded'].includes(status), current: status === 'approved',
-    },
-    { label: '正式生效', done: ['released', 'superseded'].includes(status), current: false },
-    { label: '签收', done: receiptDone || !receiptNeeded, current: status === 'released' && receiptNeeded && !receiptDone },
+  if (props.receipt) return [
+    { label: '已发放', done: true, current: false },
+    { label: props.receipt.acknowledged_at ? '已签收' : '待我签收', done: !!props.receipt.acknowledged_at, current: !props.receipt.acknowledged_at },
   ]
+  const effective = ['released', 'superseded'].includes(status)
+  const receiptDone = recipients.every(item => item.acknowledged_at || item.waived_at)
+  const nodes = revision.value?.approval_nodes ?? []
+  const direct = props.workflow?.settings?.publish_mode === 'direct' && !nodes.length && !revision.value?.reviewer_id
+  const drafting = status === 'draft' || status === 'returned'
+  const steps = [{ label: drafting ? (status === 'returned' ? '退回修改' : '草稿') : '已提交', done: !drafting, current: drafting }]
+  if (!direct) {
+    if (nodes.length) {
+      steps.push(...nodes.map(node => ({
+        label: node.name + (node.decision_mode === 'all' ? ' · 会签' : ' · 或签'),
+        done: node.status === 'completed' && !drafting,
+        current: status === 'review' && ['current', 'needs_reassignment'].includes(node.status),
+      })))
+    } else {
+      steps.push({ label: '审批', done: effective || status === 'approved', current: status === 'review' })
+    }
+  }
+  steps.push(
+    { label: status === 'approved' && revision.value?.scheduled_release_status === 'queued' ? '待生效' : '发布',
+      done: effective, current: status === 'approved' },
+    { label: '正式生效', done: effective, current: false },
+  )
+  if (recipients.length || (!effective && props.workflow?.settings?.require_acknowledgment)) {
+    steps.push({ label: '签收', done: !!recipients.length && receiptDone, current: effective && !receiptDone })
+  }
+  if (effective && props.workflow) steps.push({ label: status === 'superseded' ? '转入历史' : '已办结', done: receiptDone, current: false })
+  return steps
 })
 const currentNode = computed(() => {
-  if (activeStatus.value === 'draft') return '待送审'
+  if (props.receipt) return props.receipt.acknowledged_at ? '已签收' : '待我签收'
+  if (activeStatus.value === 'draft') {
+    if (selected.value?.original_available === false) return '原件保存失败，请重新上传'
+    if (selected.value && documentProcessing(selected.value.status)) return '解析中，完成后可提交'
+    return props.workflow?.settings?.publish_mode === 'direct' ? '待提交发布' : '待送审'
+  }
   if (activeStatus.value === 'review') {
     if (revision.value?.approval_nodes?.some(node => node.status === 'needs_reassignment')) {
       return `${revision.value.current_node_name || '当前节点'} · 待改派审批人`
@@ -145,7 +149,7 @@ const paginationChanged = computed(() => baselinePages.value !== null && targetP
 const office = ref<OfficeComparison>()
 const officeBusy = ref(false)
 const officeError = ref('')
-const diffText = ref<HTMLPreElement>()
+const diffText = ref<HTMLElement>()
 const changeIndex = ref(-1)
 const loading = ref(false)
 const loadError = ref('')
@@ -198,6 +202,11 @@ async function load(): Promise<void> {
     if (!alive) return
     selected.value = doc
     if (props.receipt) return
+    if (props.review) {
+      // 待办详情也使用后端授权的流程快照，避免把多级审核展示成固定单节点。
+      reviewWorkflow.value = await getLibraryWorkflow(props.review.kb_id).catch(() => undefined)
+      if (!alive) return
+    }
     const rows = await listDocumentVersions(doc.id).catch((value: unknown) => {
       if (alive) historyError.value = value instanceof Error ? value.message : '无法读取版本记录'
       return [doc]
@@ -295,11 +304,34 @@ async function openOfficeComparison(): Promise<void> {
 }
 
 function kind(line: string): string {
-  if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) return 'heading'
+  if (line.startsWith('@@')) return 'heading'
   if (line.startsWith('+')) return 'added'
   if (line.startsWith('-')) return 'removed'
   return 'context'
 }
+
+const diffRows = computed(() => {
+  const rows: { before: string, after: string, change: boolean, heading?: boolean }[] = []
+  const lines = content.value?.lines ?? []
+  let index = lines[0]?.startsWith('--- ') && lines[1]?.startsWith('+++ ') ? 2 : 0
+  while (index < lines.length) {
+    const line = lines[index]
+    if (kind(line) === 'heading' || kind(line) === 'context') {
+      rows.push({ before: line, after: line, change: false, heading: kind(line) === 'heading' })
+      index++
+      continue
+    }
+    // 相邻删除、插入属于同一段修改，缺失一侧留空，后文重新对齐。
+    const removed: string[] = []
+    const added: string[] = []
+    while (lines[index]?.startsWith('-')) removed.push(lines[index++])
+    while (lines[index]?.startsWith('+')) added.push(lines[index++])
+    for (let i = 0; i < Math.max(removed.length, added.length); i++) {
+      rows.push({ before: removed[i] ?? '', after: added[i] ?? '', change: true })
+    }
+  }
+  return rows
+})
 
 function moveChange(direction: -1 | 1): void {
   const list = diffText.value?.querySelectorAll<HTMLElement>('[data-change="start"]')
@@ -521,7 +553,7 @@ onBeforeUnmount(() => { alive = false })
   <ControlDialog
     :title="review ? '审批工作单' : receipt ? '收文详情' : '文件详情'"
     :busy="busy"
-    :wide="showChunks && tab === 'original'"
+    wide
     @close="emit('close')"
   >
     <p
@@ -583,7 +615,9 @@ onBeforeUnmount(() => { alive = false })
       >
         <div class="document-control__flow-current">
           <strong>当前节点：{{ currentNode }}</strong>
-          <span>{{ elapsedSince(nodeSince) }}</span>
+          <span v-if="current">现行 V{{ current.version_number ?? 1 }} · {{ current.searchable ? '可检索' : '检索未就绪' }}</span>
+          <span v-if="revision?.approval_round">第 {{ revision.approval_round }} 轮</span>
+          <span v-if="nodeSince && !['released', 'superseded'].includes(activeStatus)">{{ elapsedSince(nodeSince) }}</span>
         </div>
         <ol>
           <li
@@ -595,95 +629,95 @@ onBeforeUnmount(() => { alive = false })
             {{ step.label }}
           </li>
         </ol>
-        <div
-          v-if="revision?.approval_nodes?.length"
-          class="document-control__flow-details"
-        >
-          <article
-            v-for="node in revision.approval_nodes"
-            :key="node.index"
-            :data-state="node.status"
-          >
-            <strong>节点 {{ node.index + 1 }} · {{ node.name }}</strong>
-            <span>{{ node.status === 'completed' ? '已完成' : node.status === 'current' ? '当前处理' : node.status === 'returned' ? '已退回' : node.status === 'needs_reassignment' ? '待改派' : '尚未开始' }}</span>
-            <small v-if="node.entered_at">进入 {{ timeLabel(node.entered_at) }}<template v-if="node.due_at"> · 截止 {{ timeLabel(node.due_at) }}</template></small>
-            <small v-else>等待前序节点通过</small>
-            <ul>
-              <li
-                v-for="task in node.tasks"
-                :key="task.user_id"
-              >
-                {{ task.display_name }} · {{ task.status === 'approved' ? '已同意' : task.status === 'returned' ? '已退回' : task.status === 'closed' ? '无需处理' : '待处理' }}
-                <small v-if="task.comment">{{ task.comment }}</small>
-                <button
-                  v-if="canManage && node.status === 'current' && task.status === 'pending' && task.task_id"
-                  type="button"
-                  :disabled="busy || !reminderReason.trim()"
-                  @click="remind(task)"
-                >
-                  催办
-                </button>
-              </li>
-            </ul>
-            <label
-              v-if="canManage && node.status === 'current'"
-              class="document-control__reminder-reason"
+        <details v-if="revision?.approval_nodes?.length">
+          <summary>流程记录 · {{ revision.approval_nodes.length }} 个审批节点</summary>
+          <div class="document-control__flow-details">
+            <article
+              v-for="node in revision.approval_nodes"
+              :key="node.index"
+              :data-state="node.status"
             >
-              催办内容
-              <input
-                v-model.trim="reminderReason"
-                maxlength="500"
-                :disabled="busy"
-              />
-            </label>
-            <div
-              v-if="canManage && node.status === 'needs_reassignment'"
-              class="document-control__reassignment"
-            >
-              <label>
-                新审批人
-                <select
-                  v-model="reassignmentTarget"
-                  :disabled="busy"
+              <strong>节点 {{ node.index + 1 }} · {{ node.name }}</strong>
+              <span>{{ node.status === 'completed' ? '已完成' : node.status === 'current' ? '当前处理' : node.status === 'returned' ? '已退回' : node.status === 'needs_reassignment' ? '待改派' : '尚未开始' }}</span>
+              <small v-if="node.entered_at">进入 {{ timeLabel(node.entered_at) }}<template v-if="node.due_at"> · 截止 {{ timeLabel(node.due_at) }}</template></small>
+              <small v-else>等待前序节点通过</small>
+              <ul>
+                <li
+                  v-for="task in node.tasks"
+                  :key="task.user_id"
                 >
-                  <option value="">选择有效审批成员</option>
-                  <option
-                    v-for="member in reviewers"
-                    :key="member.user_id"
-                    :value="member.user_id"
+                  {{ task.display_name }} · {{ task.status === 'approved' ? '已同意' : task.status === 'returned' ? '已退回' : task.status === 'closed' ? '无需处理' : '待处理' }}
+                  <small v-if="task.comment">{{ task.comment }}</small>
+                  <button
+                    v-if="canManage && node.status === 'current' && task.status === 'pending' && task.task_id"
+                    type="button"
+                    :disabled="busy || !reminderReason.trim()"
+                    @click="remind(task)"
                   >
-                    {{ member.display_name }}
-                  </option>
-                </select>
-              </label>
-              <label>
-                改派原因
+                    催办
+                  </button>
+                </li>
+              </ul>
+              <label
+                v-if="canManage && node.status === 'current'"
+                class="document-control__reminder-reason"
+              >
+                催办内容
                 <input
-                  v-model.trim="reassignmentReason"
-                  maxlength="1000"
+                  v-model.trim="reminderReason"
+                  maxlength="500"
                   :disabled="busy"
-                  placeholder="例如：原审批人已调离该部门"
                 />
               </label>
-              <button
-                v-for="task in node.tasks.filter(item => item.status === 'pending' && item.task_id && !item.eligible)"
-                :key="task.task_id ?? task.user_id"
-                type="button"
-                class="document-control__primary"
-                :disabled="busy || !reassignmentTarget || !reassignmentReason.trim()"
-                @click="reassign(task)"
+              <div
+                v-if="canManage && node.status === 'needs_reassignment'"
+                class="document-control__reassignment"
               >
-                改派 {{ task.display_name }}
-              </button>
-            </div>
-          </article>
-        </div>
-        <section
+                <label>
+                  新审批人
+                  <select
+                    v-model="reassignmentTarget"
+                    :disabled="busy"
+                  >
+                    <option value="">选择有效审批成员</option>
+                    <option
+                      v-for="member in reviewers"
+                      :key="member.user_id"
+                      :value="member.user_id"
+                    >
+                      {{ member.display_name }}
+                    </option>
+                  </select>
+                </label>
+                <label>
+                  改派原因
+                  <input
+                    v-model.trim="reassignmentReason"
+                    maxlength="1000"
+                    :disabled="busy"
+                    placeholder="例如：原审批人已调离该部门"
+                  />
+                </label>
+                <button
+                  v-for="task in node.tasks.filter(item => item.status === 'pending' && item.task_id && !item.eligible)"
+                  :key="task.task_id ?? task.user_id"
+                  type="button"
+                  class="document-control__primary"
+                  :disabled="busy || !reassignmentTarget || !reassignmentReason.trim()"
+                  @click="reassign(task)"
+                >
+                  改派 {{ task.display_name }}
+                </button>
+              </div>
+            </article>
+          </div>
+        </details>
+        <details
           v-if="issues.length"
           class="document-control__receipt-batches"
           aria-label="发布和签收批次"
         >
-          <h3>发布与签收批次</h3>
+          <summary>发布与签收批次 · {{ issues.length }} 批</summary>
           <article
             v-for="batch in issues"
             :key="batch.id"
@@ -755,7 +789,7 @@ onBeforeUnmount(() => { alive = false })
               placeholder="填写审批或业务原因"
             />
           </label>
-        </section>
+        </details>
         <p v-if="selected.status === 'failed'">
           解析失败不阻止查看原件和审批；发布后解析完成前，该版本暂不可用于问答。
         </p>
@@ -786,11 +820,13 @@ onBeforeUnmount(() => { alive = false })
       >
         变更说明 · {{ selected.change_summary }}
       </p>
-      <section
+      <details
         v-if="canManage"
+        :open="selected.status === 'failed'"
         class="document-control__parsing"
         aria-label="解析诊断"
       >
+        <summary>知识解析 · {{ parseStage(selected) }} · {{ selected.chunk_count }} 个分块</summary>
         <header class="document-control__parsing-head">
           <div>
             <h3>解析诊断</h3>
@@ -852,410 +888,434 @@ onBeforeUnmount(() => { alive = false })
         >
           {{ parseError }}
         </p>
-      </section>
-      <div class="document-control__toolbar document-control__toolbar--version">
-        <div
-          class="document-control__segments"
-          aria-label="文件详情视图"
-        >
-          <button
-            type="button"
-            :aria-pressed="tab === 'original'"
-            @click="tab = 'original'"
-          >
-            文件原文
-          </button>
-          <button
-            v-if="!receipt"
-            type="button"
-            :aria-expanded="showChunks"
-            :aria-controls="showChunks ? chunksPanelId : undefined"
-            @click="toggleChunks"
-          >
-            {{ showChunks ? '收起分块明细' : '查看分块明细' }}
-          </button>
-          <button
-            v-if="canCompare"
-            type="button"
-            :aria-pressed="tab === 'diff'"
-            @click="tab = 'diff'"
-          >
-            版本比对
-          </button>
-        </div>
-        <label
-          v-if="!review && !receipt && versions.length > 1"
-          class="document-control__version-select"
-        >版本记录
-          <select
-            :value="selected.id"
-            :disabled="busy"
-            @change="selectVersion"
-          >
-            <option
-              v-for="version in versions"
-              :key="version.id"
-              :value="version.id"
-            >
-              V{{ version.version_number ?? 1 }}{{ version.is_current ? ' · 现行版' : '' }} · {{ timeLabel(version.created_at) }}
-            </option>
-          </select>
-        </label>
-      </div>
+      </details>
       <div
-        v-if="tab === 'original'"
-        class="document-control__source-review"
-        :class="{ 'document-control__source-review--split': showChunks }"
-        :data-mobile-pane="mobilePane"
+        class="document-control__workspace"
+        :class="{ 'document-control__workspace--action': !showChunks && (canReview || canSubmit || receipt || (canPublish && activeStatus === 'approved')) }"
       >
-        <div
-          v-if="showChunks"
-          class="document-control__source-review-switch"
-          aria-label="原文与分块视图"
-        >
-          <button
-            type="button"
-            :aria-pressed="mobilePane === 'original'"
-            @click="mobilePane = 'original'"
-          >
-            原文
-          </button>
-          <button
-            type="button"
-            :aria-pressed="mobilePane === 'chunks'"
-            @click="mobilePane = 'chunks'"
-          >
-            分块
-          </button>
-        </div>
-        <DocumentPreview
-          :key="selected.id"
-          :document="selected"
-          :initial-page="selected.id === documentId ? initialPage : undefined"
-          :selected-chunk="selectedChunk"
-          :interactive-pdf="showChunks"
-          embedded
-        />
-        <ControlChunks
-          v-if="showChunks"
-          :id="chunksPanelId"
-          :key="selected.id"
-          :document-id="selected.id"
-          :version-number="selected.version_number ?? 1"
-          :selected-number="selectedChunkNumber"
-          @select="selectChunk"
-          @clear="clearSelectedChunk"
-        />
-      </div>
-      <section
-        v-else
-        class="document-control__diff"
-        aria-label="正文差异"
-        :aria-busy="contentLoading"
-      >
-        <h3>{{ baselineVersion?.version_number ? `V${baselineVersion.version_number}` : '比对基线' }} → V{{ comparisonTarget?.version_number ?? 1 }}</h3>
-        <div
-          v-if="!pinnedComparison && versions.length > 1"
-          class="document-control__form-grid"
-        >
-          <label class="document-control__version-select">基线版本
-            <select
-              :value="baseline"
-              @change="selectComparisonVersion('baseline', $event)"
+        <div class="document-control__reading">
+          <div class="document-control__toolbar document-control__toolbar--version">
+            <div
+              class="document-control__segments"
+              aria-label="文件详情视图"
             >
-              <option
-                v-for="version in versions"
-                :key="version.id"
-                :value="version.id"
-              >V{{ version.version_number ?? 1 }}</option>
-            </select>
-          </label>
-          <label class="document-control__version-select">目标版本
-            <select
-              :value="comparisonTarget?.id"
-              @change="selectComparisonVersion('target', $event)"
-            >
-              <option
-                v-for="version in versions"
-                :key="version.id"
-                :value="version.id"
-              >V{{ version.version_number ?? 1 }}</option>
-            </select>
-          </label>
-        </div>
-        <div class="document-control__actions">
-          <button
-            v-if="canUseOfficeComparison"
-            type="button"
-            :disabled="officeBusy"
-            @click="office ? office = undefined : openOfficeComparison()"
-          >
-            {{ office ? '收起 Word 红线' : '查看 Word 红线' }}
-          </button>
-          <button
-            v-if="baselineVersion && comparisonTarget"
-            type="button"
-            :aria-expanded="showOriginals"
-            @click="showOriginals = !showOriginals"
-          >
-            {{ showOriginals ? '收起两版原文' : '并排核对原文' }}
-          </button>
-        </div>
-        <p
-          v-if="officeError"
-          class="document-control__error"
-          role="alert"
-        >
-          {{ officeError }}
-        </p>
-        <OfficeEditor
-          v-if="office"
-          :configuration="office"
-          :comparison="office.comparison"
-          @error="officeError = $event"
-        />
-        <p
-          v-if="showOriginals && paginationChanged"
-          class="document-control__notice"
-          role="status"
-        >
-          预览页数从 {{ baselinePages }} 页变为 {{ targetPages }} 页，请核对分页和引用页码。
-        </p>
-        <div
-          v-if="showOriginals && baselineVersion && comparisonTarget"
-          class="document-control__compare-originals"
-        >
-          <div>
-            <h4>V{{ baselineVersion.version_number ?? 1 }} 原文<span v-if="baselinePages !== null"> · {{ baselinePages }} 页</span></h4>
-            <DocumentPreview
-              :key="baselineVersion.id"
-              :document="baselineVersion"
-              embedded
-            />
-          </div>
-          <div>
-            <h4>V{{ comparisonTarget.version_number ?? 1 }} 原文<span v-if="targetPages !== null"> · {{ targetPages }} 页</span></h4>
-            <DocumentPreview
-              :key="comparisonTarget.id"
-              :document="comparisonTarget"
-              embedded
-            />
-          </div>
-        </div>
-        <p
-          v-if="contentLoading"
-          role="status"
-        >
-          正在读取正文差异…
-        </p>
-        <p
-          v-else-if="contentError"
-          class="document-control__error"
-          role="alert"
-        >
-          {{ contentError }} <button
-            type="button"
-            @click="retryDiff++"
-          >
-            重试
-          </button>
-        </p>
-        <template v-else-if="content">
-          <p
-            v-if="content.coverage"
-            class="document-control__muted"
-          >
-            {{ content.coverage }}
-          </p>
-          <p
-            v-if="content.truncated"
-            class="document-control__muted"
-          >
-            显示了部分差异，请同时核对原件。
-          </p>
-          <div
-            v-if="content.lines.some(line => line.startsWith('@@'))"
-            class="document-control__actions"
-          >
-            <button
-              type="button"
-              @click="moveChange(-1)"
-            >
-              上一处变更
-            </button>
-            <button
-              type="button"
-              @click="moveChange(1)"
-            >
-              下一处变更
-            </button>
-          </div>
-          <pre
-            v-if="content.lines.length"
-            ref="diffText"
-          ><span
-v-for="(line, index) in content.lines"
-                                                 :key="index"
-:data-kind="kind(line)"
-:data-change="line.startsWith('@@') ? 'start' : undefined"
-:tabindex="line.startsWith('@@') ? -1 : undefined"
-          >{{ line }}{{ '\n' }}</span></pre>
-          <p v-else-if="content.source === 'identical'">
-            两份原件内容完全相同。
-          </p>
-          <p v-else-if="content.source === 'visual_only'">
-            请并排核对两份原文。
-          </p>
-          <p v-else-if="!content.truncated">
-            在本次比较覆盖的内容中未发现差异。
-          </p>
-        </template>
-      </section>
-      <p
-        v-if="review && !review.expected_current_id"
-        class="document-control__muted"
-      >
-        这是首版文件，请核对原文。
-      </p>
-      <p
-        v-if="!canManage && documentProcessing(selected.status)"
-        class="document-control__muted"
-        role="status"
-      >
-        文件正在解析，完成后自动更新此页。
-      </p>
-
-      <div
-        v-if="receipt?.acknowledged_at"
-        class="document-control__notice"
-        role="status"
-      >
-        已签收于 {{ timeLabel(receipt.acknowledged_at) }}
-      </div>
-      <div
-        v-else-if="receipt"
-        class="document-control__actions document-control__actions--footer"
-      >
-        <button
-          type="button"
-          class="document-control__primary"
-          :disabled="busy"
-          @click="acknowledge"
-        >
-          确认签收
-        </button>
-      </div>
-      <div
-        v-else-if="canReview"
-        class="document-control__form document-control__form--workflow"
-      >
-        <label>审批意见（退回时必填）
-          <textarea
-            v-model="comment"
-            rows="2"
-            maxlength="1000"
-            :disabled="busy"
-          />
-        </label>
-        <div class="document-control__actions">
-          <button
-            type="button"
-            :disabled="busy"
-            @click="decide('return')"
-          >
-            退回补正
-          </button>
-          <button
-            type="button"
-            class="document-control__primary"
-            :disabled="busy || contentLoading"
-            @click="decide('approve')"
-          >
-            批准待发布
-          </button>
-        </div>
-      </div>
-      <ControlReviewForm
-        v-else-if="canSubmit"
-        :key="selected.id"
-        class="document-control__form--workflow"
-        :members="reviewers"
-        :busy="busy"
-        :reassign="revision?.can_reassign"
-        :configured="!!workflow?.settings"
-        :publish-mode="workflow?.settings?.publish_mode"
-        @submit="submit"
-      />
-      <form
-        v-else-if="canPublish && activeStatus === 'approved'"
-        class="document-control__form document-control__form--workflow"
-        @submit.prevent="release"
-      >
-        <fieldset class="document-control__members">
-          <legend>签收对象</legend>
-          <p class="document-control__muted">
-            发布后会收到此版本并可签收；名单不授予文件阅读权限。
-          </p>
-          <input
-            v-model="recipientSearch"
-            type="search"
-            aria-label="搜索接收人"
-            placeholder="搜索接收人"
-            :disabled="busy"
-          />
-          <div class="document-control__member-grid">
+              <button
+                type="button"
+                :aria-pressed="tab === 'original'"
+                @click="tab = 'original'"
+              >
+                文件原文
+              </button>
+              <button
+                v-if="!receipt"
+                type="button"
+                :aria-expanded="showChunks"
+                :aria-controls="showChunks ? chunksPanelId : undefined"
+                @click="toggleChunks"
+              >
+                {{ showChunks ? '收起分块明细' : '查看分块明细' }}
+              </button>
+              <button
+                v-if="canCompare"
+                type="button"
+                :aria-pressed="tab === 'diff'"
+                @click="tab = 'diff'"
+              >
+                版本比对
+              </button>
+            </div>
             <label
-              v-for="member in filteredMembers"
-              :key="member.user_id"
+              v-if="!review && !receipt && versions.length > 1"
+              class="document-control__version-select"
+            >版本记录
+              <select
+                :value="selected.id"
+                :disabled="busy"
+                @change="selectVersion"
+              >
+                <option
+                  v-for="version in versions"
+                  :key="version.id"
+                  :value="version.id"
+                >
+                  V{{ version.version_number ?? 1 }}{{ version.is_current ? ' · 现行版' : '' }} · {{ timeLabel(version.created_at) }}
+                </option>
+              </select>
+            </label>
+          </div>
+          <div
+            v-if="tab === 'original'"
+            class="document-control__source-review"
+            :class="{ 'document-control__source-review--split': showChunks }"
+            :data-mobile-pane="mobilePane"
+          >
+            <div
+              v-if="showChunks"
+              class="document-control__source-review-switch"
+              aria-label="原文与分块视图"
             >
-              <input
-                v-model="recipientIds"
-                type="checkbox"
-                :value="member.user_id"
+              <button
+                type="button"
+                :aria-pressed="mobilePane === 'original'"
+                @click="mobilePane = 'original'"
+              >
+                原文
+              </button>
+              <button
+                type="button"
+                :aria-pressed="mobilePane === 'chunks'"
+                @click="mobilePane = 'chunks'"
+              >
+                分块
+              </button>
+            </div>
+            <DocumentPreview
+              :key="selected.id"
+              :document="selected"
+              :initial-page="selected.id === documentId ? initialPage : undefined"
+              :selected-chunk="selectedChunk"
+              :interactive-pdf="showChunks"
+              embedded
+            />
+            <ControlChunks
+              v-if="showChunks"
+              :id="chunksPanelId"
+              :key="selected.id"
+              :document-id="selected.id"
+              :version-number="selected.version_number ?? 1"
+              :selected-number="selectedChunkNumber"
+              @select="selectChunk"
+              @clear="clearSelectedChunk"
+            />
+          </div>
+          <section
+            v-else
+            class="document-control__diff"
+            aria-label="正文差异"
+            :aria-busy="contentLoading"
+          >
+            <h3>{{ baselineVersion?.version_number ? `V${baselineVersion.version_number}` : '比对基线' }} → V{{ comparisonTarget?.version_number ?? 1 }}</h3>
+            <div
+              v-if="!pinnedComparison && versions.length > 1"
+              class="document-control__form-grid"
+            >
+              <label class="document-control__version-select">基线版本
+                <select
+                  :value="baseline"
+                  @change="selectComparisonVersion('baseline', $event)"
+                >
+                  <option
+                    v-for="version in versions"
+                    :key="version.id"
+                    :value="version.id"
+                  >V{{ version.version_number ?? 1 }}</option>
+                </select>
+              </label>
+              <label class="document-control__version-select">目标版本
+                <select
+                  :value="comparisonTarget?.id"
+                  @change="selectComparisonVersion('target', $event)"
+                >
+                  <option
+                    v-for="version in versions"
+                    :key="version.id"
+                    :value="version.id"
+                  >V{{ version.version_number ?? 1 }}</option>
+                </select>
+              </label>
+            </div>
+            <div class="document-control__actions">
+              <button
+                v-if="canUseOfficeComparison"
+                type="button"
+                :disabled="officeBusy"
+                @click="office ? office = undefined : openOfficeComparison()"
+              >
+                {{ office ? '收起 Word 红线' : '查看 Word 红线' }}
+              </button>
+              <button
+                v-if="baselineVersion && comparisonTarget"
+                type="button"
+                :aria-expanded="showOriginals"
+                @click="showOriginals = !showOriginals"
+              >
+                {{ showOriginals ? '收起两版原文' : '并排核对原文' }}
+              </button>
+            </div>
+            <p
+              v-if="officeError"
+              class="document-control__error"
+              role="alert"
+            >
+              {{ officeError }}
+            </p>
+            <OfficeEditor
+              v-if="office"
+              :configuration="office"
+              :comparison="office.comparison"
+              @error="officeError = $event"
+            />
+            <p
+              v-if="showOriginals && paginationChanged"
+              class="document-control__notice"
+              role="status"
+            >
+              预览页数从 {{ baselinePages }} 页变为 {{ targetPages }} 页，请核对分页和引用页码。
+            </p>
+            <div
+              v-if="showOriginals && baselineVersion && comparisonTarget"
+              class="document-control__compare-originals"
+            >
+              <div>
+                <h4>V{{ baselineVersion.version_number ?? 1 }} 原文<span v-if="baselinePages !== null"> · {{ baselinePages }} 页</span></h4>
+                <DocumentPreview
+                  :key="baselineVersion.id"
+                  :document="baselineVersion"
+                  embedded
+                />
+              </div>
+              <div>
+                <h4>V{{ comparisonTarget.version_number ?? 1 }} 原文<span v-if="targetPages !== null"> · {{ targetPages }} 页</span></h4>
+                <DocumentPreview
+                  :key="comparisonTarget.id"
+                  :document="comparisonTarget"
+                  embedded
+                />
+              </div>
+            </div>
+            <p
+              v-if="contentLoading"
+              role="status"
+            >
+              正在读取正文差异…
+            </p>
+            <p
+              v-else-if="contentError"
+              class="document-control__error"
+              role="alert"
+            >
+              {{ contentError }} <button
+                type="button"
+                @click="retryDiff++"
+              >
+                重试
+              </button>
+            </p>
+            <template v-else-if="content">
+              <p
+                v-if="content.coverage"
+                class="document-control__muted"
+              >
+                {{ content.coverage }}
+              </p>
+              <p
+                v-if="content.truncated"
+                class="document-control__muted"
+              >
+                显示了部分差异，请同时核对原件。
+              </p>
+              <div
+                v-if="content.lines.some(line => line.startsWith('@@'))"
+                class="document-control__actions"
+              >
+                <button
+                  type="button"
+                  @click="moveChange(-1)"
+                >
+                  上一处变更
+                </button>
+                <button
+                  type="button"
+                  @click="moveChange(1)"
+                >
+                  下一处变更
+                </button>
+              </div>
+              <div
+                v-if="content.lines.length"
+                ref="diffText"
+                class="document-control__parallel"
+                aria-label="并排正文差异"
+              >
+                <strong>修改前 · V{{ baselineVersion?.version_number ?? '—' }}</strong>
+                <strong>修改后 · V{{ comparisonTarget?.version_number ?? '—' }}</strong>
+                <template
+                  v-for="(row, index) in diffRows"
+                  :key="index"
+                >
+                  <small
+                    v-if="row.heading"
+                    data-change="start"
+                    tabindex="-1"
+                  >{{ row.before }}</small>
+                  <template v-else>
+                    <span :data-kind="row.change && row.before ? 'removed' : 'context'">{{ row.before }}</span>
+                    <span :data-kind="row.change && row.after ? 'added' : 'context'">{{ row.after }}</span>
+                  </template>
+                </template>
+              </div>
+              <p v-else-if="content.source === 'identical'">
+                两份原件内容完全相同。
+              </p>
+              <p v-else-if="content.source === 'visual_only'">
+                请并排核对两份原文。
+              </p>
+              <p v-else-if="!content.truncated">
+                在本次比较覆盖的内容中未发现差异。
+              </p>
+            </template>
+          </section>
+          <p
+            v-if="review && !review.expected_current_id"
+            class="document-control__muted"
+          >
+            这是首版文件，请核对原文。
+          </p>
+          <p
+            v-if="!canManage && documentProcessing(selected.status)"
+            class="document-control__muted"
+            role="status"
+          >
+            文件正在解析，完成后自动更新此页。
+          </p>
+        </div>
+        <div class="document-control__decision">
+          <h3 v-if="canReview || canSubmit || receipt || (canPublish && activeStatus === 'approved')">
+            {{ receipt ? '收文确认' : canReview ? '处理审批' : canSubmit ? '提交版本' : '发布与发放' }}
+          </h3>
+          <div
+            v-if="receipt?.acknowledged_at"
+            class="document-control__notice"
+            role="status"
+          >
+            已签收于 {{ timeLabel(receipt.acknowledged_at) }}
+          </div>
+          <div
+            v-else-if="receipt"
+            class="document-control__actions document-control__actions--footer"
+          >
+            <button
+              type="button"
+              class="document-control__primary"
+              :disabled="busy"
+              @click="acknowledge"
+            >
+              确认签收
+            </button>
+          </div>
+          <div
+            v-else-if="canReview"
+            class="document-control__form document-control__form--workflow"
+          >
+            <label>审批意见（退回时必填）
+              <textarea
+                v-model="comment"
+                rows="2"
+                maxlength="1000"
                 :disabled="busy"
               />
-              {{ member.display_name }}
             </label>
-            <p
-              v-if="!filteredMembers.length"
-              class="document-control__muted"
-            >
-              暂无匹配成员。
-            </p>
+            <div class="document-control__actions">
+              <button
+                type="button"
+                :disabled="busy"
+                @click="decide('return')"
+              >
+                退回补正
+              </button>
+              <button
+                type="button"
+                class="document-control__primary"
+                :disabled="busy || contentLoading"
+                @click="decide('approve')"
+              >
+                批准待发布
+              </button>
+            </div>
           </div>
-        </fieldset>
-        <label
-          v-if="workflow?.settings?.allow_scheduled_release !== false"
-          class="document-control__scheduled-release"
-        >
-          预约生效时间（留空表示立即生效）
-          <input
-            v-model="releaseAt"
-            type="datetime-local"
-            :disabled="busy"
+          <ControlReviewForm
+            v-else-if="canSubmit"
+            :key="selected.id"
+            class="document-control__form--workflow"
+            :members="reviewers"
+            :busy="busy"
+            :reassign="revision?.can_reassign"
+            :configured="!!workflow?.settings"
+            :publish-mode="workflow?.settings?.publish_mode"
+            @submit="submit"
           />
-          <small v-if="revision?.scheduled_release_status === 'failed'">
-            上次预约失败（{{ revision.scheduled_release_error || '执行条件发生变化' }}）。请检查现行基线和权限后重新安排。
-          </small>
-        </label>
-        <div class="document-control__actions">
-          <span class="document-control__muted">已选 {{ recipientIds.length }} 人，{{ releaseAt ? '按预约时间生效' : '立即生效' }}。签收{{ workflow?.settings?.require_acknowledgment ? '必需' : '按需' }}。</span>
-          <button
-            type="submit"
-            class="document-control__primary"
-            :disabled="busy || (!recipientIds.length && workflow?.settings?.require_acknowledgment === true)"
+          <form
+            v-else-if="canPublish && activeStatus === 'approved'"
+            class="document-control__form document-control__form--workflow"
+            @submit.prevent="release"
           >
-            {{ releaseAt ? '预约发布' : recipientIds.length ? '发布并发放' : '直接发布' }}
-          </button>
+            <fieldset class="document-control__members">
+              <legend>签收对象</legend>
+              <p class="document-control__muted">
+                发布后会收到此版本并可签收；名单不授予文件阅读权限。
+              </p>
+              <input
+                v-model="recipientSearch"
+                type="search"
+                aria-label="搜索接收人"
+                placeholder="搜索接收人"
+                :disabled="busy"
+              />
+              <div class="document-control__member-grid">
+                <label
+                  v-for="member in filteredMembers"
+                  :key="member.user_id"
+                >
+                  <input
+                    v-model="recipientIds"
+                    type="checkbox"
+                    :value="member.user_id"
+                    :disabled="busy"
+                  />
+                  {{ member.display_name }}
+                </label>
+                <p
+                  v-if="!filteredMembers.length"
+                  class="document-control__muted"
+                >
+                  暂无匹配成员。
+                </p>
+              </div>
+            </fieldset>
+            <label
+              v-if="workflow?.settings?.allow_scheduled_release !== false"
+              class="document-control__scheduled-release"
+            >
+              预约生效时间（留空表示立即生效）
+              <input
+                v-model="releaseAt"
+                type="datetime-local"
+                :disabled="busy"
+              />
+              <small v-if="revision?.scheduled_release_status === 'failed'">
+                上次预约失败（{{ revision.scheduled_release_error || '执行条件发生变化' }}）。请检查现行基线和权限后重新安排。
+              </small>
+            </label>
+            <div class="document-control__actions">
+              <span class="document-control__muted">已选 {{ recipientIds.length }} 人，{{ releaseAt ? '按预约时间生效' : '立即生效' }}。签收{{ workflow?.settings?.require_acknowledgment ? '必需' : '按需' }}。</span>
+              <button
+                type="submit"
+                class="document-control__primary"
+                :disabled="busy || (!recipientIds.length && workflow?.settings?.require_acknowledgment === true)"
+              >
+                {{ releaseAt ? '预约发布' : recipientIds.length ? '发布并发放' : '直接发布' }}
+              </button>
+            </div>
+          </form>
+          <p
+            v-if="actionError"
+            class="document-control__error"
+            role="alert"
+          >
+            {{ actionError }}
+          </p>
         </div>
-      </form>
-      <p
-        v-if="actionError"
-        class="document-control__error"
-        role="alert"
-      >
-        {{ actionError }}
-      </p>
+      </div>
     </template>
   </ControlDialog>
 </template>
@@ -1279,6 +1339,40 @@ v-for="(line, index) in content.lines"
   &-switch { display: none; }
 }
 
+.document-control__workspace {
+  min-width: 0;
+  &--action {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(276px, 29%);
+    gap: 18px;
+    align-items: start;
+    @media (max-width: 960px) { grid-template-columns: 1fr; }
+    .document-control__decision {
+      position: sticky;
+      top: 76px;
+      border: 1px solid $line;
+      padding: 16px;
+      border-radius: 12px;
+      background: $paper;
+      @media (max-width: 960px) { position: static; }
+    }
+  }
+}
+.document-control__reading { min-width: 0; }
+.document-control__parallel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-height: 50dvh;
+  overflow: auto;
+  border: 1px solid $line;
+  margin-top: 12px;
+  line-height: 1.7;
+  > * { padding: 6px 10px; white-space: pre-wrap; overflow-wrap: anywhere; border-inline-end: 1px solid $line; }
+  strong { position: sticky; top: 0; background: $paper; }
+  small { grid-column: 1 / -1; color: $muted; }
+  [data-kind='removed'] { color: #963b2b; background: #ffefeb; }
+  [data-kind='added'] { color: #155d41; background: #e6f6e9; }
+}
 .document-control__flow {
   margin: 12px 0 16px;
   padding: 12px 14px;
@@ -1288,10 +1382,14 @@ v-for="(line, index) in content.lines"
 
   &-current { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: $ink; }
   &-current span, p { color: $muted; font-size: 12px; }
-  ol { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 0; margin: 12px 0 0; list-style: none; }
-  li { display: inline-flex; gap: 6px; align-items: center; color: $muted; font-size: 12px; }
+  summary { cursor: pointer; margin-top: 14px; color: $green; }
+  ol { display: flex; gap: 6px; padding: 6px 0; margin: 12px 0 0; overflow-x: auto; list-style: none; }
+  li { flex: 1 0 100px; display: grid; justify-items: center; gap: 6px; color: $muted; text-align: center; font-size: 13px; }
+  li span { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: $paper; }
   li[data-state='done'] { color: $green; }
-  li[data-state='current'] { color: $ink; font-weight: 700; }
+  li[data-state='done'] span { background: #e4f3e9; }
+  li[data-state='current'] { color: $green; font-weight: 700; }
+  li[data-state='current'] span { background: $green; color: white; box-shadow: 0 0 0 4px #e6f2e9; }
   p { margin: 10px 0 0; }
 }
 

@@ -14,10 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.core.config import Settings
 from app.core.errors import ApplicationError
+from app.core.secret_files import cipher_for
 from app.models.base import Base
 from app.models.config import IntegrationConfig
 from app.schemas.knowledge_embeddings import EmbeddingProfileDraft
+from app.services.config_service import ConfigService
 from app.services.embedding_profiles import PROBE_TEXT, EmbeddingProfiles
+from app.services.model_discovery import MediaDraft
 
 
 @pytest.fixture
@@ -65,6 +68,38 @@ def draft(
 def valid_response(dimensions: int) -> httpx.Response:
     """返回 OpenAI 兼容格式的非零单条向量。"""
     return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0] * dimensions}]})
+
+
+async def test_media_credentials(
+    embedding_factory: async_sessionmaker[AsyncSession], embedding_settings: Settings, tmp_path: Path,
+) -> None:
+    """同一视频模型更新原档案，存储和响应均不暴露密钥。"""
+    embedding_settings.integration_config_key_file = tmp_path / "media.key"
+    cipher_for(embedding_settings.integration_config_key_file, create=True)
+    service = ConfigService(embedding_factory, embedding_settings)
+    for token in ("first-private", "second-private"):
+        draft_media = MediaDraft(url="https://media.test/v1", api_key=SecretStr(token), model="video-1", kind="视频")
+        await service.save_media(draft_media, uuid4())
+    rows = await service.media_models()
+    assert len(rows) == 1 and rows[0].has_key and "private" not in rows[0].model_dump_json()
+    async with embedding_factory() as session:
+        assert "private" not in (await session.scalars(select(IntegrationConfig.value))).one()
+
+
+async def test_measure_without_expected_dimensions(
+    embedding_factory: async_sessionmaker[AsyncSession], embedding_settings: Settings,
+) -> None:
+    """未知维度时只对指定服务发送固定样本。"""
+    def respond(request: httpx.Request) -> httpx.Response:
+        """确保探测不发送部署密钥。"""
+        assert request.headers["Authorization"] == "Bearer temporary"
+        assert json.loads(request.content) == {"model": "new-model", "input": [PROBE_TEXT]}
+        return valid_response(768)
+
+    profiles = EmbeddingProfiles(embedding_factory, embedding_settings, transport=httpx.MockTransport(respond))
+    result = await profiles.measure("https://new.test/v1", "new-model", SecretStr("temporary"))
+    assert result.ok and result.actual_dimensions == 768
+    assert (await profiles.view()).active.source == "deployment"
 
 
 async def test_model_selection_preserves_existing_connections(

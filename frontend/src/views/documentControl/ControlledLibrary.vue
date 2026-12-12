@@ -7,7 +7,7 @@ import { createKnowledgeFolder, deleteKnowledgeFolder, getKnowledgeBase, getKnow
 import { createKnowledgeDraft, listKnowledgeDrafts, uploadKnowledgeDraft, type KnowledgeDraft } from '../../api/knowledgeEditing'
 import type { LibraryCapability } from '../../api/knowledgePermissions'
 import { useAuthStore } from '../../stores/auth'
-import { progressLabel, statusLabel, timeLabel } from '../knowledge/knowledgeUi'
+import { statusLabel, timeLabel } from '../knowledge/knowledgeUi'
 import DocumentReadersDialog from '../knowledge/DocumentReadersDialog.vue'
 import { documentProcessing, parseStage } from './controlParsing'
 import ControlDialog from './ControlDialog.vue'
@@ -20,7 +20,7 @@ import ControlWorkflowSettings from './ControlWorkflowSettings.vue'
 import ControlVersion from './ControlVersion.vue'
 import KnowledgeVectorRebuildPanel from '../knowledge/KnowledgeVectorRebuildPanel.vue'
 
-const props = defineProps<{ kbId: string }>()
+const props = defineProps<{ kbId: string, editingFailed?: boolean }>()
 const auth = useAuthStore()
 const kb = ref<KnowledgeBase>()
 const documents = ref<KnowledgeDocument[]>([])
@@ -119,22 +119,58 @@ function controlCategory(file: KnowledgeDocument): 'review' | 'approved' | 'publ
   if (status === 'review') return 'review'
   return 'draft'
 }
-const controlCounts = computed(() => ({
-  all: scopedDocuments.value.length,
-  review: scopedDocuments.value.filter(file => controlCategory(file) === 'review').length,
-  approved: scopedDocuments.value.filter(file => controlCategory(file) === 'approved').length,
-  published: scopedDocuments.value.filter(file => controlCategory(file) === 'published').length,
-  draft: scopedDocuments.value.filter(file => controlCategory(file) === 'draft').length,
-}))
-const filtered = computed(() => {
+function rootOf(file: KnowledgeDocument): string {
+  return file.version_root_id ?? file.id
+}
+const currentFiles = computed(() => new Map(documents.value.map(file => [rootOf(file), file])))
+const rowsByRoot = computed(() => {
+  const groups = new Map<string, KnowledgeDocument[]>()
   const search = query.value.trim().toLowerCase()
-  return scopedDocuments.value.filter(item => controlFilter.value === 'all' || controlCategory(item) === controlFilter.value)
-    .filter(item => item.name.toLowerCase().includes(search))
+  for (const file of scopedDocuments.value) {
+    if (controlFilter.value !== 'all' && controlCategory(file) !== controlFilter.value) continue
+    if (!file.name.toLowerCase().includes(search)) continue
+    const key = rootOf(file)
+    const rows = groups.get(key) ?? []
+    rows.push(file)
+    groups.set(key, rows)
+  }
+  for (const rows of groups.values()) rows.sort((a, b) => (b.version_number ?? 1) - (a.version_number ?? 1))
+  return groups
 })
-const folderFileCount = computed(() => new Set([...documents.value, ...working.value]
-  .filter(item => !scopedFolderIds.value || (item.folder_id && scopedFolderIds.value.has(item.folder_id)))
-  .map(item => item.version_root_id ?? item.id)).size)
-const batchDocumentIds = computed(() => filtered.value.filter(item => selectedFiles.value.includes(item.id)).map(item => item.id))
+const filtered = computed(() => Array.from(rowsByRoot.value.values(), rows => rows[0]!))
+function countRoots(category?: ReturnType<typeof controlCategory>): number {
+  return new Set(scopedDocuments.value.filter(file => !category || controlCategory(file) === category).map(rootOf)).size
+}
+const controlCounts = computed(() => ({
+  all: countRoots(), review: countRoots('review'), approved: countRoots('approved'),
+  published: countRoots('published'), draft: countRoots('draft'),
+}))
+const folderFileCount = computed(() => controlCounts.value.all)
+function handlerFor(file: KnowledgeDocument): string {
+  const revision = revisions.value.get(file.id)
+  if (revision?.status === 'review') return revision.current_assignees?.map(item => item.display_name).join('、')
+    || revision.reviewer_name || '待分配'
+  if (revision?.status === 'approved') return ['queued', 'processing'].includes(revision.scheduled_release_status ?? '') ? '系统预约' : '发布人'
+  if (file.is_current) {
+    const pending = workflow.value?.issues.filter(issue => issue.document_id === file.id)
+      .flatMap(issue => issue.recipients.filter(item => !item.acknowledged_at && !item.waived_at)) ?? []
+    return pending.length ? pending.length + ' 人待签收' : '—'
+  }
+  return file.uploaded_by_name || '编制人'
+}
+function progressFor(file: KnowledgeDocument): string {
+  const revision = revisions.value.get(file.id)
+  if (revision?.status === 'approved' && revision.scheduled_release_status === 'queued') return '待生效'
+  if (revision?.status === 'approved' && revision.scheduled_release_status === 'failed') return '预约失败'
+  if (revision?.status === 'review' && revision.current_node_name) return revision.current_node_name
+  if (listRevisionStatus(file) === 'ready-for-review' && workflow.value?.settings?.publish_mode === 'direct') return '待提交'
+  return listRevisionLabels[listRevisionStatus(file)]
+}
+// 归档和授权作用于整条版本链，优先使用现行版的标识。
+function fileRecord(file: KnowledgeDocument): KnowledgeDocument {
+  return currentFiles.value.get(rootOf(file)) ?? file
+}
+const batchDocumentIds = computed(() => filtered.value.filter(item => selectedFiles.value.includes(item.id)).map(item => fileRecord(item).id))
 const selectedFolderName = computed(() => folders.value.find(item => item.id === selectedFolder.value)?.name ?? '全部文件')
 const folderTrail = computed(() => {
   const result: KnowledgeFolder[] = []
@@ -229,10 +265,7 @@ async function load(quiet = false): Promise<void> {
     if (!library.control_kind) throw new Error('所选知识库没有启用文控。')
     kb.value = library
     if (parseSettingsLibraryId.value !== library.id) {
-      parseCharacters.value = library.native_parse_settings?.max_chunk_characters ?? 512
-      parseOverlap.value = library.native_parse_settings?.long_span_overlap_characters ?? 64
-      visualParseEnabled.value = library.native_parse_settings?.visual_parse_enabled ?? true
-      visualProfileId.value = library.native_parse_settings?.visual_profile_id ?? ''
+      resetParseSettings()
       parseSettingsLibraryId.value = library.id
       try {
         const choices = await getKnowledgeVisualProfileChoices()
@@ -400,8 +433,37 @@ async function moveSelectedFiles(): Promise<void> {
   }
 }
 
+const presets = [
+  { id: 'detail', name: '精细', usage: '条款、检验标准', size: 320, overlap: 32 },
+  { id: 'balanced', name: '均衡', usage: '制度、作业指导书', size: 512, overlap: 64 },
+  { id: 'long', name: '长段', usage: '手册、技术报告', size: 1024, overlap: 96 },
+]
+const activePreset = computed(() => presets.find(p => p.size === parseCharacters.value && p.overlap === parseOverlap.value))
+const visualChoice = computed(() => visualProfiles.value.find(item => item.id === (visualProfileId.value || visualActiveProfileId.value)))
+const parseDirty = computed(() => {
+  const saved = kb.value?.native_parse_settings
+  return parseCharacters.value !== (saved?.max_chunk_characters ?? 512)
+    || parseOverlap.value !== (saved?.long_span_overlap_characters ?? 64)
+    || visualParseEnabled.value !== (saved?.visual_parse_enabled ?? true)
+    || visualProfileId.value !== (saved?.visual_profile_id ?? '')
+})
+const validChunks = computed(() => Number.isInteger(parseCharacters.value) && parseCharacters.value >= 256
+  && parseCharacters.value <= 2048 && Number.isInteger(parseOverlap.value) && parseOverlap.value >= 0 && parseOverlap.value <= 128)
+const parseLocked = computed(() => parseBusy.value || reparseBusy.value || kb.value?.status !== 'ready' || kb.value?.engine !== 'native')
+const confirmReparse = ref(false)
+const parseSaved = ref(false)
+function resetParseSettings(): void {
+  const saved = kb.value?.native_parse_settings
+  parseCharacters.value = saved?.max_chunk_characters ?? 512
+  parseOverlap.value = saved?.long_span_overlap_characters ?? 64
+  visualParseEnabled.value = saved?.visual_parse_enabled ?? true
+  visualProfileId.value = saved?.visual_profile_id ?? ''
+  parseError.value = ''
+  parseSaved.value = false
+}
+
 async function saveParseSettings(): Promise<void> {
-  if (parseBusy.value || !kb.value) return
+  if (parseLocked.value || !parseDirty.value || !validChunks.value) return
   parseBusy.value = true
   parseError.value = ''
   try {
@@ -411,7 +473,8 @@ async function saveParseSettings(): Promise<void> {
       visual_parse_enabled: visualParseEnabled.value,
       visual_profile_id: visualProfileId.value || null,
     })
-    notice.value = '解析策略已保存；新索引和手动重试使用新参数。'
+    resetParseSettings()
+    parseSaved.value = true
   } catch (value) {
     parseError.value = value instanceof Error ? value.message : '解析策略保存失败'
   } finally {
@@ -420,7 +483,7 @@ async function saveParseSettings(): Promise<void> {
 }
 
 async function reparseCurrentDocuments(): Promise<void> {
-  if (reparseBusy.value || parseBusy.value || !kb.value) return
+  if (parseLocked.value || parseDirty.value || !kb.value) return
   reparseBusy.value = true
   parseError.value = ''
   try {
@@ -438,7 +501,7 @@ async function reparseCurrentDocuments(): Promise<void> {
 function switchTab(tab: typeof workflowTab.value): void {
   workflowTab.value = tab
   selectedFiles.value = []
-  query.value = ''
+  controlFilter.value = 'all'
   if (tab === 'logs') void loadEvents(0)
 }
 
@@ -461,7 +524,9 @@ async function loadEvents(offset: number): Promise<void> {
 
 function uploaded(document: KnowledgeDocument): void {
   upload.value = undefined
-  switchTab('working')
+  switchTab('current')
+  query.value = ''
+  selectedFolder.value = document.folder_id ?? null
   notice.value = `V${document.version_number ?? 1} 已保存为草稿。`
   void load()
 }
@@ -627,7 +692,25 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     <RouterLink :to="{ name: 'document-control' }">全部知识库</RouterLink>
   </div>
   <template v-if="kb">
-    <header class="document-control__heading">
+    <header
+      v-if="workflowTab === 'parsing'"
+      class="document-control__heading"
+    >
+      <div>
+        <h1>解析配置</h1>
+        <p>设置本库的识别模型、分块策略和向量索引。原件与审批记录不受影响。</p>
+      </div>
+      <button
+        type="button"
+        @click="switchTab('current')"
+      >
+        返回文件列表
+      </button>
+    </header>
+    <header
+      v-else
+      class="document-control__heading"
+    >
       <div>
         <h1>{{ kb.name }}</h1>
         <p>按目录归档受控文件。原文、审批、版本与知识检索归属同一份文件。</p>
@@ -654,7 +737,20 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         >
           新建目录
         </button>
-        <RouterLink :to="{ name: 'document-control-inbox' }">我的待办</RouterLink>
+        <button
+          v-if="canContribute && editorAvailable"
+          type="button"
+          @click="openDraftForm"
+        >
+          新建在线文档
+        </button>
+        <button
+          v-else-if="canManage"
+          type="button"
+          @click="permissionsOpen = true"
+        >
+          在线编辑设置
+        </button>
         <button
           v-if="canContribute"
           type="button"
@@ -696,19 +792,18 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       <h2 class="document-control__tree-title">
         {{ kb.name }}
       </h2>
-      <nav
+      <details
         v-if="libraries.length > 1"
         class="document-control__explorer-libraries"
-        aria-label="受控文件库"
       >
-        <h3>受控库</h3>
+        <summary>切换知识库 · {{ libraries.length }}</summary>
         <RouterLink
           v-for="library in libraries"
           :key="library.id"
           :to="{ name: 'controlled-library', params: { kbId: library.id } }"
           :aria-current="library.id === kbId ? 'page' : undefined"
         >{{ library.name }} <small>{{ library.control_kind === 'project' ? '项目' : '部门' }}</small></RouterLink>
-      </nav>
+      </details>
       <div class="document-control__explorer-folders">
         <h3>文件目录 <span>{{ folders.length }}</span></h3>
         <div
@@ -795,13 +890,6 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         >
           模型与解析
         </button>
-        <button
-          v-if="canContribute && editorAvailable"
-          type="button"
-          @click="openDraftForm"
-        >
-          新建在线文档
-        </button>
         <details
           v-if="canManage"
           class="document-control__tree-settings"
@@ -843,13 +931,12 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </details>
       </div>
     </section>
-    <div
-      v-if="inFileWorkspace"
-      class="document-control__workflow-strip"
-      aria-label="受控文件流程"
+    <p
+      v-if="editingFailed && !editorAvailable"
+      class="document-control__error"
     >
-      <span>草稿</span><span>送审</span><span>审核</span><span>批准</span><span>发布</span><span>版本留痕</span>
-    </div>
+      库已创建，在线编辑未能启用。请在成员与权限中检查并重试。
+    </p>
     <template v-if="inFileWorkspace">
       <div
         v-if="childFolders.length"
@@ -896,7 +983,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           :key="filter[0]"
           type="button"
           :aria-pressed="controlFilter === filter[0]"
-          @click="controlFilter = filter[0]; switchTab('current')"
+          @click="controlFilter = filter[0]; selectedFiles = []"
         >
           {{ filter[1] }} <span>{{ controlCounts[filter[0]] }}</span>
         </button>
@@ -952,132 +1039,259 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
   />
   <section
     v-if="kb && canManage && workflowTab === 'parsing'"
-    class="document-control__panel document-control__settings"
+    class="parse-config"
     aria-label="解析配置"
   >
-    <h2>解析与索引</h2>
-    <p class="document-control__muted">
-      本库在这里选择向量模型、视觉 OCR 模型和分块策略。系统管理员可在
-      <RouterLink to="/account/models?section=embedding">模型配置 → 向量模型</RouterLink>
-      配置模型服务地址并测试连接。
-    </p>
-    <p>引擎：{{ kb.engine === 'native' ? '原生文档解析与向量索引' : kb.engine }} · 解析器：{{ kb.parser_id }}</p>
-    <p>嵌入模型：{{ kb.embedding_model || '部署配置中的模型' }} <span v-if="kb.embedding_revision">· {{ kb.embedding_revision }}</span></p>
-    <p class="document-control__muted">
-      原生库按文件格式提取正文。以下设置仅作用于之后的索引；已有索引保持原参数，可在文件详情的分块明细查看。可批量重解析有原件的现行文件，历史版本与待审稿请在文件详情单独重试。解析与索引不影响原件和审批记录。
-    </p>
-    <KnowledgeVectorRebuildPanel
-      v-if="kb.engine === 'native'"
-      :kb="kb"
-      @updated="load()"
-    />
     <form
-      class="document-control__folder-form"
+      class="parse-config__main"
       @submit.prevent="saveParseSettings"
     >
-      <label>最大分块字符数
-        <input
-          v-model.number="parseCharacters"
-          type="number"
-          min="256"
-          max="2048"
-          required
-          :disabled="parseBusy"
-        />
-      </label>
-      <label>长段重叠字符数
-        <input
-          v-model.number="parseOverlap"
-          type="number"
-          min="0"
-          max="128"
-          required
-          :disabled="parseBusy"
-        />
-      </label>
-      <label class="document-control__check-setting">
-        <input
-          v-model="visualParseEnabled"
-          type="checkbox"
-          :disabled="parseBusy"
-        />
-        对扫描页和图文混排页启用视觉 OCR
-      </label>
-      <label>视觉 OCR 模型
-        <select
-          v-model="visualProfileId"
-          :disabled="parseBusy || !visualProfiles.length"
-        >
-          <option value="">跟随系统默认（{{ visualProfiles.find(item => item.id === visualActiveProfileId)?.model || '当前默认档案' }}）</option>
-          <option
-            v-for="profile in visualProfiles"
-            :key="profile.id"
-            :value="profile.id"
-            :disabled="!profile.enabled && profile.id !== visualProfileId"
+      <fieldset
+        class="parse-config__card"
+        :disabled="parseLocked"
+      >
+        <div class="parse-config__line">
+          <h2><span>01</span>文档识别</h2>
+          <small>按文件格式自动提取正文</small>
+        </div>
+        <div class="parse-config__line parse-config__recognition">
+          <div>
+            <strong>视觉 OCR</strong>
+            <p>补充识别扫描页、PDF 截图和 Word 插图中的文字。</p>
+          </div>
+          <label class="parse-config__switch">
+            <input
+              v-model="visualParseEnabled"
+              type="checkbox"
+              role="switch"
+              aria-label="启用视觉 OCR"
+            />
+            <i />
+          </label>
+        </div>
+        <template v-if="visualParseEnabled">
+          <label for="visual-profile">视觉模型</label>
+          <select
+            id="visual-profile"
+            v-model="visualProfileId"
+            :disabled="!visualProfiles.length && !visualProfileId"
           >
-            {{ profile.model }} · {{ profile.revision }}{{ profile.source === 'deployment' ? ' · 部署配置' : '' }}{{ profile.enabled ? '' : ' · 已停用（已绑定文件继续使用）' }}
-          </option>
-        </select>
-      </label>
+            <option value="">
+              跟随系统默认{{ visualActiveProfileId ? ' · ' + (visualProfiles.find(p => p.id === visualActiveProfileId)?.model || '未找到档案') : ' · 未配置' }}
+            </option>
+            <option
+              v-if="visualProfileId && !visualChoice"
+              :value="visualProfileId"
+              disabled
+            >
+              已绑定的模型不可用
+            </option>
+            <option
+              v-for="profile in visualProfiles"
+              :key="profile.id"
+              :value="profile.id"
+              :disabled="!profile.enabled"
+            >
+              {{ profile.model }} · {{ profile.revision.slice(0, 10) }}{{ profile.enabled ? '' : ' · 已停用' }}
+            </option>
+          </select>
+          <p
+            v-if="visualProfilesError"
+            role="alert"
+            class="parse-config__warn"
+          >
+            {{ visualProfilesError }}
+          </p>
+          <div
+            v-else-if="!visualChoice?.enabled"
+            class="parse-config__warn"
+          >
+            {{ !visualProfiles.length ? '暂无可选视觉模型档案。' : '当前未选中可用的视觉模型。' }}
+            <RouterLink
+              v-if="auth.session?.system_admin"
+              to="/account/models?section=visual"
+            >配置视觉模型 ↗</RouterLink>
+            <template v-else>
+              请联系系统管理员配置。
+            </template>
+          </div>
+          <small v-else>已选 {{ visualChoice.model }} · {{ visualProfileId ? '固定使用此档案' : '跟随系统默认' }}</small>
+        </template>
+        <details>
+          <summary>查看各格式的解析规则</summary>
+          <p>PDF 按物理页切分，保留页码。Word 按章节、段落和表格行切分。Excel 在同一工作表内合并相邻有效行。PPT 按单张幻灯片切分。</p>
+        </details>
+      </fieldset>
+      <fieldset
+        class="parse-config__card"
+        :disabled="parseLocked"
+      >
+        <div class="parse-config__line">
+          <h2><span>02</span>分块策略</h2>
+          <small>{{ activePreset ? '结构化分块 · ' + activePreset.name : '结构化分块 · 自定义' }}</small>
+        </div>
+        <div class="parse-config__presets">
+          <button
+            v-for="preset in presets"
+            :key="preset.id"
+            type="button"
+            :data-preset="preset.id"
+            :aria-pressed="activePreset?.id === preset.id"
+            @click="parseCharacters = preset.size; parseOverlap = preset.overlap"
+          >
+            <strong>{{ preset.name }}</strong>
+            <small>{{ preset.usage }}</small>
+          </button>
+        </div>
+        <div class="parse-config__numbers">
+          <label>每块最多（字符）
+            <input
+              v-model.number="parseCharacters"
+              type="number"
+              min="256"
+              max="2048"
+              required
+            />
+          </label>
+          <label>长段重叠（字符）
+            <input
+              v-model.number="parseOverlap"
+              type="number"
+              min="0"
+              max="128"
+              required
+            />
+          </label>
+        </div>
+        <div
+          v-if="validChunks"
+          aria-label="分块示意"
+          class="parse-config__diagram"
+        >
+          <div class="parse-config__line">
+            <strong>长段切分示意</strong><small>相邻块重叠 {{ parseOverlap }} 字符</small>
+          </div>
+          <div
+            class="parse-config__bars"
+            :style="{ '--share': (parseCharacters * 100 / (2 * parseCharacters - parseOverlap)) + '%' }"
+          >
+            <span>第 1 块 · 1 – {{ parseCharacters }}</span>
+            <span>第 2 块 · {{ parseCharacters - parseOverlap + 1 }} – {{ 2 * parseCharacters - parseOverlap }}</span>
+          </div>
+          <p>优先保留文档结构，超长段落才按上限拆分。</p>
+        </div>
+        <p
+          v-else
+          class="parse-config__warn"
+          role="alert"
+        >
+          请输入整数。分块上限为 256–2048，重叠为 0–128。
+        </p>
+      </fieldset>
+      <div class="parse-config__line parse-config__save">
+        <p role="status">
+          {{ parseDirty ? '有未保存的更改' : parseSaved ? '策略已保存' : '保存后用于新索引和手动重试' }}
+        </p>
+        <div class="document-control__actions">
+          <button
+            type="button"
+            :disabled="!parseDirty || parseLocked"
+            @click="resetParseSettings"
+          >
+            撤销更改
+          </button>
+          <button
+            type="submit"
+            class="document-control__primary"
+            :disabled="parseLocked || !validChunks || !parseDirty"
+          >
+            {{ parseBusy ? '保存中…' : '保存解析策略' }}
+          </button>
+        </div>
+      </div>
       <p
-        v-if="visualProfilesError"
+        v-if="parseError"
+        class="document-control__error"
         role="alert"
       >
-        视觉模型档案加载失败：{{ visualProfilesError }}
+        {{ parseError }}
       </p>
-      <p
-        v-else-if="!visualProfiles.length"
-        class="document-control__muted"
-      >
-        暂无可选视觉模型档案。请系统管理员前往
-        <RouterLink to="/account/models?section=visual">配置视觉解析模型</RouterLink>
-        配置并测试视觉解析服务；保存后重新进入本库。
-      </p>
-      <button
-        type="submit"
-        :disabled="parseBusy"
-      >
-        保存解析策略
-      </button>
     </form>
-    <button
-      type="button"
-      :disabled="parseBusy || reparseBusy || !documents.length"
-      @click="reparseCurrentDocuments"
-    >
-      {{ reparseBusy ? '正在安排重新解析…' : '重新解析全部现行文件' }}
-    </button>
-    <p
-      v-if="parseError"
-      class="document-control__error"
-      role="alert"
-    >
-      {{ parseError }}
-    </p>
-    <h3>解析失败文件（{{ failedDocuments.length }}）</h3>
-    <ul
-      v-if="failedDocuments.length"
-      class="document-control__receipt-list"
-    >
-      <li
-        v-for="file in failedDocuments"
-        :key="file.id"
-      >
-        <div><strong>{{ file.name }}</strong><small>{{ file.error_message || file.error_code || '解析失败' }}</small></div>
+    <div class="parse-config__side">
+      <KnowledgeVectorRebuildPanel
+        v-if="kb.engine === 'native'"
+        :kb="kb"
+        :locked="parseDirty || parseLocked"
+        :manage-models="auth.session?.system_admin"
+        @updated="load(true)"
+      />
+      <section class="parse-config__card">
+        <h2>索引状态</h2>
+        <div class="parse-config__line">
+          现行文件 <strong>{{ documents.length }} 份</strong>
+        </div>
+        <div class="parse-config__line">
+          可检索 <strong>{{ documents.filter(item => item.searchable).length }} 份</strong>
+        </div>
+        <details :open="failedDocuments.length > 0">
+          <summary>解析失败文件（{{ failedDocuments.length }}）</summary>
+          <div
+            v-for="file in failedDocuments"
+            :key="file.id"
+          >
+            <strong>{{ file.name }} · V{{ file.version_number ?? 1 }}</strong>
+            <p>{{ file.error_message || file.error_code || '解析失败' }}</p>
+            <button
+              type="button"
+              @click="openVersion(file.id)"
+            >
+              查看原文与重试
+            </button>
+          </div>
+          <p v-if="!failedDocuments.length">
+            当前没有解析失败的可见文件。
+          </p>
+        </details>
+        <p>已有索引保留原策略。需要应用新设置时，可单独重试或批量更新现行文件。</p>
         <button
           type="button"
-          @click="openVersion(file.id)"
+          :disabled="parseLocked || parseDirty || !documents.length"
+          @click="confirmReparse = true"
         >
-          查看原文与重试
+          {{ reparseBusy ? '正在安排重新解析…' : '重新解析全部现行文件' }}
         </button>
-      </li>
-    </ul>
-    <p
-      v-else
-      class="document-control__empty"
+        <small v-if="parseDirty">请先保存或撤销解析策略更改。</small>
+      </section>
+      <button
+        type="button"
+        @click="switchTab('retrieval')"
+      >
+        前往检索测试 →
+      </button>
+    </div>
+    <ControlDialog
+      v-if="confirmReparse"
+      title="确认重新解析"
+      compact
+      @close="confirmReparse = false"
     >
-      当前没有解析失败的可见文件。
-    </p>
+      <p>将使用已保存的策略重新解析本库有原件的现行文件（最多 {{ documents.length }} 份）。历史版本、待审稿、原件及审批记录不变。</p>
+      <div class="document-control__actions">
+        <button
+          type="button"
+          @click="confirmReparse = false"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="document-control__primary"
+          @click="confirmReparse = false; reparseCurrentDocuments()"
+        >
+          确认重新解析
+        </button>
+      </div>
+    </ControlDialog>
   </section>
   <section
     v-if="kb && canManage && workflowTab === 'access'"
@@ -1227,7 +1441,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
               · V{{ allDocuments.get(issue.document_id)?.version_number }}
             </template>
           </span>
-          <span>已签 {{ issue.recipients.filter(item => item.acknowledged_at).length }} / {{ issue.recipients.length }}</span>
+          <span>已签 {{ issue.recipients.filter(item => item.acknowledged_at).length }} · 免签 {{ issue.recipients.filter(item => item.waived_at).length }} · 共 {{ issue.recipients.length }} 人</span>
         </summary>
         <ul class="document-control__receipt-list">
           <li
@@ -1235,7 +1449,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             :key="recipient.user_id"
           >
             <strong>{{ recipient.display_name }}</strong>
-            <span>{{ recipient.acknowledged_at ? `签收于 ${timeLabel(recipient.acknowledged_at)}` : '待签收' }}</span>
+            <span>{{ recipient.acknowledged_at ? `签收于 ${timeLabel(recipient.acknowledged_at)}` : recipient.waived_at ? '已免签' : '待签收' }}</span>
           </li>
         </ul>
       </details>
@@ -1296,16 +1510,16 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
               文件名称 / 归档路径
             </th>
             <th scope="col">
-              文控状态
+              当前进度
             </th>
             <th scope="col">
-              版本
+              现行版
             </th>
             <th scope="col">
-              责任部门
+              当前处理人
             </th>
             <th scope="col">
-              知识能力
+              知识检索
             </th>
             <th scope="col">
               操作
@@ -1347,33 +1561,34 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
               <span
                 class="document-control__badge"
                 :data-status="listRevisionStatus(file)"
-              >{{ listRevisionLabels[listRevisionStatus(file)] }}</span>
+              >V{{ file.version_number ?? 1 }} · {{ progressFor(file) }}</span>
+              <button
+                v-for="other in rowsByRoot.get(rootOf(file))?.slice(1).filter(item => !item.is_current)"
+                :key="other.id"
+                type="button"
+                @click="openVersion(other.id)"
+              >
+                V{{ other.version_number }} · {{ progressFor(other) }}
+              </button>
             </td>
-            <td>V{{ file.version_number ?? 1 }}</td>
-            <td>{{ kb?.control_owner || '未设置' }}</td>
             <td>
-              <span
-                v-if="file.original_available === false"
-                class="document-control__parse-stage"
-                data-status="failed"
-              >原件保存失败</span>
-              <span
-                v-else-if="controlCategory(file) !== 'published' && file.status !== 'failed'"
-                class="document-control__muted"
-              >发布后检索</span>
-              <span
-                v-else
-                class="document-control__parse-stage"
-                :data-status="file.status"
-              >{{ parseStage(file) }}</span>
-              <small
-                v-if="file.status === 'failed'"
-                class="document-control__file-meta"
-              >原文可查看</small>
-              <small
-                v-if="controlCategory(file) === 'published' && documentProcessing(file.status)"
-                class="document-control__meta"
-              >{{ progressLabel(file.progress) }}</small>
+              <button
+                v-if="currentFiles.has(rootOf(file))"
+                type="button"
+                class="document-control__file-link"
+                @click="openVersion(currentFiles.get(rootOf(file))!.id)"
+              >
+                V{{ currentFiles.get(rootOf(file))?.version_number ?? 1 }}
+              </button>
+              <span v-else>暂无</span>
+            </td>
+            <td>{{ handlerFor(file) }}</td>
+            <td>
+              <span v-if="currentFiles.get(rootOf(file))?.searchable">可检索</span>
+              <span v-else-if="currentFiles.has(rootOf(file))">{{ parseStage(currentFiles.get(rootOf(file))!) }}</span>
+              <span v-else>未生效</span>
+              <small v-if="file.original_available === false">原件保存失败</small>
+              <small v-else-if="!file.is_current && file.status !== 'ready'">{{ parseStage(file) }}</small>
             </td>
             <td>
               <div class="document-control__row-actions">
@@ -1382,10 +1597,27 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                   class="document-control__open-original"
                   @click="openVersion(file.id)"
                 >
-                  查看原文
+                  {{ canPublish && controlCategory(file) === 'approved' ? '查看并发布' : '查看原文' }}
+                </button>
+                <button
+                  v-if="canSubmitReview(file)"
+                  type="button"
+                  class="document-control__primary"
+                  :disabled="reviewBusy || loading"
+                  @click="openReview(file)"
+                >
+                  {{ submitActionLabel(file) }}
+                </button>
+                <button
+                  v-else-if="canContribute && editorAvailable && file.is_current && /\.(docx|xlsx)$/i.test(file.name)"
+                  type="button"
+                  :disabled="draftBusy"
+                  @click="startDraft(file)"
+                >
+                  发起修订
                 </button>
                 <details
-                  v-if="canManage || canSubmitReview(file)"
+                  v-if="canManage"
                   class="document-control__row-more"
                 >
                   <summary :aria-label="`${file.name} 更多操作`">
@@ -1395,18 +1627,9 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                     <button
                       v-if="canManage && kb?.visibility === 'workspace' && file.original_available && auth.session?.user.id"
                       type="button"
-                      @click="readersDocument = file"
+                      @click="readersDocument = fileRecord(file)"
                     >
                       读取权限
-                    </button>
-                    <button
-                      v-if="canSubmitReview(file)"
-                      type="button"
-                      class="document-control__primary"
-                      :disabled="reviewBusy || loading"
-                      @click="openReview(file)"
-                    >
-                      {{ submitActionLabel(file) }}
                     </button>
                     <label
                       v-if="canManage"
@@ -1415,7 +1638,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                       <select
                         :value="file.folder_id ?? ''"
                         :aria-label="`移动 ${file.name} 到目录`"
-                        @change="moveFile(file, $event)"
+                        @change="moveFile(fileRecord(file), $event)"
                       >
                         <option value="">根目录</option>
                         <option
@@ -1457,8 +1680,8 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       v-if="workflowTab !== 'issues'"
       class="document-control__table-footer"
     >
-      <span>{{ scopedDocuments.length }} 份文件 · {{ controlCounts.review }} 份待审核</span>
-      <span>上传保存原文；发布后生成检索分块</span>
+      <span>{{ folderFileCount }} 份文件 · {{ controlCounts.review }} 份待审核</span>
+      <span>点击现行版查看员工正在使用的原文</span>
     </div>
     <p
       v-if="workflowTab !== 'issues'"

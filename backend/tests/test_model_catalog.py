@@ -6,6 +6,26 @@ from pydantic import SecretStr
 
 from app.core.errors import ApplicationError
 from app.services.model_catalog import discover_model_ids
+from app.services.model_discovery import CatalogConnection, discover
+
+
+async def test_discovery_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """上下文窗口不能冒充输入上限，厂商私有字段不回显。"""
+    async def catalog(url: str, key: str) -> dict[str, dict[str, object]]:
+        """模拟混合目录。"""
+        assert url == "https://gateway.test/v1/models" and key == "temporary"
+        return {
+            "a": {"context_length": 8192, "top_provider": {"max_completion_tokens": 512},
+                  "architecture": {"input_modalities": ["text", "image"]}, "secret": "private"},
+            "b": {"type": "embedding", "dimensions": "768", "max_input_tokens": 1024},
+            "c-video": {"max_output_tokens": -1},
+        }
+    monkeypatch.setattr("app.services.model_discovery.read_catalog", catalog)
+    a, b, c = await discover(CatalogConnection(url="https://gateway.test/v1/", api_key=SecretStr("temporary")))
+    assert a.kind == "多模态" and a.context == 8192 and a.max_input is None and a.max_output == 512
+    assert "private" not in a.model_dump_json()
+    assert b.kind == "向量" and b.dimensions == 768 and b.max_input == 1024
+    assert c.inferred and c.kind == "视频" and c.max_output is None
 
 
 @pytest.mark.parametrize(

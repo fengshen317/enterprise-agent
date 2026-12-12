@@ -44,6 +44,10 @@ it.each([false, true])('按最终选择的归属提交类型和授权（手填 %
       await view.get('.document-control__form-grid input').setValue('一车间')
       expect(view.get('[aria-live]').text()).toContain('不会自动')
     }
+    for (const step of ['成员与权限', '审批与发布']) {
+      await view.get('form').trigger('submit')
+      expect(view.get('[aria-current="step"]').text()).toContain(step)
+    }
     await view.get('form').trigger('submit')
     await flushPromises()
     expect(createKnowledgeBase).toHaveBeenCalledWith(expect.objectContaining({

@@ -127,13 +127,20 @@ async def discover_model_ids(
     key = api_key.get_secret_value().strip()
     if not key or not key.isascii() or any(char.isspace() or not char.isprintable() for char in key):
         raise ApplicationError("MODEL_CATALOG_INVALID_KEY", "请填写有效的 API Key", 422)
+    items = await read_catalog(preset.base_url + preset.models_path, key, transport)
+    return sorted(items, key=lambda model: (model.casefold(), model))
+
+
+async def read_catalog(
+    url: str, key: str, transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, dict[str, object]]:
+    """仅访问已经过权限和格式检查的目录，不跟随重定向。"""
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
     try:
         async with (
             asyncio.timeout(CATALOG_TIMEOUT),
             httpx.AsyncClient(transport=transport, follow_redirects=False) as client,
-            client.stream(
-                "GET", preset.base_url + preset.models_path, headers={"Authorization": f"Bearer {key}"}
-            ) as response,
+            client.stream("GET", url, headers=headers) as response,
         ):
             _check_response(response.status_code)
             payload = bytearray()
@@ -153,10 +160,10 @@ async def discover_model_ids(
     items = result.get("data") if isinstance(result, dict) else None
     if not isinstance(items, list):
         raise ApplicationError("MODEL_CATALOG_INVALID", "厂商返回的模型列表格式无效", 502)
-    models = set()
+    models: dict[str, dict[str, object]] = {}
     for item in items:
         identifier = item.get("id") if isinstance(item, dict) else None
         if isinstance(identifier, str) and 0 < len(identifier) <= MODEL_ID_MAX_LENGTH and identifier.isprintable():
-            if identifier.strip() == identifier:
-                models.add(identifier)
-    return sorted(models, key=lambda model: (model.casefold(), model))
+            if identifier.strip() == identifier and (not key or key not in identifier):
+                models.setdefault(identifier, item)
+    return models

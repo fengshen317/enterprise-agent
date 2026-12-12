@@ -166,6 +166,12 @@ def parse_image(image: Image.Image) -> dict[str, object]:
     return {"width": width, "height": height, "model": "PP-OCRv5_mobile+panel-v1", "regions": regions}
 
 
+@app.get("/models")
+async def models() -> dict[str, list[dict[str, str]]]:
+    """公开与解析结果一致的固定模型，不在发现阶段加载权重。"""
+    return {"data": [{"id": "PP-OCRv5_mobile+panel-v1", "type": "layout_ocr"}]}
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     """供容器编排确认服务进程可用；模型推理仍需样本测试。"""

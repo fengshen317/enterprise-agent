@@ -21,6 +21,7 @@ from app.services.model_catalog import (
     discover_model_ids,
     list_model_providers,
 )
+from app.services.model_discovery import CatalogConnection, CatalogItem, MediaDraft, MediaView, discover
 
 router = APIRouter(prefix="/api/admin", tags=["空间成员管理"])
 
@@ -218,6 +219,33 @@ async def discover_models(
     """仅向选中厂商查询模型，查询凭据不写入数据库。"""
     response.headers["Cache-Control"] = "no-store"
     return await discover_model_ids(provider_id, body.api_key)
+
+
+@router.post("/model-catalog")
+async def inspect_catalog(
+    body: CatalogConnection, response: Response, identity: SystemAdminDependency,
+) -> list[CatalogItem]:
+    """查询管理员指定的模型服务。"""
+    response.headers["Cache-Control"] = "no-store"
+    return await discover(body)
+
+
+@router.get("/media-models")
+async def media_models(request: Request, response: Response, identity: SystemAdminDependency) -> list[MediaView]:
+    """列出独立的媒体档案。"""
+    response.headers["Cache-Control"] = "no-store"
+    config: ConfigService = request.app.state.config_service
+    return await config.media_models()
+
+
+@router.put("/media-models")
+async def save_media_model(
+    body: MediaDraft, request: Request, response: Response, identity: SystemAdminDependency,
+) -> MediaView:
+    """保存非问答用途的媒体服务连接。"""
+    response.headers["Cache-Control"] = "no-store"
+    config: ConfigService = request.app.state.config_service
+    return await config.save_media(body, identity.user_id)
 
 
 @router.get("/model-profiles", response_model=list[ModelProfileView])
