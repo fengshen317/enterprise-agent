@@ -49,6 +49,40 @@ const batchError = ref('')
 const parseCharacters = ref(512)
 const parseOverlap = ref(64)
 const visualParseEnabled = ref(true)
+const sampleImage = ref<File>()
+const previewBusy = ref(false)
+const previewResult = ref('')
+const previewError = ref('')
+const invalidImages = computed(() => visualParseEnabled.value && policy.value.mode !== 'basic'
+  && (!imageRoles.some(selectedImage) || imageRoles.some(r => policy.value[r] && !selectedImage(r))))
+async function tryImage(role: 'vision' | 'multimodal') {
+  const target = selectedImage(role)
+  if (!target || previewBusy.value || !sampleImage.value) return
+  previewBusy.value = true
+  previewResult.value = previewError.value = ''
+  try {
+    const { previewImage } = await import('../../api/knowledge')
+    const result = await previewImage(props.kbId, sampleImage.value, role, { ...policy.value, [role]:target.id })
+    previewResult.value = [target.name, result.text || '未识别到文字', result.description && '图表描述 · ' + result.description].filter(Boolean).join('\n')
+  } catch (error) {
+    previewError.value = error instanceof Error ? error.message : '解析预览失败'
+  } finally { previewBusy.value = false }
+}
+const imageRoles = ['vision', 'multimodal'] as const
+const capabilities = ref<import('../../api/modelDiscovery').Capabilities>({ options: [], defaults: {} })
+function basicPolicy(): import('../../api/knowledge').ImagePolicy {
+  return { mode: 'basic', vision:null, multimodal:null, charts:true, tables:true, clean:true, review:true }
+}
+const policy = ref(basicPolicy())
+function eligible(role: string) {
+  return capabilities.value.options.filter(o => o.roles.includes(role))
+}
+function selectedImage(role: typeof imageRoles[number]) {
+  return eligible(role).find(o => o.id === (policy.value[role] || capabilities.value.defaults[role]))
+}
+function imageModeChanged() {
+  if (policy.value.mode !== 'custom') policy.value = { ...basicPolicy(), mode: policy.value.mode }
+}
 const visualProfileId = ref('')
 const visualProfiles = ref<KnowledgeVisualProfileChoice[]>([])
 const visualActiveProfileId = ref<string | null>(null)
@@ -269,10 +303,12 @@ async function load(quiet = false): Promise<void> {
       parseSettingsLibraryId.value = library.id
       try {
         const choices = await getKnowledgeVisualProfileChoices()
+        capabilities.value = choices.capabilities ?? {options:[],defaults:{}}
         visualProfiles.value = choices.profiles
         visualActiveProfileId.value = choices.active_profile_id
         visualProfilesError.value = ''
       } catch (cause) {
+        capabilities.value = {options:[],defaults:{}}
         visualProfiles.value = []
         visualActiveProfileId.value = null
         visualProfilesError.value = cause instanceof Error ? cause.message : '视觉模型档案加载失败'
@@ -446,6 +482,7 @@ const parseDirty = computed(() => {
     || parseOverlap.value !== (saved?.long_span_overlap_characters ?? 64)
     || visualParseEnabled.value !== (saved?.visual_parse_enabled ?? true)
     || visualProfileId.value !== (saved?.visual_profile_id ?? '')
+    || JSON.stringify(policy.value) !== JSON.stringify(saved?.image_policy ?? basicPolicy())
 })
 const validChunks = computed(() => Number.isInteger(parseCharacters.value) && parseCharacters.value >= 256
   && parseCharacters.value <= 2048 && Number.isInteger(parseOverlap.value) && parseOverlap.value >= 0 && parseOverlap.value <= 128)
@@ -458,12 +495,13 @@ function resetParseSettings(): void {
   parseOverlap.value = saved?.long_span_overlap_characters ?? 64
   visualParseEnabled.value = saved?.visual_parse_enabled ?? true
   visualProfileId.value = saved?.visual_profile_id ?? ''
+  policy.value = { ...(saved?.image_policy ?? basicPolicy()) }
   parseError.value = ''
   parseSaved.value = false
 }
 
 async function saveParseSettings(): Promise<void> {
-  if (parseLocked.value || !parseDirty.value || !validChunks.value) return
+  if (parseLocked.value || !parseDirty.value || !validChunks.value || invalidImages.value) return
   parseBusy.value = true
   parseError.value = ''
   try {
@@ -472,6 +510,8 @@ async function saveParseSettings(): Promise<void> {
       long_span_overlap_characters: parseOverlap.value,
       visual_parse_enabled: visualParseEnabled.value,
       visual_profile_id: visualProfileId.value || null,
+      ...(policy.value.mode !== 'basic' || kb.value?.native_parse_settings?.image_policy
+        ? { image_policy: visualParseEnabled.value ? policy.value : basicPolicy() } : {}),
     })
     resetParseSettings()
     parseSaved.value = true
@@ -1070,7 +1110,116 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           </label>
         </div>
         <template v-if="visualParseEnabled">
-          <label for="visual-profile">视觉模型</label>
+          <label for="image-mode">解析策略</label>
+          <select
+            id="image-mode"
+            v-model="policy.mode"
+            @change="imageModeChanged"
+          >
+            <option value="basic">
+              基础解析 · 原文与 OCR
+            </option>
+            <option value="smart">
+              智能解析 · 复核低质量文字和图文页
+            </option>
+            <option value="deep">
+              深度多模态 · 逐张处理扫描页与插图
+            </option>
+            <option value="custom">
+              自定义解析
+            </option>
+          </select>
+          <template v-if="policy.mode !== 'basic'">
+            <p>扫描页、PDF 图文页和 Word 插图可能发送至以下企业服务。保留原文位置，图表描述单独分块。</p>
+            <template
+              v-for="role in imageRoles"
+              :key="role"
+            >
+              <label :for="'image-' + role">{{ role === 'vision' ? '视觉模型 VLM' : '多模态模型' }}</label>
+              <select
+                :id="'image-' + role"
+                v-model="policy[role]"
+              >
+                <option :value="null">
+                  跟随企业默认 · {{ eligible(role).find(o => o.id === capabilities.defaults[role])?.name || '未配置' }}
+                </option>
+                <option
+                  v-if="policy[role] && !selectedImage(role)"
+                  :value="policy[role]"
+                  disabled
+                >
+                  档案已不可用
+                </option>
+                <option
+                  v-for="item in eligible(role)"
+                  :key="item.id"
+                  :value="item.id"
+                >
+                  {{ item.name }} · {{ item.id.slice(0,8) }}
+                </option>
+              </select>
+            </template>
+            <p
+              v-if="!imageRoles.some(selectedImage)"
+              class="parse-config__warn"
+            >
+              请至少选择一个可用的视觉或多模态模型。
+            </p>
+            <div
+              v-if="policy.mode === 'custom'"
+              class="parse-config__options"
+            >
+              <label><input
+                v-model="policy.charts"
+                type="checkbox"
+              />解读图表</label>
+              <label><input
+                v-model="policy.tables"
+                type="checkbox"
+              />还原表格</label>
+              <label><input
+                v-model="policy.clean"
+                type="checkbox"
+              />忽略水印和页眉页脚</label>
+              <label><input
+                v-model="policy.review"
+                type="checkbox"
+              />复核低质量 OCR</label>
+            </div>
+          </template>
+          <details v-if="policy.mode !== 'basic' && imageRoles.some(selectedImage)">
+            <summary>图片解析预览</summary>
+            <p>选择 PNG 或 JPEG（最多 5 MB）。点击试用会将样图发送到所选服务，可能产生费用。结果不入库。</p>
+            <input
+              type="file"
+              accept="image/png,image/jpeg"
+              aria-label="预览样图"
+              :disabled="previewBusy"
+              @change="sampleImage = ($event.target as HTMLInputElement).files?.[0]; previewResult = previewError = ''"
+            />
+            <div class="parse-config__options">
+              <button
+                v-for="role in imageRoles.filter(selectedImage)"
+                :key="role"
+                type="button"
+                :disabled="!sampleImage || previewBusy"
+                @click="tryImage(role)"
+              >
+                试用 {{ selectedImage(role)?.name }}
+              </button>
+            </div>
+            <p
+              v-if="previewError"
+              role="alert"
+            >
+              {{ previewError }}
+            </p>
+            <pre
+              v-if="previewResult || previewBusy"
+              class="parse-config__result"
+            >{{ previewBusy ? '正在解析…' : previewResult }}</pre>
+          </details>
+          <label for="visual-profile">版面识别 OCR</label>
           <select
             id="visual-profile"
             v-model="visualProfileId"
@@ -1203,7 +1352,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           <button
             type="submit"
             class="document-control__primary"
-            :disabled="parseLocked || !validChunks || !parseDirty"
+            :disabled="parseLocked || !validChunks || !parseDirty || invalidImages"
           >
             {{ parseBusy ? '保存中…' : '保存解析策略' }}
           </button>

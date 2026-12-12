@@ -44,13 +44,33 @@ export interface KnowledgeBase {
   retrieval_threshold?: number
   answer_model_profile_id?: string | null
   reranker_model_profile_id?: string | null
+  inherit_reranker?: boolean
   native_parse_settings?: NativeParseSettings
   document_count: number
   chunk_count: number
   created_at: string
   updated_at: string
 }
+export interface ImagePolicy {
+  mode: 'basic' | 'smart' | 'deep' | 'custom'
+  vision: string | null
+  multimodal: string | null
+  charts: boolean
+  tables: boolean
+  clean: boolean
+  review: boolean
+}
+export async function previewImage(kb: string, image: File, role: string, policy: ImagePolicy) {
+  const form = new FormData()
+  form.append('image', image)
+  form.append('role', role)
+  form.append('policy', JSON.stringify(policy))
+  return await requestForm('/api/knowledge-bases/' + encodeURIComponent(kb) + '/image-preview', form) as {
+    text: string; description: string
+  }
+}
 export interface NativeParseSettings {
+  image_policy?: ImagePolicy | null
   max_chunk_characters: number
   long_span_overlap_characters: number
   visual_parse_enabled?: boolean
@@ -66,6 +86,7 @@ export interface KnowledgeVisualProfileChoice {
 }
 
 export interface KnowledgeVisualProfileChoices {
+  capabilities?: import('./modelDiscovery').Capabilities
   active_profile_id: string | null
   profiles: KnowledgeVisualProfileChoice[]
 }
@@ -507,7 +528,8 @@ export async function saveKnowledgeRetrievalSettings(
   return parseBase(await requestJson('/api/knowledge-bases/' + encodeURIComponent(kbId) + '/retrieval-settings', {
     method: 'PATCH', body: JSON.stringify({
       top_k: topK, threshold, answer_model_profile_id: answerModelProfileId ?? null,
-      reranker_model_profile_id: rerankerModelProfileId ?? null,
+      reranker_model_profile_id: rerankerModelProfileId === 'inherit' ? null : rerankerModelProfileId ?? null,
+      inherit_reranker: rerankerModelProfileId === 'inherit',
     }),
   }))
 }

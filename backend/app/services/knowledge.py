@@ -74,6 +74,7 @@ from app.schemas.knowledge import (
 )
 from app.services.auth import require_membership
 from app.services.config_service import ConfigService
+from app.services.image_understanding import ImagePolicy
 from app.services.knowledge_migration import (
     READ_ONLY_MIGRATION_PHASES,
     REPLAY_LEGACY_PHASE,
@@ -101,6 +102,7 @@ from app.services.knowledge_permissions import (
 from app.services.knowledge_previews import rendered_pdf_page_count
 from app.services.knowledge_reranker import rerank_chunks
 from app.services.knowledge_version_diff import compare_document_versions
+from app.services.model_discovery import CapabilityOptions
 from app.services.ragflow import (
     DatasetInfo,
     DocumentFile,
@@ -229,11 +231,13 @@ class KnowledgeService:
             retrieval_threshold=kb.retrieval_threshold,
             answer_model_profile_id=kb.answer_model_profile_id,
             reranker_model_profile_id=kb.reranker_model_profile_id,
+            inherit_reranker=bool((kb.parser_config or {}).get("inherit_reranker")),
             native_parse_settings=NativeParseSettings(
                 max_chunk_characters=kb.native_chunk_characters,
                 long_span_overlap_characters=kb.native_overlap_characters,
                 visual_parse_enabled=kb.native_visual_enabled,
                 visual_profile_id=kb.native_visual_profile_id,
+                image_policy=(kb.parser_config or {}).get("image_policy"),
             ),
             document_count=document_count,
             chunk_count=chunk_count,
@@ -595,6 +599,13 @@ class KnowledgeService:
 
     async def _native_config_snapshot(self, kb: KnowledgeBase) -> dict[str, object]:
         """固定一次原生索引任务的模型与解析身份，不写入服务地址或凭据。"""
+        policy = ImagePolicy.model_validate((kb.parser_config or {}).get("image_policy", {}))
+        if policy.mode != "basic":
+            if not self.config_service:
+                raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "未配置模型服务", 409)
+            defaults = (await self.config_service.capabilities()).defaults
+            policy.vision = policy.vision or defaults.get("vision")
+            policy.multimodal = policy.multimodal or defaults.get("multimodal")
         visual_profile_id = kb.native_visual_profile_id
         if visual_profile_id is None:
             profiles = await self._native_service().visual_profiles.view()
@@ -608,6 +619,7 @@ class KnowledgeService:
             "long_span_overlap_characters": kb.native_overlap_characters,
             "visual_parse_enabled": kb.native_visual_enabled,
             "visual_profile_id": visual_profile_id,
+            **({"image_policy": policy.model_dump()} if policy.mode != "basic" else {}),
         }
 
     @staticmethod
@@ -747,6 +759,8 @@ class KnowledgeService:
             kb.retrieval_threshold = body.threshold
             kb.answer_model_profile_id = body.answer_model_profile_id
             kb.reranker_model_profile_id = body.reranker_model_profile_id
+            kb.parser_config = {**(kb.parser_config or {}),
+                                "inherit_reranker": body.inherit_reranker and not body.reranker_model_profile_id}
             kb.updated_at = datetime.now(UTC)
             await session.flush()
             role = await self._role(session, scope)
@@ -777,6 +791,20 @@ class KnowledgeService:
                     raise ApplicationError(
                         "KNOWLEDGE_VISUAL_PROFILE_UNAVAILABLE", "所选视觉解析档案不存在或未启用", 409
                     )
+            if body.image_policy is not None:
+                policy = body.image_policy
+                if policy.mode != "basic":
+                    if not self.config_service or not body.visual_parse_enabled:
+                        raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "请先启用图片识别", 422)
+                    capabilities = await self.config_service.capabilities()
+                    selected_models = {"vision": policy.vision, "multimodal": policy.multimodal}
+                    for task, chosen in selected_models.items():
+                        target = chosen or capabilities.defaults.get(task)
+                        if target and not any(o.id == target and task in o.roles for o in capabilities.options):
+                            raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "所选图片模型未开放或用途不符", 422)
+                    if not any(selected_models[k] or capabilities.defaults.get(k) for k in selected_models):
+                        raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "请先配置视觉或多模态模型", 422)
+                kb.parser_config = {**(kb.parser_config or {}), "image_policy": policy.model_dump()}
             kb.native_chunk_characters = body.max_chunk_characters
             kb.native_overlap_characters = body.long_span_overlap_characters
             kb.native_visual_enabled = body.visual_parse_enabled
@@ -795,6 +823,7 @@ class KnowledgeService:
             await self._role(session, scope)
         view = await self._native_service().visual_profiles.view()
         return KnowledgeVisualProfileChoices(
+            capabilities=await self.config_service.capabilities() if self.config_service else CapabilityOptions(),
             active_profile_id=view.active_profile_id,
             profiles=[
                 KnowledgeVisualProfileChoice(
@@ -2773,7 +2802,15 @@ class KnowledgeService:
         if not bases:
             raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "没有可用的知识库", 403)
         top_k = min(bases[0].retrieval_top_k if controlled else args.top_k, self.settings.knowledge_top_k)
-        has_reranker = any(kb.reranker_model_profile_id is not None for kb in bases)
+        base_profiles = {kb.id: kb.reranker_model_profile_id for kb in bases}
+        inherited = [kb.id for kb in bases if (kb.parser_config or {}).get("inherit_reranker")]
+        if inherited and self.config_service:
+            catalog = await self.config_service.capabilities()
+            default = catalog.defaults.get("rerank")
+            if default and any(o.id == default and "rerank" in o.roles for o in catalog.options):
+                for identifier in inherited:
+                    base_profiles[identifier] = UUID(hex=default)
+        has_reranker = any(base_profiles.values())
         candidate_limit = min(self.settings.knowledge_top_k, top_k * 4) if has_reranker else top_k
         chunks = await self._scoped_retrieval(
             scope,
@@ -2791,14 +2828,14 @@ class KnowledgeService:
                 grouped.setdefault(chunk.kb_id, []).append(chunk)
             reranked_groups: list[list[KnowledgeChunk]] = []
             resolved_profiles: dict[UUID, Settings] = {}
-            base_profiles = {kb.id: kb.reranker_model_profile_id for kb in bases}
+
             for kb_id, candidates in grouped.items():
                 profile_id = base_profiles.get(kb_id)
                 if profile_id is not None:
                     model_settings = resolved_profiles.get(profile_id)
                     if model_settings is None:
                         model_settings = await self.config_service.settings_for_enterprise_profile(
-                            profile_id, base=self.settings, require_available=False,
+                            profile_id, base=self.settings, require_available=kb_id in inherited,
                         )
                         resolved_profiles[profile_id] = model_settings
                     candidates = await rerank_chunks(model_settings, args.query, candidates)

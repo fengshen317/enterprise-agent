@@ -22,6 +22,7 @@ from app.services.knowledge import KnowledgeService
 from app.services.knowledge_editing import OFFICE_RELEASE_HOLD_KEY, OFFICE_RELEASE_LOCK
 from app.services.knowledge_objects import KnowledgeObjectInfo, KnowledgeObjectRead
 from app.services.knowledge_office import DOCX_MIME, KnowledgeOffice, blank_docx
+from app.services.knowledge_visual_profiles import KnowledgeVisualProfiles
 from app.services.task_runtime import SCHEDULER_LOCK
 from tests.auth_helpers import add_identity
 from tests.test_document_control_integration import prepare_revisions
@@ -89,7 +90,9 @@ async def test_office_session_freeze_and_release(
     assert office is not None
     monkeypatch.setattr(knowledge, "settings", settings)
     objects = OfficeObjectFixture()
-    monkeypatch.setattr(knowledge, "native", SimpleNamespace(objects=objects))
+    # 保存回调需要读取真实的视觉档案，才能校验冻结版本的解析配置。
+    profiles = KnowledgeVisualProfiles(app.state.database.session_factory, settings)
+    monkeypatch.setattr(knowledge, "native", SimpleNamespace(objects=objects, visual_profiles=profiles))
     url = f"/api/knowledge-bases/{kb_id}"
     transport = ASGITransport(app=app)
     async with (

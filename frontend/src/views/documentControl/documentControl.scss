@@ -367,6 +367,10 @@
   font-size: 14px;
 
   &__main, &__side { display: grid; min-width: 0; gap: 16px; }
+  &__options { display: flex; flex-wrap: wrap; gap: 12px; margin-block: 10px; }
+  &__options label { display: flex; gap: 6px; align-items: center; }
+  &__options input[type=checkbox] { width: 16px; height: 16px; accent-color: $green; }
+  &__result { white-space: pre-wrap; overflow: auto; max-height: 300px; background: $selection; padding: 12px; }
   &__card, &__save {
     display: grid; min-width: 0; margin: 0; gap: 14px;
     padding: 21px; background: $surface; border: 1px solid $line; border-radius: 12px;

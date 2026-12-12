@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from app.models.identity import Workspace
 from app.models.knowledge import (
+    KnowledgeBase,
     KnowledgeDocument,
     KnowledgeIndexRun,
     KnowledgeLibraryGrant,
@@ -59,8 +60,14 @@ async def test_batch_folder_parse_settings_and_activity(
     assert configured.json()["native_parse_settings"]["max_chunk_characters"] == 1024
     assert (await admin.get(f"/api/knowledge-bases/{library_id}")).json()["native_parse_settings"] == {
         "max_chunk_characters": 1024, "long_span_overlap_characters": 32,
+        "visual_parse_enabled": True, "visual_profile_id": None, "image_policy": None,
     }
     async with app.state.database.session_factory.begin() as session:
+        # 审批用的空库没有向量模型，索引测试需模拟真实建库时的模型绑定。
+        library = await session.get(KnowledgeBase, library_id)
+        assert library
+        library.embedding_model = "test-embedding"
+        library.embedding_revision = "v1"
         current = await session.get(KnowledgeDocument, versions[2], with_for_update=True)
         assert current
         current.is_current = True

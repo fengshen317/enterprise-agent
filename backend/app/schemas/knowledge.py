@@ -7,6 +7,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.services.image_understanding import ImagePolicy
+from app.services.model_discovery import CapabilityOptions
+
 CHUNKER_COMPONENT = "GeneralChunker:SixApplesFall"
 PARSER_COMPONENT = "Parser:HipSignsRhyme"
 EXTRACTOR_COMPONENT = "Extractor:AutoExtractDefault"
@@ -317,6 +320,7 @@ class KnowledgeRetrievalSettings(BaseModel):
     threshold: float = Field(ge=0, le=1)
     answer_model_profile_id: UUID | None = None
     reranker_model_profile_id: UUID | None = None
+    inherit_reranker: bool = False
 
 
 class NativeParseSettings(BaseModel):
@@ -325,6 +329,7 @@ class NativeParseSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     max_chunk_characters: int = Field(ge=256, le=2048)
     long_span_overlap_characters: int = Field(ge=0, le=128)
+    image_policy: ImagePolicy | None = None
     visual_parse_enabled: bool = True
     visual_profile_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 
@@ -344,6 +349,7 @@ class KnowledgeVisualProfileChoices(BaseModel):
 
     active_profile_id: str | None
     profiles: list[KnowledgeVisualProfileChoice]
+    capabilities: CapabilityOptions = Field(default_factory=CapabilityOptions)
 
 
 class KnowledgeVectorRebuildRequest(BaseModel):
@@ -407,6 +413,7 @@ class KnowledgeBaseView(BaseModel):
     retrieval_threshold: float = 0.2
     answer_model_profile_id: UUID | None = None
     reranker_model_profile_id: UUID | None = None
+    inherit_reranker: bool = False
     native_parse_settings: NativeParseSettings = Field(default_factory=lambda: NativeParseSettings(
         max_chunk_characters=512, long_span_overlap_characters=64,
     ))

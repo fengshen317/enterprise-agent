@@ -1297,6 +1297,9 @@ onBeforeUnmount(() => {
         </button>
       </p>
       <template v-if="controls.models">
+        <p class="chat__hint">
+          点击模型仅切换当前对话。受控资料沿用知识库指定的模型。
+        </p>
         <small>个人模型</small>
         <p
           v-if="!controls.models.profiles.length"
@@ -1340,8 +1343,29 @@ onBeforeUnmount(() => {
           </button>
         </template>
       </template>
+      <label
+        v-if="controls.models?.profiles.length"
+        class="chat__choice"
+      >
+        我的默认语言模型
+        <select
+          aria-label="我的默认语言模型"
+          :value="controls.defaultModel"
+          :disabled="controls.savingDefault"
+          @change="controls.changeDefault"
+        >
+          <option value="shared">跟随企业默认</option>
+          <option
+            v-for="profile in controls.models.profiles"
+            :key="profile.id"
+            :value="profile.id"
+          >
+            {{ profile.name }} · {{ profile.model_id }}
+          </option>
+        </select>
+      </label>
       <RouterLink
-        to="/account/models"
+        to="/account/models?section=personal"
         class="chat__choice"
       >管理模型 ›</RouterLink>
     </ChatDialog>

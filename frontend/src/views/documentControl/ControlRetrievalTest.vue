@@ -17,7 +17,7 @@ const query = ref('')
 const topK = ref(props.kb.retrieval_top_k ?? 5)
 const threshold = ref(props.kb.retrieval_threshold ?? 0.2)
 const answerModelProfileId = ref(props.kb.answer_model_profile_id ?? '')
-const rerankerModelProfileId = ref(props.kb.reranker_model_profile_id ?? '')
+const rerankerModelProfileId = ref(props.kb.inherit_reranker ? 'inherit' : props.kb.reranker_model_profile_id ?? '')
 const answerModels = ref<KnowledgeAnswerModelOption[]>([])
 const saving = ref(false)
 const saved = ref(false)
@@ -34,7 +34,7 @@ watch(() => props.kb.id, () => {
   topK.value = props.kb.retrieval_top_k ?? 5
   threshold.value = props.kb.retrieval_threshold ?? 0.2
   answerModelProfileId.value = props.kb.answer_model_profile_id ?? ''
-  rerankerModelProfileId.value = props.kb.reranker_model_profile_id ?? ''
+  rerankerModelProfileId.value = props.kb.inherit_reranker ? 'inherit' : props.kb.reranker_model_profile_id ?? ''
 })
 
 onMounted(async () => {
@@ -164,8 +164,9 @@ async function search(): Promise<void> {
             :disabled="saving || loading"
           >
             <option value="">关闭二次排序</option>
+            <option value="inherit">跟随企业默认 · 未配置时不重排</option>
             <option
-              v-if="rerankerModelProfileId && !answerModels.some(model => model.id === rerankerModelProfileId)"
+              v-if="rerankerModelProfileId && rerankerModelProfileId !== 'inherit' && !answerModels.some(model => model.id === rerankerModelProfileId)"
               :value="rerankerModelProfileId"
             >当前已绑定的模型已停用 · {{ rerankerModelProfileId }}</option>
             <option

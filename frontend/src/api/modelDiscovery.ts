@@ -11,6 +11,17 @@ export interface CatalogItem {
   dimensions: number | null
 }
 export interface MediaModel { url: string, model: string, kind: string, has_key: boolean }
+export interface Capabilities {
+  options: { id: string; name: string; roles: string[]; address?: string }[]
+  defaults: Record<string,string>
+}
+const capabilityPath = '/api/admin/model-capabilities'
+export async function getCapabilities(): Promise<Capabilities> {
+  return await requestJson(capabilityPath) as Capabilities
+}
+export async function setCapability(role: string, profile: string | null): Promise<Capabilities> {
+  return await requestJson(capabilityPath, { method: 'PUT', body: JSON.stringify({ role, profile }) }) as Capabilities
+}
 
 export async function readModels(url: string, apiKey: string, personal = false): Promise<CatalogItem[]> {
   return await requestJson(personal ? '/api/me/models/catalog' : '/api/admin/model-catalog', {

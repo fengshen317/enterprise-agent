@@ -20,7 +20,7 @@ const rows = computed(() => {
   return current?.chunks.map((chunk, index) => {
     const locations = (chunk.positions ?? []).map(position => knowledgeLocation([position]).label).filter(Boolean)
     const visualPositions = (chunk.positions ?? []).filter(position => position && typeof position === 'object'
-      && !Array.isArray(position) && (position as Record<string, unknown>).ocr_source === 'vision') as Record<string, unknown>[]
+      && !Array.isArray(position) && ('visual_model' in position || (position as Record<string, unknown>).ocr_source === 'vision')) as Record<string, unknown>[]
     const confidences = visualPositions.map(position => position.confidence)
       .filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
     return {
@@ -28,6 +28,7 @@ const rows = computed(() => {
       number: (chunk.ordinal ?? current.offset + index) + 1,
       characterCount: chunk.char_count ?? Array.from(chunk.content).length,
       location: [...new Set(locations)].join(' · '),
+      generated: visualPositions.some(position => position.generated === true),
       visualModel: visualPositions.find(position => typeof position.visual_model === 'string')?.visual_model,
       minimumConfidence: confidences.length ? Math.round(Math.min(...confidences) * 100) : undefined,
     }
@@ -152,6 +153,7 @@ onBeforeUnmount(() => { alive = false })
           <strong>第 {{ row.number }} 块</strong>
           <span>{{ row.location || '无位置标记' }}</span>
           <span>{{ row.characterCount }} 字符</span>
+          <span v-if="row.generated">模型生成描述</span>
           <span v-if="row.visualModel">{{ row.visualModel }}</span>
           <span v-if="row.minimumConfidence !== undefined">最低识别置信度 {{ row.minimumConfidence }}%</span>
           <span v-if="!row.available">已停用</span>

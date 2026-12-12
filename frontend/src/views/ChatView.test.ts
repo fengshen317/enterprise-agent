@@ -9,7 +9,7 @@ import {
   getCloudBrowserSession, listLocalBrowserResults, setBrowserTaskMode, type BrowserTask,
 } from '../api/browser'
 import { getConnector, savePersonalAccount, type ConnectorDetail } from '../api/connectors'
-import { listPersonalModels } from '../api/personalModels'
+import { activatePersonalModel, listPersonalModels } from '../api/personalModels'
 
 import * as api from '../api/chat'
 import * as workApi from '../api/chatWork'
@@ -33,7 +33,7 @@ vi.mock('../api/browser', () => ({
 vi.mock('../api/connectors', async original => ({
   ...await original<typeof import('../api/connectors')>(), getConnector: vi.fn(), savePersonalAccount: vi.fn(),
 }))
-vi.mock('../api/personalModels', () => ({ listPersonalModels: vi.fn() }))
+vi.mock('../api/personalModels', () => ({ listPersonalModels: vi.fn(), activatePersonalModel: vi.fn() }))
 vi.mock('../api/chatComposer', () => ({ getComposerOptions: vi.fn(), getContextUsage: vi.fn(), compressContext: vi.fn() }))
 vi.mock('../api/tools', () => ({ getToolCalls: vi.fn() }))
 vi.mock('../api/knowledge', () => ({ getKnowledgeBase: vi.fn(), listAllKnowledgeBases: vi.fn() }))
@@ -516,6 +516,16 @@ it('切换本对话模型和技能进入实际提交参数，上下文使用服�
   await wrapper.get('.chat__model-pick').trigger('click')
   await wrapper.findAll('dialog button').find(button => button.text().includes('个人模型'))!.trigger('click')
   expect(wrapper.get('.chat__model-pick').text()).toBe('个人模型')
+  expect(activatePersonalModel).not.toHaveBeenCalled()
+  await wrapper.get('.chat__model-pick').trigger('click')
+  await flushPromises()
+  const models = await listPersonalModels()
+  vi.mocked(activatePersonalModel).mockResolvedValue({ ...models, profiles: models.profiles.map(p => ({ ...p, active: true })) })
+  await wrapper.get('[aria-label="我的默认语言模型"]').setValue('p1')
+  await flushPromises()
+  expect(activatePersonalModel).toHaveBeenCalledWith('p1')
+  expect(wrapper.get('.chat__model-pick').text()).toBe('个人模型（默认）')
+  await wrapper.get('[aria-label="关闭弹窗"]').trigger('click')
   await wrapper.get('.chat__meter').trigger('click')
   await wrapper.findAll('dialog button').find(button => button.text() === '压缩上下文')!.trigger('click')
   await flushPromises()

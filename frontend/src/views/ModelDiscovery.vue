@@ -6,13 +6,19 @@ import { measureVector, mediaModels, modelLimits, readModels, saveMedia, type Ca
 
 const emit = defineEmits<{ saved: [target: 'enterprise' | 'embedding' | 'visual'] }>()
 const url = ref('')
+function connect(address: string) {
+  if (busy.value) return false
+  key.value = ''
+  url.value = address
+  return true
+}
 const key = ref('')
 const catalog = ref<CatalogItem[]>([])
 const selected = ref('')
 const current = computed(() => catalog.value.find(item => item.id === selected.value))
 const kind = ref('')
 const kinds = computed(() => current.value?.kind === '版面识别'
-  ? ['版面识别'] : ['语言', '向量', '视觉', '视频', '多模态'])
+  ? ['版面识别'] : ['语言', '向量', '视觉', '视频', '多模态', '语音识别', '语音合成'])
 const filter = ref('')
 const search = ref('')
 const matches = computed(() => catalog.value.filter(item => (!filter.value || item.kind === filter.value)
@@ -20,6 +26,7 @@ const matches = computed(() => catalog.value.filter(item => (!filter.value || it
 const media = ref<MediaModel[]>([])
 const mediaError = ref('')
 const busy = ref('')
+defineExpose({ connect, busy })
 const error = ref('')
 const message = ref('')
 const dimensions = ref<number>()
@@ -92,11 +99,12 @@ async function run(action: 'load' | 'measure' | 'save') {
       await addModelProfile({ name: model.slice(0, 100), provider: 'openai_compatible', model_id: model,
         base_url: connection.url, api_key: connection.api_key, vision_model_id: kind.value === '多模态' ? model : '' })
       emit('saved', 'enterprise')
-      message.value = '已加入企业语言模型，可在企业语言模型中测试和启用。'
+      message.value = '已加入企业档案，请在语言模型档案中测试并开放给成员后用于知识库。'
     } else {
       const saved = await saveMedia(connection.url, connection.api_key, model, kind.value)
       media.value = [saved, ...media.value.filter(row => row.model !== model || row.kind !== saved.kind || row.url !== saved.url)]
-      message.value = '已保存媒体档案。'
+      emit('saved', 'enterprise')
+      message.value = '已保存，可返回默认模型按用途选择。'
     }
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '请求失败，请重试'
@@ -200,7 +208,7 @@ async function run(action: 'load' | 'measure' | 'save') {
           <p>仅影响新建知识库，已有知识库继续使用原档案。</p>
         </template>
         <p v-else-if="kind === '视觉' || kind === '视频'">
-          仅保存媒体连接，同名同地址同用途会更新凭据。文档版面识别请使用视觉解析服务。
+          企业视觉档案可供知识库选择。请确认允许该服务接收文档图片。同名同地址同用途会更新凭据。
         </p>
         <p v-else-if="kind === '多模态'">
           作为兼容对话接口的企业模型添加，同时用于图片问答。

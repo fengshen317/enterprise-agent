@@ -35,6 +35,7 @@ from pypdf import PdfReader, apply_configuration
 from pypdf.errors import PyPdfError
 
 from app.schemas.knowledge import KnowledgeChunkStrategy
+from app.services.image_understanding import ImageRuntime, Transcription, understand
 from app.services.knowledge_visual import VisualPage, VisualParsingError, recognize_visual_page
 
 _MIB = 1024 * 1024
@@ -124,6 +125,30 @@ class _OcrCommands:
     rasterizer: str
     recognizer: str
     language: str
+    runtime: ImageRuntime | None = None
+
+
+def _review_image(
+    commands: _OcrCommands, image: Path, text: str, mixed: bool, deadline: float,
+) -> tuple[Transcription, str]:
+    """服务失败时保留已有 OCR，避免空转录覆盖可检索的原文。"""
+    runtime = commands.runtime
+    if runtime and (model := runtime.choose(text, mixed)):
+        try:
+            result = understand(image, runtime.policy, model, deadline)
+            if result.text.strip() or result.description.strip():
+                return result, model.model
+        except VisualParsingError as exc:
+            if runtime.policy.mode == "deep":
+                raise KnowledgeParsingError("深度解析失败，请检查图文模型连接或返回格式") from exc
+    return Transcription(text=""), ""
+
+
+def _descriptions(result: Transcription, location: Mapping[str, object], name: str) -> Iterator[ParsedKnowledgeChunk]:
+    """模型解读使用独立片段与来源，不冒充原文。"""
+    if result.description.strip():
+        yield from _pack_spans(_prose_spans(result.description.splitlines()),
+                               {**location, "generated": True, "visual_model": name}, context="模型生成的图表描述")
 
 
 def _run_ocr_program(argv: list[str], label: str, deadline: float, limit: int) -> None:
@@ -488,18 +513,34 @@ def _pdf_chunks(
                 source = Path(directory) / "document.pdf"
                 source.write_bytes(content)
                 deadline = monotonic() + _OCR_DOCUMENT_SECONDS
+            visual_chunks: list[ParsedKnowledgeChunk] = []
             if visual_service_url:
                 try:
                     visual_page = _visual_pdf_page(ocr, source, number, deadline, visual_service_url)
                     visual_chunks = list(_visual_pdf_chunks(visual_page, location, "" if scan else text))
                 except VisualParsingError:
                     visual_chunks = []
-                if visual_chunks:
-                    if not scan:
-                        yield from _pack_spans(_prose_spans(text.splitlines()), location)
-                    yield from visual_chunks
-                    continue
-            recognized = _ocr_pdf_page(ocr, source, number, deadline)
+            recognized = ("\n".join(c.text for c in visual_chunks) if visual_chunks
+                          else _ocr_pdf_page(ocr, source, number, deadline))
+            if ocr.runtime and ocr.runtime.choose(recognized, not scan):
+                image = _render_pdf_page(ocr, source, number, deadline)
+                try:
+                    result, name = _review_image(ocr, image, recognized, not scan, deadline)
+                finally:
+                    image.unlink(missing_ok=True)
+                if name:
+                    yield from _descriptions(result, location, name)
+                    if result.text.strip():
+                        visual_chunks = []
+                        recognized = result.text
+                        location = {**location, "visual_model": name, "ocr_source": "vision"}
+                    elif not recognized and scan:
+                        continue
+            if visual_chunks:
+                if not scan:
+                    yield from _pack_spans(_prose_spans(text.splitlines()), location)
+                yield from visual_chunks
+                continue
             if scan:
                 if not recognized:
                     raise KnowledgeParsingError(f"PDF 第 {number} 页 OCR 未识别到正文")
@@ -507,7 +548,7 @@ def _pdf_chunks(
             else:
                 yield from _pack_spans(_prose_spans(text.splitlines()), location)
                 yield from _pack_spans(
-                    _prose_spans(_ocr_new_lines(recognized, text)), {**location, "ocr": True, "ocr_source": "image"},
+                    _prose_spans(_ocr_new_lines(recognized, text)), {"ocr_source": "image", **location, "ocr": True},
                 )
         if uncovered:
             pages = "、".join(map(str, uncovered[:12]))
@@ -668,6 +709,7 @@ def _docx_body_chunks(
     paragraph = table = 0
     targets: dict[str, str] | None = None
     image_cache: dict[tuple[str, tuple[int, ...]], str] = {}
+    reviews: dict[tuple[str, tuple[int, ...]], tuple[Transcription, str]] = {}
     image_file: Path | None = None
     deadline = 0.0
 
@@ -705,12 +747,22 @@ def _docx_body_chunks(
                     image_cache[key] = (
                         _recognize_image(ocr, image_file, image_label, deadline) if image_file.exists() else ""
                     )
+                    if ocr.runtime and image_file.exists():
+                        reviews[key] = _review_image(ocr, image_file, image_cache[key], True, deadline)
                 finally:
                     image_file.unlink(missing_ok=True)
-            if text := image_cache[key]:
+            image_location = {**location, "ocr": True, "ocr_source": "image", "image": index}
+            text = image_cache[key]
+            if key in reviews:
+                result, name = reviews[key]
+                yield from _descriptions(result, {**location, "image": index}, name)
+                if name and result.text.strip():
+                    image_location.update(visual_model=name, ocr_source="vision")
+                    text = result.text
+            if text:
                 context = f"章节：{section}，图片文字" if section else "图片文字"
                 yield from _pack_spans(
-                    _prose_spans(text.splitlines()), {**location, "ocr": True, "ocr_source": "image", "image": index},
+                    _prose_spans(text.splitlines()), image_location,
                     context=context,
                 )
 
@@ -1081,6 +1133,7 @@ def parse_knowledge_document(
     pdftoppm_command: str | None = None,
     ocr_language: str = "chi_sim+eng",
     visual_service_url: str | None = None,
+    image_runtime: ImageRuntime | None = None,
     max_chunk_characters: int = _CHUNK_CHARS,
     long_span_overlap_characters: int = _OVERLAP_CHARS,
 ) -> list[ParsedKnowledgeChunk]:
@@ -1107,11 +1160,11 @@ def parse_knowledge_document(
     if extension == ".pdf" and (pdftoppm_command or tesseract_command):
         if not pdftoppm_command or not tesseract_command or not re.fullmatch(r"\w+(?:\+\w+)*", ocr_language):
             raise KnowledgeParsingError("PDF OCR 需要有效的两个本机程序及语言配置")
-        ocr = _OcrCommands(pdftoppm_command, tesseract_command, ocr_language)
+        ocr = _OcrCommands(pdftoppm_command, tesseract_command, ocr_language, image_runtime)
     if extension == ".docx" and tesseract_command:
         if not re.fullmatch(r"\w+(?:\+\w+)*", ocr_language):
             raise KnowledgeParsingError("Word OCR 需要有效的语言配置")
-        ocr = _OcrCommands("", tesseract_command, ocr_language)
+        ocr = _OcrCommands("", tesseract_command, ocr_language, image_runtime)
     if not 256 <= max_chunk_characters <= 2048 or not 0 <= long_span_overlap_characters <= 128:
         raise KnowledgeParsingError("无效的原生分块配置")
     # 解析在线程中运行；ContextVar 使不同知识库的分块配置不会相互串用。

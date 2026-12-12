@@ -31,7 +31,7 @@ from app.schemas.model_profiles import (
     ModelSelection,
 )
 from app.services.accounts import MAX_MEMBER_PASSWORD_LENGTH, MIN_MEMBER_PASSWORD_LENGTH
-from app.services.model_discovery import MediaDraft, MediaView
+from app.services.model_discovery import CapabilityChange, CapabilityOptions, MediaDraft, MediaView, ModelOption
 
 logger = logging.getLogger(__name__)
 ENCRYPTED_PREFIX = "fernet:v1:"
@@ -405,6 +405,70 @@ class ConfigService:
             await self._write(
                 session, {f"{ENTERPRISE_POOL_PREFIX}{profile_id}": "true" if available else "false"}, user_id,
             )
+
+    async def capabilities(self, *, admin: bool = False) -> CapabilityOptions:
+        """解析管理员接入的媒体连接及明确开放给成员的企业档案。"""
+        options: list[ModelOption] = []
+        roles = {"视觉": ["vision"], "多模态": ["vision", "multimodal"], "视频": ["video"],
+                 "语音识别": ["asr"], "语音合成": ["tts"]}
+        for media in await self.media_models():
+            identifier = uuid5(NAMESPACE_URL, json.dumps([media.url, media.kind, media.model])).hex
+            options.append(ModelOption(id=identifier, name=media.model, roles=roles[media.kind],
+                                       address=media.url if admin else None))
+        allowed: set[str] = set()
+        for profile in await self.list_model_profiles():
+            if not profile.available_to_members:
+                continue
+            allowed.add(profile.id.hex)
+            address = profile.base_url if admin else None
+            options.append(ModelOption(id=profile.id.hex, name=profile.name, roles=["rerank"], address=address))
+            if profile.vision_model_id:
+                options.append(ModelOption(id=profile.id.hex, name=profile.vision_model_id,
+                                           roles=["vision", "multimodal"], address=address))
+        async with self._factory() as session:
+            rows = await session.scalars(
+                select(IntegrationConfig).where(IntegrationConfig.key.startswith("task-default:"))
+            )
+            defaults = {row.key.split(":")[1]: row.value for row in rows if row.value}
+        if not admin:
+            # 老媒体档案仅供管理端维护，只有明确选作企业默认后才开放给知识库。
+            allowed.update(defaults.values())
+            options = [item for item in options if item.id in allowed]
+        return CapabilityOptions(options=options, defaults=defaults)
+
+    async def change_capability(self, change: CapabilityChange, user_id: UUID) -> None:
+        """拒绝跨用途档案或个人凭据，空值明确撤销默认值。"""
+        if change.profile and not any(
+            opt.id == change.profile and change.role in opt.roles
+            for opt in (await self.capabilities(admin=True)).options
+        ):
+            raise ApplicationError("INVALID_MODEL_ROLE", "模型不可用或不支持此用途", 422)
+        async with self._lock, self._factory.begin() as session:
+            await self._write(session, {"task-default:" + change.role: change.profile or ""}, user_id)
+
+    async def image_connection(self, identifier: str, role: str) -> MediaDraft:
+        """只为后台解析临时解密企业凭据，运行时重新检查用途和开放状态。"""
+        uid = UUID(hex=identifier)
+        async with self._factory() as session:
+            row = await session.get(IntegrationConfig, MEDIA_PREFIX + uid.hex)
+            if row is not None:
+                cipher = await self._cipher(create=False)
+                payload = cipher.decrypt(row.value.removeprefix(ENCRYPTED_PREFIX).encode())
+                media = MediaDraft.model_validate_json(payload)
+                allowed = await session.get(IntegrationConfig, "task-default:" + role)
+                if allowed and allowed.value == identifier and (
+                    media.kind == "多模态" or (media.kind == "视觉" and role == "vision")
+                ):
+                    return media
+            else:
+                row = await session.scalar(self._open_enterprise_profiles().where(
+                    IntegrationConfig.key == PROFILE_PREFIX + str(uid)))
+                if row:
+                    draft = self._decode_profile(row, await self._cipher(create=False))
+                    if draft.vision_model_id and draft.base_url:
+                        return MediaDraft(url=draft.base_url, model=draft.vision_model_id,
+                                          kind="多模态", api_key=draft.api_key)
+        raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "图片模型已不可用，请检查企业授权", 409)
 
     async def save_media(self, draft: MediaDraft, user_id: UUID) -> MediaView:
         """同一地址、用途和模型更新原档案，密钥沿用配置加密机制。"""

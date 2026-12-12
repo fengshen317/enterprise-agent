@@ -26,7 +26,9 @@ from app.models.knowledge import (
 )
 from app.schemas.auth import ResourceScope
 from app.schemas.knowledge import KnowledgeChunk
+from app.services.config_service import ConfigService
 from app.services.embedding_profiles import EmbeddingProfiles
+from app.services.image_understanding import ImagePolicy, ImageRuntime
 from app.services.knowledge_migration import (
     READ_ONLY_MIGRATION_PHASES,
     REPLAY_LEGACY_PHASE,
@@ -90,6 +92,7 @@ class KnowledgeBuild:
     max_chunk_characters: int = 512
     overlap_characters: int = 64
     visual_service_url: str | None = None
+    image_policy: ImagePolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,6 +514,8 @@ class NativeKnowledge:
                 max_chunk_characters=max_chunk_characters,
                 overlap_characters=overlap_characters,
                 visual_service_url=visual_service_url,
+                image_policy=ImagePolicy.model_validate(snapshot["image_policy"])
+                if visual_enabled and snapshot.get("image_policy") else None,
             )
 
     async def stage(self, document_id: UUID, object_key: str, digest: str) -> str:
@@ -572,6 +577,16 @@ class NativeKnowledge:
             raise ApplicationError("KNOWLEDGE_FILE_CORRUPT", "文件校验失败", 502)
         if not await self._record_progress(work, ORIGINAL_READ_PROGRESS):
             return False
+        runtime = None
+        if work.image_policy and work.image_policy.mode != "basic":
+            config = ConfigService(self.factory, self.settings)
+            policy = work.image_policy
+            runtime = ImageRuntime(
+                policy=policy,
+                vision=await config.image_connection(policy.vision, "vision") if policy.vision else None,
+                multimodal=await config.image_connection(policy.multimodal, "multimodal")
+                if policy.multimodal else None,
+            )
         chunks = await asyncio.to_thread(
             parse_knowledge_document,
             work.filename,
@@ -580,6 +595,7 @@ class NativeKnowledge:
             pdftoppm_command=self.settings.knowledge_pdftoppm_command or None,
             ocr_language=self.settings.knowledge_ocr_language,
             visual_service_url=work.visual_service_url,
+            image_runtime=runtime,
             max_chunk_characters=work.max_chunk_characters,
             long_span_overlap_characters=work.overlap_characters,
         )

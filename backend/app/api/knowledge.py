@@ -1,5 +1,6 @@
 """知识库与文档管理接口，权限始终由服务端绑定。"""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, cast
@@ -48,6 +49,7 @@ from app.schemas.knowledge import (
 )
 from app.schemas.model_profiles import EnterpriseModelOption
 from app.services.config_service import ConfigService
+from app.services.image_understanding import ImagePolicy, Transcription, preview_image
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_objects import KnowledgeObjectRangeError, KnowledgeObjectRead
 from app.services.ragflow_models import RagflowModelService
@@ -292,6 +294,35 @@ async def update_retrieval_settings(
 ) -> KnowledgeBaseView:
     """管理者保存单库检索默认值。"""
     return await service(request).set_retrieval_settings(scope, kb_id, body)
+
+
+@router.post("/knowledge-bases/{kb_id}/image-preview")
+async def image_preview(
+    kb_id: UUID, request: Request, response: Response, scope: ScopeDependency,
+    image: UploadFile, policy: Annotated[str, Form()], role: Annotated[str, Form()],
+) -> Transcription:
+    """库管理员可在保存策略前试用选定企业模型，不修改已发布版本。"""
+    response.headers["Cache-Control"] = "no-store"
+    knowledge = service(request)
+    async with knowledge.factory() as session:
+        kb = await knowledge._kb(session, scope, kb_id)
+        await knowledge.require_library_action(session, scope, kb, "manage")
+    try:
+        settings = ImagePolicy.model_validate_json(policy)
+    except ValidationError as exc:
+        raise ApplicationError("INVALID_IMAGE_POLICY", "解析参数不正确", 422) from exc
+    if role not in ("vision", "multimodal") or settings.mode == "basic":
+        raise ApplicationError("INVALID_IMAGE_POLICY", "请选择视觉或多模态解析", 422)
+    config: ConfigService = request.app.state.config_service
+    identifier = settings.vision if role == "vision" else settings.multimodal
+    if not identifier:
+        raise ApplicationError("INVALID_IMAGE_MODEL", "请选择有效的企业模型", 422)
+    model = await config.image_connection(identifier, role)
+    limit = 5 * 1024 * 1024
+    content = await image.read(limit + 1)
+    if len(content) > limit:
+        raise ApplicationError("IMAGE_TOO_LARGE", "预览图片不能超过 5 MB", 413)
+    return await asyncio.to_thread(preview_image, content, settings, model)
 
 
 @router.patch("/knowledge-bases/{kb_id}/native-parse-settings", response_model=KnowledgeBaseView)

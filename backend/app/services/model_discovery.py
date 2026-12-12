@@ -49,7 +49,30 @@ class MediaView(BaseModel):
 class MediaDraft(DimensionRequest):
     """单独保存媒体档案，避免被误选为问答默认模型。"""
 
-    kind: Literal["视觉", "视频", "多模态"]
+    kind: Literal["视觉", "视频", "多模态", "语音识别", "语音合成"]
+
+
+class ModelOption(BaseModel):
+    """成员可见的档案标识，不含服务地址和密钥。"""
+
+    id: str
+    name: str
+    roles: list[str]
+    address: str | None = None
+
+
+class CapabilityOptions(BaseModel):
+    """按用途列出可选档案与默认值。"""
+
+    options: list[ModelOption] = Field(default_factory=list)
+    defaults: dict[str, str] = Field(default_factory=dict)
+
+
+class CapabilityChange(BaseModel):
+    """每次只改动一种用途。"""
+
+    role: Literal["vision", "multimodal", "asr", "tts", "video", "rerank"]
+    profile: str | None = Field(pattern=r"^[a-f0-9]{32}$")
 
 
 class CatalogItem(BaseModel):
@@ -86,6 +109,10 @@ def _kind(fields: dict[str, object], identifier: str) -> tuple[str, bool]:
     for text, inferred in [(tags, False), (identifier.lower(), True)]:
         if re.search(r"embed|feature-extraction|\bbge-(?!rerank)", text):
             return "向量", inferred
+        if re.search(r"speech.to.text|automatic.speech.recognition|\basr\b|whisper", text):
+            return "语音识别", inferred
+        if re.search(r"text.to.speech|\btts\b", text):
+            return "语音合成", inferred
         if "video" in text:
             return "视频", inferred
         if "multimodal" in text or ("text" in text and "image" in text):

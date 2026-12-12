@@ -13,7 +13,9 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from app.services import knowledge_parsing
+from app.services.image_understanding import ImagePolicy, ImageRuntime, Transcription
 from app.services.knowledge_parsing import KnowledgeParsingError, parse_knowledge_document
+from app.services.model_discovery import MediaDraft
 
 
 def _package(parts: Mapping[str, str | bytes]) -> bytes:
@@ -156,6 +158,12 @@ def test_ocr_timeout_reports_exact_page(monkeypatch: pytest.MonkeyPatch) -> None
     assert temp_dirs and not temp_dirs[0].exists()
 
 
+def _runtime() -> ImageRuntime:
+    """深度模式应优先选用已绑定的多模态服务。"""
+    return ImageRuntime(policy=ImagePolicy(mode="deep"),
+                        multimodal=MediaDraft(kind="多模态", model="image-test", url="https://example.org/v1"))
+
+
 def test_mixed_pdf_ocr_only_adds_text_missing_from_the_visible_text_layer(monkeypatch: pytest.MonkeyPatch) -> None:
     """同页有原生文字和位图时补充 OCR，并保留原本的段落和页码。"""
     image_page = BytesIO()
@@ -176,6 +184,17 @@ def test_mixed_pdf_ocr_only_adds_text_missing_from_the_visible_text_layer(monkey
 
     assert [chunk.text for chunk in chunks] == ["Normal heading", "Image-only setpoint 85 C"]
     assert chunks[1].positions == [{"kind": "pdf", "page": 1, "ocr": True, "ocr_source": "image"}]
+
+    monkeypatch.setattr(knowledge_parsing, "_render_pdf_page", lambda _, source, *args: source.parent / "page.png")
+    monkeypatch.setattr(knowledge_parsing, "understand",
+                        lambda *_: Transcription(text="Normal heading\n温度 85", description="温度趋势图"))
+    reviewed = parse_knowledge_document("图文.pdf", output.getvalue(), tesseract_command="ocr",
+                                        pdftoppm_command="render", image_runtime=_runtime())
+    assert len(reviewed) == 3
+    assert reviewed[0].positions[0]["generated"]
+    assert reviewed[1].text == "Normal heading"
+    assert reviewed[2].text == "温度 85"
+    assert reviewed[2].positions[0]["visual_model"] == "image-test"
 
 
 def test_word_image_ocr_uses_visible_crop_and_preserves_paragraph_and_table_locations(
@@ -218,6 +237,13 @@ def test_word_image_ocr_uses_visible_crop_and_preserves_paragraph_and_table_loca
     assert second.positions == [{"kind": "docx", "table": 1, "row_start": 1, "row_end": 1,
                                  "image": 1, "ocr": True, "ocr_source": "image"}]
     assert second.text.endswith("图片专属参数 73")
+    monkeypatch.setattr(knowledge_parsing, "understand", lambda *_: Transcription(text="复核 73", description="图示"))
+    reviewed = parse_knowledge_document("插图.docx", content, tesseract_command="ocr", image_runtime=_runtime())
+    assert len(reviewed) == 5
+    assert reviewed[1].positions[0]["generated"]
+    assert reviewed[2].positions[0]["paragraph_start"] == 2
+    assert reviewed[4].positions[0]["table"] == 1
+    assert reviewed[4].text.endswith("复核 73")
 
 
 def test_docx_preserves_body_order_styles_and_table_rows() -> None:

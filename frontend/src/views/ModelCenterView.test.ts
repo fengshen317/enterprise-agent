@@ -5,30 +5,69 @@ import { expect, it, vi } from 'vitest'
 import { useAuthStore } from '../stores/auth'
 import type { Session } from '../api/auth'
 import PersonalModelsView from './PersonalModelsView.vue'
+import { activateModelProfile } from '../api/config'
+
+vi.mock('../api/config', () => ({
+  listModelProviders: async () => [{ label: '示例服务', base_url: 'https://models.test' }],
+  listModelProfiles: async () => [
+    { id: 'new', base_url: 'https://models.test', model_id: 'new-chat', name: '模型一' },
+  ],
+  activateModelProfile: vi.fn().mockResolvedValue([]),
+}))
 
 vi.mock('../api/personalModels', () => ({
-  listPersonalModels: async () => ({ shared_default: { model_id: 'chat-example' } }),
+  personalProviders: async () => [],
+  followSharedModel: vi.fn(),
+  listPersonalModels: async () => ({ profiles: [{ id: 'mine', name: '个人', model_id: 'mine-chat', base_url: 'https://models.test' }], shared_default: { model_id: 'chat-example' } }),
 }))
 vi.mock('../api/knowledgeModel', () => ({
   getNativeEmbeddingSettings: async () => ({ active: { model: 'bge', dimensions: 512, url: 'test' } }),
   getKnowledgeVisualSettings: async () => ({ profile: null }),
 }))
-vi.mock('../api/modelDiscovery', () => ({ mediaModels: async () => [] }))
+vi.mock('../api/modelDiscovery', () => ({ mediaModels: async () => [],
+  getCapabilities: async () => ({ defaults: { vision: "v" }, options: [{ id: "v", name: "test-vl", roles: ["vision","multimodal"] }] }) }))
 
 it('概览展示默认模型、维度和缺失配置，可直达视觉设置并保留接入草稿', async () => {
   const { view, router } = await mountModelCenter(true, 'discover')
   await flushPromises()
   const summary = view.get('.model-defaults')
+  expect(view.find('.model-center__nav').exists()).toBe(false)
+  expect(summary.text()).not.toContain('浅色模式')
+  expect(summary.text()).not.toContain('个人问答')
+  expect(summary.find('[data-picker="personal"]').exists()).toBe(false)
+  expect(summary.text()).not.toContain('我的模型')
   expect(summary.text()).toContain('chat-example')
   expect(summary.text()).toContain('512 维')
+  expect(summary.get('[data-picker=vision]').text()).toContain('test-vl')
+  expect(summary.get('[data-picker=multimodal]').text()).toContain('未配置')
   expect(summary.text()).toContain('未配置')
+  await view.get('[data-provider]').trigger('click')
+  expect(view.get('[data-linked]').text()).toContain('new-chat')
+  expect(view.get('[data-linked]').text()).toContain('mine-chat')
+  expect(view.get('[data-linked]').findAll('button').map(b => b.text())).toEqual(['选作默认', '编辑'])
+  expect(view.get<HTMLInputElement>('input[type=url]').element.value).toBe('https://models.test')
   await view.get('input[type=url]').setValue('https://example.test')
-  await summary.get('[data-target="visual"]').trigger('click')
+  await view.get('[data-linked] button').trigger('click')
+  expect(view.get('[data-picker="enterprise"]').text()).toContain('new-chat')
+  expect(activateModelProfile).not.toHaveBeenCalled()
+  await summary.get('[data-picker="visual"]').trigger('click')
   await flushPromises()
-  expect(router.currentRoute.value.query.section).toBe('visual')
-  await view.get('.model-center__nav button').trigger('click')
-  await flushPromises()
+  expect(router.currentRoute.value.query.section).toBe('discover')
+  expect(view.find('.model-center__nav').exists()).toBe(false)
   expect(view.get<HTMLInputElement>('input[type=url]').element.value).toBe('https://example.test')
+  view.unmount()
+})
+
+it('按用途搜索模型，确认保存后才激活', async () => {
+  const { view } = await mountModelCenter(true, 'discover')
+  await flushPromises()
+  await view.get('[data-picker="enterprise"]').trigger('click')
+  await view.get('[aria-label="搜索候选模型"]').setValue('new-chat')
+  await view.get('[data-choice]').trigger('click')
+  expect(activateModelProfile).not.toHaveBeenCalled()
+  await view.get('[data-apply]').trigger('click')
+  await flushPromises()
+  expect(activateModelProfile).toHaveBeenCalledWith('new')
   view.unmount()
 })
 
@@ -55,22 +94,22 @@ async function mountModelCenter(systemAdmin: boolean, section: string) {
   return { view, router }
 }
 
-it('系统管理员在同一页面切换向量和视觉模型配置', async () => {
-  const { view, router } = await mountModelCenter(true, 'embedding')
-  expect(view.find('section[aria-label="向量模型"]').isVisible()).toBe(true)
-  expect(view.find('section[aria-label="视觉解析模型"]').exists()).toBe(false)
-  await view.findAll('.model-center__nav button').find(button => button.text().includes('视觉解析模型'))!.trigger('click')
+it.each(['embedding','visual','enterprise','personal'])('旧入口 %s 留在同一个选择工作区', async section => {
+  const { view } = await mountModelCenter(true, section)
   await flushPromises()
-  expect(router.currentRoute.value.query.section).toBe('visual')
-  expect(view.find('section[aria-label="视觉解析模型"]').exists()).toBe(true)
-  expect(view.find('.model-center__section-heading h2').text()).toBe('视觉解析模型')
+  expect(view.find('.model-center__nav').exists()).toBe(false)
+  expect(view.get('[data-picker="' + section + '"]').attributes('aria-expanded')).toBe('true')
+  expect(view.findAll('[data-picker]')).toHaveLength(section === 'personal' ? 1 : 9)
   view.unmount()
 })
 
-it('普通成员只显示本人模型，不挂载管理员配置', async () => {
+it('普通成员仅挂载个人用途和个人接入', async () => {
   const { view } = await mountModelCenter(false, 'visual')
-  expect(view.findAll('.model-center__nav button').filter(button => button.isVisible())).toHaveLength(1)
-  expect(view.find('section[aria-label="我的模型"]').isVisible()).toBe(true)
-  expect(view.find('section[aria-label="视觉解析模型"]').exists()).toBe(false)
+  await flushPromises()
+  expect(view.findAll('[data-picker]')).toHaveLength(1)
+  expect(view.text()).toContain('语言模型')
+  expect(view.text()).toContain('mine-chat')
+  expect(view.find('[data-picker=enterprise]').exists()).toBe(false)
+  expect(view.find('.discovery').exists()).toBe(false)
   view.unmount()
 })

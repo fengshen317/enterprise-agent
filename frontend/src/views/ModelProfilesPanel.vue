@@ -14,11 +14,12 @@ const props = defineProps<{
   currentModel?: string
   currentProvider?: string
   currentVisionModel?: string
+  dialogOnly?: boolean
   externalAdd?: boolean
   idPrefix?: string
   personal?: boolean
 }>()
-const emit = defineEmits<{ activated: [ConfigItem[]], activating: [boolean] }>()
+const emit = defineEmits<{ saved: []; activated: [ConfigItem[]], activating: [boolean] }>()
 const CUSTOM_PROVIDER = 'custom'
 const SEARCH_THRESHOLD = 8
 const PROFILE_NAME_LENGTH = 100
@@ -141,11 +142,11 @@ function changeProvider(): void {
   clearFeedback()
 }
 
-async function open(profile?: ModelProfile): Promise<void> {
+async function open(profile?: ModelProfile, address?: string): Promise<void> {
   if (editing.value || props.disabled || activation.value || busy.value) return
   returnFocus.value = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
   edited.value = profile
-  makeDefault.value = profile ? profile.active : true
+  makeDefault.value = profile ? profile.active : !props.dialogOnly
   providerId.value = ''
   changeProvider()
   editing.value = true
@@ -154,6 +155,11 @@ async function open(profile?: ModelProfile): Promise<void> {
   else dialog.value?.setAttribute('open', '')
   if (!presets.value.length) await loadPresets()
   if (!editing.value) return
+  if (address && !profile) {
+    providerId.value = presets.value.find(item => item.base_url.replace(/\/+$/, '') === address)?.id ?? CUSTOM_PROVIDER
+    changeProvider()
+    if (providerId.value === CUSTOM_PROVIDER) draft.value.base_url = address
+  }
   if (profile) {
     providerId.value = profile.provider === 'deepseek' ? 'deepseek'
       : presets.value.find(preset => preset.base_url.replace(/\/$/, '') === profile.base_url.replace(/\/$/, ''))?.id ?? CUSTOM_PROVIDER
@@ -243,6 +249,7 @@ async function submit(action: 'test' | 'save'): Promise<void> {
         notice.value = '已保存「' + saved.name + '」。'
       }
       await close()
+      emit('saved')
     }
   } catch (cause) {
     error.value = message(cause, action === 'test' ? '连接测试失败' : '模型保存失败')
@@ -307,16 +314,19 @@ async function changeAvailability(profile: ModelProfile, event: Event): Promise<
 }
 
 defineExpose({ open })
-onMounted(load)
+onMounted(() => { if (!props.dialogOnly) void load() })
 watch(() => props.revision, load)
 </script>
 
 <template>
   <section
     class="model-profiles"
-    :aria-labelledby="elementId('model-profiles-title')"
+    :aria-labelledby="dialogOnly ? undefined : elementId('model-profiles-title')"
   >
-    <div class="model-profiles__default">
+    <div
+      v-if="!dialogOnly"
+      class="model-profiles__default"
+    >
       <span
         v-if="personal"
         class="model-profiles__tile"
@@ -545,7 +555,7 @@ watch(() => props.revision, load)
           </div>
         </fieldset>
         <label
-          v-if="personal"
+          v-if="personal && !dialogOnly"
           class="model-profiles__make-default"
         >
           <input
@@ -602,7 +612,10 @@ watch(() => props.revision, load)
       </form>
     </dialog>
 
-    <div class="model-profiles__saved">
+    <div
+      v-if="!dialogOnly"
+      class="model-profiles__saved"
+    >
       <h3>{{ personal ? '我的模型' : '企业模型池' }}</h3>
       <p v-if="!personal && profiles.length">
         开放后成员可在问答中选择该模型。

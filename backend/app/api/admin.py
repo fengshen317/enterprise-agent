@@ -21,7 +21,15 @@ from app.services.model_catalog import (
     discover_model_ids,
     list_model_providers,
 )
-from app.services.model_discovery import CatalogConnection, CatalogItem, MediaDraft, MediaView, discover
+from app.services.model_discovery import (
+    CapabilityChange,
+    CapabilityOptions,
+    CatalogConnection,
+    CatalogItem,
+    MediaDraft,
+    MediaView,
+    discover,
+)
 
 router = APIRouter(prefix="/api/admin", tags=["空间成员管理"])
 
@@ -228,6 +236,27 @@ async def inspect_catalog(
     """查询管理员指定的模型服务。"""
     response.headers["Cache-Control"] = "no-store"
     return await discover(body)
+
+
+@router.get("/model-capabilities")
+async def model_capabilities(
+    request: Request, response: Response, identity: SystemAdminDependency,
+) -> CapabilityOptions:
+    """获取企业级任务选择。"""
+    response.headers["Cache-Control"] = "no-store"
+    config: ConfigService = request.app.state.config_service
+    return await config.capabilities(admin=True)
+
+
+@router.put("/model-capabilities")
+async def update_capability(
+    body: CapabilityChange, request: Request, response: Response, identity: SystemAdminDependency,
+) -> CapabilityOptions:
+    """更新一个用途，保留其他默认值。"""
+    response.headers["Cache-Control"] = "no-store"
+    config: ConfigService = request.app.state.config_service
+    await config.change_capability(body, identity.user_id)
+    return await config.capabilities(admin=True)
 
 
 @router.get("/media-models")

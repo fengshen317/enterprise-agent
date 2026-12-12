@@ -1,6 +1,6 @@
 import { computed, onScopeDispose, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { compressContext, getComposerOptions, getContextUsage, type ComposerOption, type ComposerOptions, type ComposerSelection, type ContextUsage } from '../../api/chatComposer'
-import { listPersonalModels, type PersonalModels } from '../../api/personalModels'
+import { activatePersonalModel, followSharedModel, listPersonalModels, type PersonalModels } from '../../api/personalModels'
 
 export function useComposerOptions(id: ComputedRef<string>, scope: ComputedRef<string>, agent: Ref<string | null>, input: Ref<string>) {
   const models = ref<PersonalModels | null>(null)
@@ -41,7 +41,26 @@ export function useComposerOptions(id: ComputedRef<string>, scope: ComputedRef<s
     }
     selection.value = saved
   }
+  const savingDefault = ref(false)
+  async function changeDefault(event: Event): Promise<void> {
+    const field = event.target as HTMLSelectElement
+    const key = field.value
+    // 由服务端确认后再显示新默认，保留当前会话显式指定的模型。
+    field.value = defaultModel.value
+    if (savingDefault.value || key === defaultModel.value) return
+    if (key !== 'shared' && !models.value?.profiles.some(p => p.id === key)) return
+    savingDefault.value = true
+    modelError.value = ''
+    ++modelsRevision
+    try {
+      const updated = await (key === 'shared' ? followSharedModel() : activatePersonalModel(key))
+      if (alive) models.value = updated
+    } catch (e) {
+      if (alive) modelError.value = message(e)
+    } finally { savingDefault.value = false }
+  }
   async function refreshModels(): Promise<void> {
+    if (savingDefault.value) return
     const token = ++modelsRevision
     modelError.value = ''
     try {
@@ -133,5 +152,5 @@ export function useComposerOptions(id: ComputedRef<string>, scope: ComputedRef<s
   onScopeDispose(() => { alive = false })
   return { models, options, usage, selection, modelName, modelKey, modelOptions, defaultModel, optionError, modelError,
     usageError, compressing, notice, chosen, capacity, inputCharacters, used, percent, refreshUsage, refreshOptions,
-    refreshModels, compress, save, toggle, payload, enterpriseModelKey }
+    refreshModels, changeDefault, savingDefault, compress, save, toggle, payload, enterpriseModelKey }
 }
