@@ -958,7 +958,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     <h2>解析与索引</h2>
     <p class="document-control__muted">
       本库在这里选择向量模型、视觉 OCR 模型和分块策略。系统管理员可在
-      <RouterLink to="/admin/knowledge-model">管理后台 → 知识库模型</RouterLink>
+      <RouterLink to="/account/models?section=embedding">模型配置 → 向量模型</RouterLink>
       配置模型服务地址并测试连接。
     </p>
     <p>引擎：{{ kb.engine === 'native' ? '原生文档解析与向量索引' : kb.engine }} · 解析器：{{ kb.parser_id }}</p>
@@ -1030,7 +1030,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         class="document-control__muted"
       >
         暂无可选视觉模型档案。请系统管理员前往
-        <RouterLink to="/admin/knowledge-model">知识库模型</RouterLink>
+        <RouterLink to="/account/models?section=visual">配置视觉解析模型</RouterLink>
         配置并测试视觉解析服务；保存后重新进入本库。
       </p>
       <button

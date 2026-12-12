@@ -21,6 +21,11 @@ import {
   type TextModelStatus,
 } from '../../api/knowledgeModel'
 
+const props = withDefaults(defineProps<{ embedded?: boolean, mode?: 'all' | 'embedding' | 'visual' }>(), {
+  embedded: false,
+  mode: 'all',
+})
+
 const labels = {
   not_connected: '等待连接',
   needs_model: '待配置',
@@ -229,17 +234,23 @@ async function configureText(): Promise<void> {
 }
 
 onMounted(() => {
-  void refresh()
-  void refreshNative()
+  if (props.mode !== 'visual') {
+    void refresh()
+    void refreshNative()
+  }
 })
 </script>
 
 <template>
   <section
     class="knowledge-model"
-    aria-labelledby="knowledge-model-title"
+    :class="{ 'knowledge-model--embedded': embedded }"
+    :aria-labelledby="embedded ? undefined : 'knowledge-model-title'"
   >
-    <header class="knowledge-model__header">
+    <header
+      v-if="!embedded"
+      class="knowledge-model__header"
+    >
       <div>
         <h1 id="knowledge-model-title">
           知识库模型
@@ -252,7 +263,7 @@ onMounted(() => {
     </header>
 
     <section
-      v-if="nativeVisible"
+      v-if="mode !== 'visual'"
       class="knowledge-model__layout knowledge-model__native"
       aria-labelledby="native-model-title"
     >
@@ -477,7 +488,7 @@ onMounted(() => {
       </form>
     </section>
     <section
-      v-if="nativeSettings && nativeProfiles.length"
+      v-if="mode !== 'visual' && nativeSettings && nativeProfiles.length"
       class="knowledge-model__archive"
       aria-labelledby="native-archive-title"
     >
@@ -511,9 +522,9 @@ onMounted(() => {
         {{ nativeActionError }}
       </p>
     </section>
-    <KnowledgeVisualProfilePanel />
+    <KnowledgeVisualProfilePanel v-if="mode !== 'embedding'" />
     <div
-      v-if="legacyEnabled"
+      v-if="mode !== 'visual' && legacyEnabled"
       class="knowledge-model__layout"
     >
       <aside
@@ -671,7 +682,7 @@ onMounted(() => {
       </form>
     </div>
     <section
-      v-if="status && legacyEnabled"
+      v-if="mode !== 'visual' && status && legacyEnabled"
       class="knowledge-model__text"
       aria-labelledby="text-model-title"
     >
@@ -729,6 +740,8 @@ onMounted(() => {
   margin: 0 auto;
   padding: clamp(1.5rem, 4vw, 3.25rem);
   color: $ink;
+
+  &--embedded { max-width: none; margin: 0; padding: 0; }
 
   h1, h2, p, dl, dd { margin: 0; }
   h1 { @include page-title; }

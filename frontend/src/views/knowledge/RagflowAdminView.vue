@@ -50,7 +50,7 @@ onMounted(enter)
     >
       {{ opening ? '正在打开…' : '重新打开后台' }}
     </button>
-    <RouterLink to="/admin/knowledge-model">返回知识库模型管理</RouterLink>
+    <RouterLink to="/account/models?section=embedding">返回向量模型配置</RouterLink>
   </section>
 </template>
 

@@ -23,7 +23,7 @@ const cards = computed(() => [
     path: 'M4 20v-2a5 5 0 0 1 10 0v2M12 8a3 3 0 1 1-6 0 3 3 0 0 1 6 0m4-3a3 3 0 0 1 0 6m1 3a5 5 0 0 1 4 5' },
   { key: 'plugins', title: '插件管理', note: '已启用连接器', value: plugins.value, to: '/admin/plugins', allowed: workspaceAdmin.value,
     path: 'M8 3v5m8-5v5M6 8h12v3a6 6 0 0 1-12 0zm6 9v4' },
-  { key: 'model', title: '知识库模型', note: '默认向量模型', value: model.value, to: '/admin/knowledge-model', allowed: systemAdmin.value,
+  { key: 'model', title: '模型配置', note: '向量与视觉解析模型', value: model.value, to: '/account/models?section=embedding', allowed: systemAdmin.value,
     path: 'm12 2 9 5-9 5-9-5zM3 12l9 5 9-5M3 17l9 5 9-5' },
 ].filter(card => card.allowed))
 

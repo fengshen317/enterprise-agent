@@ -134,7 +134,7 @@ it('库级解析策略保存后，日志页读取真实时间线', async () => {
     await flushPromises()
     expect(view.findAll('button').some(button => button.text() === '模型与解析')).toBe(true)
     await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
-    expect(view.get('[aria-label="解析配置"]').text()).toContain('管理后台 → 知识库模型')
+    expect(view.get('[aria-label="解析配置"]').text()).toContain('模型配置 → 向量模型')
     expect(view.get('[aria-label="解析配置"]').text()).toContain('暂无可选视觉模型档案')
     expect((view.get('input[min="256"]').element as HTMLInputElement).value).toBe('768')
     await view.get('input[min="256"]').setValue('1024')
