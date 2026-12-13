@@ -11,6 +11,8 @@ import { statusLabel, timeLabel } from '../knowledge/knowledgeUi'
 import DocumentReadersDialog from '../knowledge/DocumentReadersDialog.vue'
 import { documentProcessing, parseStage } from './controlParsing'
 import ControlDialog from './ControlDialog.vue'
+import ControlStructure from './ControlStructure.vue'
+import { previewDocument, type KnowledgeChunkItem, type NativeParseSettings } from '../../api/knowledge'
 import ControlDraftEditor from './ControlDraftEditor.vue'
 import ControlLibraryAccess from './ControlLibraryAccess.vue'
 import ControlRetrievalTest from './ControlRetrievalTest.vue'
@@ -47,6 +49,13 @@ const batchTarget = ref('')
 const batchBusy = ref(false)
 const batchError = ref('')
 const parseCharacters = ref(512)
+const structured = ref(true)
+const parentSize = ref(1500)
+const sampleDocument = ref<File>()
+const previewChunks = ref<KnowledgeChunkItem[]>([])
+const previewChoice = ref<number>()
+const trying = ref(false)
+const previewErrorText = ref('')
 const parseOverlap = ref(64)
 const visualParseEnabled = ref(true)
 const sampleImage = ref<File>()
@@ -230,6 +239,8 @@ const childFolders = computed(() => folders.value.filter(item => item.parent_id 
 const visibleDrafts = computed(() => drafts.value.filter(item => (!scopedFolderIds.value || (item.folder_id && scopedFolderIds.value.has(item.folder_id)))
   && item.name.toLowerCase().includes(query.value.trim().toLowerCase())))
 const failedDocuments = computed(() => [...documents.value, ...working.value].filter(item => item.status === 'failed'))
+const processingFiles = computed(() => [...new Map([...documents.value, ...working.value]
+  .filter(item => documentProcessing(item.status)).map(item => [item.id, item])).values()])
 const eventLabels: Record<string, string> = {
   submitted: '提交审批', approved: '批准', returned: '退回', released: '发布',
   replaced: '替版', acknowledged: '签收', reassigned: '改派审批人', resent: '补发文件', waived: '免签',
@@ -479,12 +490,15 @@ const visualChoice = computed(() => visualProfiles.value.find(item => item.id ==
 const parseDirty = computed(() => {
   const saved = kb.value?.native_parse_settings
   return parseCharacters.value !== (saved?.max_chunk_characters ?? 512)
+    || structured.value !== (saved?.structure_enabled ?? true)
+    || parentSize.value !== (saved?.parent_characters ?? 1500)
     || parseOverlap.value !== (saved?.long_span_overlap_characters ?? 64)
     || visualParseEnabled.value !== (saved?.visual_parse_enabled ?? true)
     || visualProfileId.value !== (saved?.visual_profile_id ?? '')
     || JSON.stringify(policy.value) !== JSON.stringify(saved?.image_policy ?? basicPolicy())
 })
 const validChunks = computed(() => Number.isInteger(parseCharacters.value) && parseCharacters.value >= 256
+  && Number.isInteger(parentSize.value) && parentSize.value >= 512 && parentSize.value <= 6000
   && parseCharacters.value <= 2048 && Number.isInteger(parseOverlap.value) && parseOverlap.value >= 0 && parseOverlap.value <= 128)
 const parseLocked = computed(() => parseBusy.value || reparseBusy.value || kb.value?.status !== 'ready' || kb.value?.engine !== 'native')
 const confirmReparse = ref(false)
@@ -492,6 +506,8 @@ const parseSaved = ref(false)
 function resetParseSettings(): void {
   const saved = kb.value?.native_parse_settings
   parseCharacters.value = saved?.max_chunk_characters ?? 512
+  structured.value = saved?.structure_enabled ?? true
+  parentSize.value = saved?.parent_characters ?? 1500
   parseOverlap.value = saved?.long_span_overlap_characters ?? 64
   visualParseEnabled.value = saved?.visual_parse_enabled ?? true
   visualProfileId.value = saved?.visual_profile_id ?? ''
@@ -500,19 +516,51 @@ function resetParseSettings(): void {
   parseSaved.value = false
 }
 
-async function saveParseSettings(): Promise<void> {
-  if (parseLocked.value || !parseDirty.value || !validChunks.value || invalidImages.value) return
-  parseBusy.value = true
-  parseError.value = ''
-  try {
-    kb.value = await saveNativeParseSettings(props.kbId, {
+function parsePayload(): NativeParseSettings {
+  return {
+      ...(structured.value && parentSize.value === 1500 ? {} : {
+        structure_enabled: structured.value, parent_characters: parentSize.value,
+      }),
       max_chunk_characters: parseCharacters.value,
       long_span_overlap_characters: parseOverlap.value,
       visual_parse_enabled: visualParseEnabled.value,
       visual_profile_id: visualProfileId.value || null,
       ...(policy.value.mode !== 'basic' || kb.value?.native_parse_settings?.image_policy
         ? { image_policy: visualParseEnabled.value ? policy.value : basicPolicy() } : {}),
-    })
+  }
+}
+
+const previewKey = computed(() => JSON.stringify([props.kbId, parsePayload()]))
+watch([previewKey, sampleDocument], () => {
+  previewChunks.value = []
+  previewErrorText.value = ''
+  previewChoice.value = undefined
+})
+watch(() => props.kbId, () => { sampleDocument.value = undefined })
+
+async function tryDocument(): Promise<void> {
+  const file = sampleDocument.value
+  const key = previewKey.value
+  if (!file || trying.value) return
+  trying.value = true
+  previewErrorText.value = ''
+  previewChunks.value = []
+  try {
+    const chunks = await previewDocument(props.kbId, file, parsePayload())
+    if (key === previewKey.value && file === sampleDocument.value) previewChunks.value = chunks
+  } catch (error) {
+    if (key === previewKey.value) previewErrorText.value = error instanceof Error ? error.message : '试解析失败'
+  } finally {
+    trying.value = false
+  }
+}
+
+async function saveParseSettings(): Promise<void> {
+  if (parseLocked.value || !parseDirty.value || !validChunks.value || invalidImages.value) return
+  parseBusy.value = true
+  parseError.value = ''
+  try {
+    kb.value = await saveNativeParseSettings(props.kbId, parsePayload())
     resetParseSettings()
     parseSaved.value = true
   } catch (value) {
@@ -1293,6 +1341,21 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           </button>
         </div>
         <div class="parse-config__numbers">
+          <label>文档结构
+            <select v-model="structured">
+              <option :value="true">父子分块</option>
+              <option :value="false">仅正文分块</option>
+            </select>
+          </label>
+          <label v-if="structured">父块目标（字符）
+            <input
+              v-model.number="parentSize"
+              type="number"
+              min="512"
+              max="6000"
+              required
+            />
+          </label>
           <label>每块最多（字符）
             <input
               v-model.number="parseCharacters"
@@ -1334,8 +1397,51 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           class="parse-config__warn"
           role="alert"
         >
-          请输入整数。分块上限为 256–2048，重叠为 0–128。
+          请输入整数。父块目标为 512–6000，子块上限为 256–2048，重叠为 0–128。
         </p>
+      </fieldset>
+      <fieldset
+        class="parse-config__card"
+        :disabled="parseLocked || trying"
+      >
+        <h2>整份文档试解析</h2>
+        <p>按当前表单处理 PDF 或 DOCX（最多 20 MB），不入库。启用视觉服务时，图片会发送到所选服务。</p>
+        <div class="parse-config__line">
+          <input
+            :key="kbId"
+            aria-label="试解析文件"
+            type="file"
+            accept=".pdf,.docx"
+            @change="sampleDocument = ($event.target as HTMLInputElement).files?.[0]"
+          />
+          <button
+            type="button"
+            :disabled="!sampleDocument || !validChunks || invalidImages"
+            @click="tryDocument"
+          >
+            {{ trying ? '正在试解析…' : '开始试解析' }}
+          </button>
+        </div>
+        <p
+          v-if="previewErrorText"
+          role="alert"
+        >
+          {{ previewErrorText }}
+        </p>
+        <ControlStructure
+          v-if="previewChunks.length && structured"
+          :chunks="previewChunks"
+          :selected-number="previewChoice"
+          @select="(_, number) => previewChoice = number"
+        />
+        <ol v-else-if="previewChunks.length">
+          <li
+            v-for="item in previewChunks"
+            :key="item.ordinal ?? 0"
+          >
+            {{ item.content }}
+          </li>
+        </ol>
       </fieldset>
       <div class="parse-config__line parse-config__save">
         <p role="status">
@@ -1382,6 +1488,30 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         <div class="parse-config__line">
           可检索 <strong>{{ documents.filter(item => item.searchable).length }} 份</strong>
         </div>
+        <details :open="processingFiles.length > 0">
+          <summary>解析队列（{{ processingFiles.length }}）</summary>
+          <div
+            v-for="file in processingFiles"
+            :key="file.id"
+            class="parse-config__line"
+          >
+            <button
+              type="button"
+              @click="openVersion(file.id)"
+            >
+              {{ file.name }} · V{{ file.version_number ?? 1 }}
+            </button>
+            <span>{{ parseStage(file) }} · {{ Math.round(file.progress * 100) }}%</span>
+            <progress
+              :value="file.progress"
+              max="1"
+              :aria-label="file.name"
+            />
+          </div>
+          <p v-if="!processingFiles.length">
+            当前没有排队或处理中的文件。
+          </p>
+        </details>
         <details :open="failedDocuments.length > 0">
           <summary>解析失败文件（{{ failedDocuments.length }}）</summary>
           <div

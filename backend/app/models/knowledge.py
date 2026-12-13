@@ -199,6 +199,7 @@ class KnowledgeIndexRun(Base):
     """原生索引每次领取的持久化状态和解析配置快照。"""
 
     __tablename__ = "knowledge_index_runs"
+    details: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     __table_args__ = (Index("ix_knowledge_index_runs_library", "workspace_id", "kb_id", "started_at", "id"),)
     id: Mapped[UUID] = mapped_column(primary_key=True)
     workspace_id: Mapped[UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"))

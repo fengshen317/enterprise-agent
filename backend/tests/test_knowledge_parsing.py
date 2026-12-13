@@ -98,6 +98,17 @@ def test_pdf_keeps_page_numbers_and_allows_blank_pages() -> None:
     ]
 
 
+def test_pdf_heading_boundaries() -> None:
+    """验证同页不同章节不会混合，标题不重复写入。"""
+    content = _pdf(b"BT /F1 12 Tf 50 250 Td (1. Setup) Tj 0 -25 Td (2. Result) Tj ET")
+    chunks = parse_knowledge_document("guide.pdf", content, structured=True)
+    assert [chunk.text for chunk in chunks] == ["1. Setup", "2. Result"]
+    assert [chunk.positions for chunk in chunks] == [
+        [{"kind": "pdf", "page": 1, "section": title, "parent_id": index}]
+        for index, title in enumerate(["1. Setup", "2. Result"], 1)
+    ]
+
+
 def test_pdf_rejects_partial_coverage_when_painted_page_lacks_text() -> None:
     """指定需要 OCR 的页，混合 PDF 不会只索引可以提取的部分。"""
     content = _pdf(b"BT /F1 12 Tf 50 250 Td (Page one) Tj ET", b"0 0 50 50 re f")
@@ -244,6 +255,18 @@ def test_word_image_ocr_uses_visible_crop_and_preserves_paragraph_and_table_loca
     assert reviewed[2].positions[0]["paragraph_start"] == 2
     assert reviewed[4].positions[0]["table"] == 1
     assert reviewed[4].text.endswith("复核 73")
+
+
+def test_docx_numbered_structure() -> None:
+    """无样式编号也应保留父级路径与段落号。"""
+    xml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+    for line in ("第一章 规范", "1.1 检验", "检查记录", "1.2 复核"):
+        xml += f"<w:p><w:r><w:t>{line}</w:t></w:r></w:p>"
+    content = _package({"word/document.xml": xml + "</w:body></w:document>"})
+    chunks = parse_knowledge_document("规范.docx", content, structured=True)
+    assert len(chunks) == 3
+    assert chunks[1].positions == [{"kind": "docx", "section": "第一章 规范 / 1.1 检验",
+                                    "paragraph_start": 2, "paragraph_end": 3, "parent_id": 2}]
 
 
 def test_docx_preserves_body_order_styles_and_table_rows() -> None:

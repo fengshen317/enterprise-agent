@@ -3,12 +3,18 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { ApiError } from '../../api/client'
 import { listDocumentChunks, type KnowledgeChunkItem, type KnowledgeChunkPage } from '../../api/knowledge'
 import { knowledgeLocation } from '../../utils/knowledgeLocation'
+import ControlStructure from './ControlStructure.vue'
 
 const props = defineProps<{ documentId: string; versionNumber: number; selectedNumber?: number | null }>()
 const emit = defineEmits<{ select: [chunk: KnowledgeChunkItem, number: number]; clear: [] }>()
 const PAGE_SIZE = 20
 const HTTP_CONFLICT = 409
 const page = ref<KnowledgeChunkPage>()
+const tree = ref<KnowledgeChunkItem[]>()
+const hasStructure = computed(() => {
+  const pos = page.value?.chunks[0]?.positions?.[0]
+  return pos && typeof pos === 'object' && 'parent_id' in pos
+})
 const list = ref<HTMLOListElement>()
 const loading = ref(false)
 const error = ref('')
@@ -35,13 +41,27 @@ const rows = computed(() => {
   }) ?? []
 })
 
-async function load(offset = 0, indexRunId?: string): Promise<void> {
+async function load(offset = 0, indexRunId?: string, structure = false): Promise<void> {
   if (loading.value) return
   loading.value = true
+  tree.value = undefined
   error.value = ''
   batchChanged.value = false
   try {
     const result = await listDocumentChunks(props.documentId, offset, PAGE_SIZE, indexRunId)
+    if (structure && result.index_run_id) {
+      // 同一章节可能跨分页，按批次读取，避免拼入另一版内容。
+      const items = [...result.chunks]
+      const batchLimit = 100
+      while (alive && items.length < result.total) {
+        const batch = await listDocumentChunks(props.documentId, items.length, batchLimit, result.index_run_id)
+        if (!batch.chunks.length || batch.index_run_id !== result.index_run_id || batch.offset !== items.length) {
+          throw new Error('结构读取不完整，请刷新分块。')
+        }
+        items.push(...batch.chunks)
+      }
+      if (alive) tree.value = items
+    }
     if (alive) {
       if (list.value) list.value.scrollTop = 0
       // 分页或刷新后不保留旧批次的选中块，避免原文继续显示过时的位置。
@@ -102,7 +122,28 @@ onBeforeUnmount(() => { alive = false })
       </button>
     </header>
     <div
-      v-if="page?.strategy"
+      v-if="hasStructure && page?.index_run_id"
+      class="document-control__meta"
+    >
+      <button
+        type="button"
+        :aria-pressed="!tree"
+        :disabled="loading"
+        @click="tree = undefined"
+      >
+        分块列表
+      </button>
+      <button
+        type="button"
+        :aria-pressed="!!tree"
+        :disabled="loading || !!tree"
+        @click="load(0, page.index_run_id, true)"
+      >
+        文档结构
+      </button>
+    </div>
+    <div
+      v-if="page?.strategy && !tree"
       class="control-chunks__strategy"
     >
       <div class="document-control__meta">
@@ -118,7 +159,7 @@ onBeforeUnmount(() => { alive = false })
       </dl>
     </div>
     <p
-      v-else-if="page"
+      v-else-if="page && !tree"
       class="document-control__muted"
     >
       暂无可显示的分块策略。
@@ -137,8 +178,14 @@ onBeforeUnmount(() => { alive = false })
     >
       正在读取分块明细…
     </p>
+    <ControlStructure
+      v-if="tree"
+      :chunks="tree"
+      :selected-number="selectedNumber"
+      @select="(item, number) => emit('select', item, number)"
+    />
     <ol
-      v-if="rows.length"
+      v-else-if="rows.length"
       ref="list"
       class="control-chunks__list"
       aria-label="分块列表"
@@ -176,7 +223,7 @@ onBeforeUnmount(() => { alive = false })
       此版本暂无已索引的分块。
     </p>
     <nav
-      v-if="page && page.total > page.limit"
+      v-if="!tree && page && page.total > page.limit"
       class="control-chunks__pagination"
       aria-label="分块分页"
     >

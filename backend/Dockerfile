@@ -68,9 +68,9 @@ USER enterprise-agent
 # API 端口仅供 Compose 内部访问，Caddy 会覆盖外部的转发地址头。
 CMD ["sh", "-ec", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --forwarded-allow-ips='*' --timeout-graceful-shutdown 20"]
 
-FROM runtime AS knowledge-worker
+FROM runtime AS knowledge-parser
 USER root
-# 只有知识库处理进程需要在本机识别扫描件。
+# 管理员试解析和后台建索引必须使用同版本 OCR。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-chi-sim \
     && rm -rf /var/lib/apt/lists/* \
@@ -78,6 +78,7 @@ RUN apt-get update \
 ENV EA_KNOWLEDGE_TESSERACT_COMMAND=/usr/bin/tesseract \
     EA_KNOWLEDGE_PDFTOPPM_COMMAND=/usr/bin/pdftoppm
 USER enterprise-agent
+FROM knowledge-parser AS knowledge-worker
 CMD ["python", "-m", "app.cli.knowledge_worker"]
 
 FROM python:3.13-slim-bookworm AS knowledge-preview
@@ -91,4 +92,4 @@ ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001
 CMD ["python", "/app/preview.py"]
 
-FROM runtime AS api
+FROM knowledge-parser AS api

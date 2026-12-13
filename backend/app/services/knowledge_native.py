@@ -8,9 +8,10 @@ import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import perf_counter
 from uuid import UUID, uuid4, uuid5
 
-from sqlalchemy import ColumnElement, func, or_, select, update
+from sqlalchemy import ColumnElement, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
@@ -37,7 +38,7 @@ from app.services.knowledge_migration import (
     migration_changes,
 )
 from app.services.knowledge_objects import KnowledgeObjectError, KnowledgeObjectNotFound, S3KnowledgeObjectStore
-from app.services.knowledge_parsing import KnowledgeParsingError, parse_knowledge_document
+from app.services.knowledge_parsing import KnowledgeParsingError, ParsedKnowledgeChunk, parse_knowledge_document
 from app.services.knowledge_permissions import library_visible
 from app.services.knowledge_previews import KnowledgePreviews
 from app.services.knowledge_vectors import KnowledgeVectors
@@ -58,6 +59,35 @@ ORIGINAL_READ_PROGRESS = 0.10
 TEXT_EXTRACTED_PROGRESS = 0.30
 VECTORS_WRITTEN_PROGRESS = 0.95
 IDENTIFIER_PATTERN = re.compile(r"[A-Z0-9]+(?:[-_./][A-Z0-9]+)*", re.ASCII)
+
+
+def outline(chunks: list[ParsedKnowledgeChunk]) -> list[dict[str, object]]:
+    """每个父块保留首段原文与序号，限制批次摘要的体积。"""
+    entries: list[dict[str, object]] = []
+    seen: set[object] = set()
+    for ordinal, chunk in enumerate(chunks):
+        pos = chunk.positions[0] if chunk.positions else {}
+        if not isinstance(pos, dict) or pos.get("generated"):
+            continue
+        key = pos.get("parent_id", pos.get("section") or pos.get("page") or ordinal)
+        if key not in seen:
+            seen.add(key)
+            entries.append({"ordinal": ordinal, "title": str(pos.get("section", ""))[:128],
+                            "excerpt": chunk.text[:200]})
+        if len(entries) >= 128:
+            break
+    return entries
+
+
+def query_terms(query: str) -> list[str]:
+    """按显式词组和中文问句边界提取少量关键词，避免将通用问法当作证据。"""
+    parts = re.split(
+        r"请问|请帮我|帮我|请|简述|介绍|总结|概括|有哪些|哪些|什么|怎么|如何|讲了|说了|内容|主要|一下|多少|是什么|的|是|[^\w]+",
+        unicodedata.normalize("NFKC", query).lower(),
+    )
+    return list(dict.fromkeys(s[:80] for s in parts if len(s) >= 2 and s not in {
+        "这份", "这篇", "报告", "文档", "文件", "总结", "全文", "查询", "关于", "分析",
+    }))[:6]
 
 
 def identifier_terms(value: str) -> list[str]:
@@ -93,6 +123,8 @@ class KnowledgeBuild:
     overlap_characters: int = 64
     visual_service_url: str | None = None
     image_policy: ImagePolicy | None = None
+    structure_enabled: bool = True
+    parent_characters: int = 1500
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +456,8 @@ class NativeKnowledge:
                 "long_span_overlap_characters": kb.native_overlap_characters,
                 "visual_parse_enabled": kb.native_visual_enabled,
                 "visual_profile_id": fallback_visual_profile_id,
+                "structure_enabled": (kb.parser_config or {}).get("structure_enabled", True),
+                "parent_characters": (kb.parser_config or {}).get("parent_characters", 1500),
             }
             try:
                 model = str(snapshot["embedding_model"])
@@ -491,6 +525,9 @@ class NativeKnowledge:
                     document_id=doc.id,
                     attempt=doc.index_attempt,
                     status="running",
+                    details={"structure_enabled": snapshot.get("structure_enabled", True),
+                             "parent_characters": snapshot.get("parent_characters", 1500),
+                             "image_policy": snapshot.get("image_policy")},
                     max_chunk_characters=max_chunk_characters,
                     overlap_characters=overlap_characters,
                     visual_service_url=visual_service_url,
@@ -516,6 +553,8 @@ class NativeKnowledge:
                 visual_service_url=visual_service_url,
                 image_policy=ImagePolicy.model_validate(snapshot["image_policy"])
                 if visual_enabled and snapshot.get("image_policy") else None,
+                structure_enabled=bool(snapshot.get("structure_enabled", True)),
+                parent_characters=int(snapshot.get("parent_characters", 1500)),
             )
 
     async def stage(self, document_id: UUID, object_key: str, digest: str) -> str:
@@ -577,32 +616,50 @@ class NativeKnowledge:
             raise ApplicationError("KNOWLEDGE_FILE_CORRUPT", "文件校验失败", 502)
         if not await self._record_progress(work, ORIGINAL_READ_PROGRESS):
             return False
+        started = perf_counter()
+        chunks = await self.parse_content(
+            data, work.filename, work.max_chunk_characters, work.overlap_characters, work.structure_enabled,
+            work.parent_characters, work.visual_service_url, work.image_policy,
+        )
+        parse_seconds = perf_counter() - started
+        if not chunks:
+            raise ApplicationError("KNOWLEDGE_NO_TEXT", "文件中没有可检索正文", 422)
+        if not await self._record_progress(work, TEXT_EXTRACTED_PROGRESS):
+            return False
+        return await self._index(work, chunks, parse_seconds)
+
+    async def parse_content(
+        self, data: bytes, filename: str, size: int, overlap: int, structured: bool,
+        parent_limit: int, visual_url: str | None, policy: ImagePolicy | None,
+    ) -> list[ParsedKnowledgeChunk]:
+        """试解析和正式任务共用同一个解析器。"""
         runtime = None
-        if work.image_policy and work.image_policy.mode != "basic":
+        if policy and policy.mode != "basic":
             config = ConfigService(self.factory, self.settings)
-            policy = work.image_policy
             runtime = ImageRuntime(
                 policy=policy,
                 vision=await config.image_connection(policy.vision, "vision") if policy.vision else None,
                 multimodal=await config.image_connection(policy.multimodal, "multimodal")
                 if policy.multimodal else None,
             )
-        chunks = await asyncio.to_thread(
+        return await asyncio.to_thread(
             parse_knowledge_document,
-            work.filename,
+            filename,
             data,
+            structured=structured,
+            parent_limit=parent_limit,
             tesseract_command=self.settings.knowledge_tesseract_command or None,
             pdftoppm_command=self.settings.knowledge_pdftoppm_command or None,
             ocr_language=self.settings.knowledge_ocr_language,
-            visual_service_url=work.visual_service_url,
+            visual_service_url=visual_url,
             image_runtime=runtime,
-            max_chunk_characters=work.max_chunk_characters,
-            long_span_overlap_characters=work.overlap_characters,
+            max_chunk_characters=size,
+            long_span_overlap_characters=overlap,
         )
-        if not chunks:
-            raise ApplicationError("KNOWLEDGE_NO_TEXT", "文件中没有可检索正文", 422)
-        if not await self._record_progress(work, TEXT_EXTRACTED_PROGRESS):
-            return False
+
+    async def _index(self, work: KnowledgeBuild, chunks: list[ParsedKnowledgeChunk], parse_seconds: float) -> bool:
+        """验证候选批次完整后才能切换活动索引。"""
+        started = perf_counter()
         embedding = await self.embedding_profiles.resolve(work.model, work.revision)
         collection = self.vectors.collection(work.model, work.revision, dimensions=embedding.dimensions)
         await self.vectors.ensure_collection(collection, dimensions=embedding.dimensions)
@@ -652,6 +709,8 @@ class NativeKnowledge:
             progress = TEXT_EXTRACTED_PROGRESS + (VECTORS_WRITTEN_PROGRESS - TEXT_EXTRACTED_PROGRESS) * fraction
             if not await self._record_progress(work, progress):
                 return False
+        if await self.vectors.count_run(collection, work.id) != len(chunks):
+            raise ApplicationError("KNOWLEDGE_VECTOR_COUNT", "向量数量校验未通过，未切换索引", 502)
         async with self.factory.begin() as session:
             if work.shadow:
                 kb = await session.get(KnowledgeBase, work.kb_id, with_for_update=True)
@@ -687,6 +746,11 @@ class NativeKnowledge:
             doc.updated_at = now
             run = await session.get(KnowledgeIndexRun, work.id)
             if run:
+                review = any("�" in c.text or any(isinstance(p, dict) and isinstance(p.get("confidence"), (int, float))
+                             and p["confidence"] < 0.65 for p in c.positions) for c in chunks)
+                run.details = {**(run.details or {}), "outline": outline(chunks), "review": review,
+                               "parse_seconds": round(parse_seconds, 2),
+                               "index_seconds": round(perf_counter() - started, 2)}
                 run.status = "succeeded"
                 run.chunk_count = len(chunks)
                 run.finished_at = now
@@ -811,6 +875,7 @@ class NativeKnowledge:
                 id=run_id, workspace_id=work.workspace_id, kb_id=work.kb_id, document_id=work.document_id,
                 attempt=1, status="building", max_chunk_characters=source_run.max_chunk_characters,
                 overlap_characters=source_run.overlap_characters,
+                details={**(source_run.details or {}), "rebuild": True},
                 visual_service_url=source_run.visual_service_url, visual_model=source_run.visual_model,
                 visual_revision=source_run.visual_revision,
                 embedding_model=work.model, embedding_revision=work.revision,
@@ -1088,6 +1153,28 @@ class NativeKnowledge:
                     KnowledgeIndexedChunk.run_id == run_column,
                 )
             )
+            words = query_terms(query)
+            if words:
+                # 参数绑定及转义保证文件名中的下划线只匹配其本身。
+                matches = [func.lower(KnowledgeIndexedChunk.content).contains(word, autoescape=True)
+                           for word in words]
+                names = [func.lower(KnowledgeDocument.name).contains(word, autoescape=True) for word in words]
+                strength: ColumnElement[int] = case((matches[0], 1), else_=0)
+                for term in matches[1:] + names:
+                    strength = strength + case((term, 1), else_=0)
+                # 目录和正文可能出现完全相同的题名，同分时优先选择对应章节。
+                section = func.lower(KnowledgeIndexedChunk.positions[0]["section"].as_string())
+                section_hit = or_(*(section.contains(word, autoescape=True) for word in words))
+                lexical = await session.scalars(
+                    scoped_chunks.with_only_columns(KnowledgeIndexedChunk.id)
+                    .where(or_(*matches, *names))
+                    .order_by(strength.desc(), case((section_hit, 1), else_=0).desc(),
+                              KnowledgeIndexedChunk.ordinal, KnowledgeIndexedChunk.id)
+                    .limit(top_k * 4)
+                )
+                for rank, item_id in enumerate(lexical):
+                    weight, similarity = candidates.get(item_id, (0.0, None))
+                    candidates[item_id] = (weight + 1 / (RRF_OFFSET + rank + 1), similarity)
             terms = identifier_terms(query)[:8]
             if terms:
                 exact_ids = await session.scalars(
@@ -1102,17 +1189,55 @@ class NativeKnowledge:
             if not candidates:
                 return []
             sources = (await session.execute(scoped_chunks.where(KnowledgeIndexedChunk.id.in_(candidates)))).all()
-        return [
-            KnowledgeChunk(
-                content=chunk.content,
-                kb_id=doc.kb_id,
-                document_id=doc.id,
-                document_name=doc.name,
-                similarity=candidates[chunk.id][1],
-                positions=chunk.positions,
-                version_number=doc.version_number,
-                chunk_id=chunk.id,
-                index_run_id=chunk.run_id,
-            )
-            for chunk, doc in sorted(sources, key=lambda row: (-candidates[row[0].id][0], row[0].id))[:top_k]
-        ]
+            ranked = sorted(sources, key=lambda row: (-candidates[row[0].id][0], row[0].id))
+            overview = bool(re.search(r"总结|摘要|概括|讲了|说了|主要内容|全文|综述", query))
+            results: list[KnowledgeChunk] = []
+            seen: set[tuple[UUID, str]] = set()
+            for chunk, doc in ranked:
+                first = chunk.positions[0] if chunk.positions else {}
+                parent = first.get("parent_id") if isinstance(first, dict) else None
+                key = (chunk.run_id, "summary" if overview else str(parent or chunk.id))
+                if key in seen:
+                    continue
+                seen.add(key)
+                related = [chunk]
+                if overview:
+                    run = await session.get(KnowledgeIndexRun, chunk.run_id)
+                    entries = (run.details or {}).get("outline", []) if run else []
+                    if entries:
+                        # 均匀选取章节以覆盖末尾，仍从有权限的当前批次读取原始引用。
+                        count = min(10, len(entries))
+                        indices = [entries[round(i * (len(entries)-1) / max(1, count-1))]["ordinal"]
+                                   for i in range(count)]
+                        related = list(await session.scalars(scoped_chunks.where(
+                            KnowledgeIndexedChunk.run_id == chunk.run_id,
+                            KnowledgeIndexedChunk.ordinal.in_([*indices, chunk.ordinal]),
+                        ).order_by(KnowledgeIndexedChunk.ordinal)))
+                elif isinstance(parent, int):
+                    related = list(await session.scalars(scoped_chunks.where(
+                        KnowledgeIndexedChunk.run_id == chunk.run_id,
+                        KnowledgeIndexedChunk.positions[0]["parent_id"].as_integer() == parent,
+                    ).order_by(KnowledgeIndexedChunk.ordinal)))
+                elif first and isinstance(first, dict) and first.get("section"):
+                    # 没有父块的旧索引仅补同一节相邻内容，避免越过章节。
+                    related = list(await session.scalars(scoped_chunks.where(
+                        KnowledgeIndexedChunk.run_id == chunk.run_id,
+                        KnowledgeIndexedChunk.ordinal.between(chunk.ordinal-1, chunk.ordinal+1),
+                        KnowledgeIndexedChunk.positions[0]["section"].as_string() == first["section"],
+                    ).order_by(KnowledgeIndexedChunk.ordinal)))
+                if not related:
+                    continue
+                contents = [item.content[:220] if overview else item.content for item in related]
+                positions = [*chunk.positions, *(p for item in related if item.id != chunk.id for p in item.positions)]
+                if positions and isinstance(positions[0], dict) and len(related) > 1:
+                    positions[0] = {**positions[0], "context_kind": "outline" if overview else
+                                    "parent" if parent else "adjacent", "context_count": len(related),
+                                    "matched_ordinal": chunk.ordinal}
+                results.append(KnowledgeChunk(
+                    content="\n".join(contents), kb_id=doc.kb_id, document_id=doc.id, document_name=doc.name,
+                    similarity=candidates[chunk.id][1], positions=positions, version_number=doc.version_number,
+                    chunk_id=chunk.id, index_run_id=chunk.run_id,
+                ))
+                if len(results) >= top_k:
+                    break
+            return results

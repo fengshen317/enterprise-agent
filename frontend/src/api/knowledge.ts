@@ -70,11 +70,22 @@ export async function previewImage(kb: string, image: File, role: string, policy
   }
 }
 export interface NativeParseSettings {
+  structure_enabled?: boolean
+  parent_characters?: number
   image_policy?: ImagePolicy | null
   max_chunk_characters: number
   long_span_overlap_characters: number
   visual_parse_enabled?: boolean
   visual_profile_id?: string | null
+}
+
+export async function previewDocument(kb: string, file: File, policy: NativeParseSettings): Promise<KnowledgeChunkItem[]> {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('policy', JSON.stringify(policy))
+  const result = await requestForm('/api/knowledge-bases/' + encodeURIComponent(kb) + '/document-preview', form)
+  if (!Array.isArray(result)) return invalid()
+  return result as KnowledgeChunkItem[]
 }
 
 export interface KnowledgeVisualProfileChoice {

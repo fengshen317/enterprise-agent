@@ -12,6 +12,12 @@ import {
 import { knowledgeLocation } from '../../utils/knowledgeLocation'
 
 const props = defineProps<{ kb: KnowledgeBase; currentDocuments: KnowledgeDocument[] }>()
+function contextLabel(positions: unknown[]): string {
+  const first = positions[0] as Record<string, unknown> | undefined
+  if (typeof first?.matched_ordinal !== 'number') return ''
+  const label = first.context_kind === 'outline' ? '章节摘录' : first.context_kind === 'parent' ? '父块' : '相邻段落'
+  return '命中第 ' + (first.matched_ordinal + 1) + ' 块 · ' + label + '共 ' + first.context_count + ' 块'
+}
 const emit = defineEmits<{ open: [id: string, page?: number] }>()
 const query = ref('')
 const topK = ref(props.kb.retrieval_top_k ?? 5)
@@ -29,6 +35,7 @@ const matches = computed(() => result.value?.chunks.map(item => ({
   ...item,
   version: item.version_number ?? versions.value.get(item.document_id),
   location: knowledgeLocation(item.positions),
+  context: contextLabel(item.positions),
 })) ?? [])
 watch(() => props.kb.id, () => {
   topK.value = props.kb.retrieval_top_k ?? 5
@@ -225,6 +232,7 @@ async function search(): Promise<void> {
               <div class="document-control__meta">
                 <span v-if="item.version">V{{ item.version }}</span>
                 <span>{{ item.location.label || '无位置标记' }}</span>
+                <span v-if="item.context">{{ item.context }}</span>
                 <span>得分
                   <span :aria-label="item.similarity === null ? '精确命中，无相似度得分' : undefined">
                     {{ item.similarity === null ? '—' : (item.similarity * 100).toFixed(1) + '%' }}

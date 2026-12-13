@@ -36,6 +36,7 @@ from pypdf.errors import PyPdfError
 
 from app.schemas.knowledge import KnowledgeChunkStrategy
 from app.services.image_understanding import ImageRuntime, Transcription, understand
+from app.services.knowledge_panels import panel_count, read_panel
 from app.services.knowledge_visual import VisualPage, VisualParsingError, recognize_visual_page
 
 _MIB = 1024 * 1024
@@ -106,6 +107,26 @@ class ParsedKnowledgeChunk:
 
     text: str
     positions: list[object]
+
+
+def structure_chunks(chunks: list[ParsedKnowledgeChunk], parent_limit: int = 1500) -> list[ParsedKnowledgeChunk]:
+    """在同一索引批次内用连续子块表示父块，不重复写入或向量化父正文。"""
+    result: list[ParsedKnowledgeChunk] = []
+    previous: tuple[object, ...] = ()
+    parent = size = 0
+    for item in chunks:
+        first = item.positions[0] if item.positions else {}
+        pos = first if isinstance(first, dict) else {}
+        key = (pos.get("page"), pos.get("panel"), pos.get("section"))
+        if previous != key or size + len(item.text) > parent_limit:
+            parent += 1
+            size = 0
+        previous = key
+        size += len(item.text)
+        result.append(ParsedKnowledgeChunk(item.text, [
+            {**entry, "parent_id": parent} if isinstance(entry, dict) else entry for entry in item.positions
+        ]))
+    return result
 
 
 @dataclass(frozen=True)
@@ -184,14 +205,19 @@ def _recognize_image(commands: _OcrCommands, image: Path, label: str, deadline: 
 
 def native_chunk_strategy(
     filename: str, max_chunk_characters: int = _CHUNK_CHARS, long_span_overlap_characters: int = _OVERLAP_CHARS,
+    *, parent_characters: int | None = None,
 ) -> KnowledgeChunkStrategy:
     """从文件格式和解析器常量生成当前策略说明。"""
     suffix = PurePath(filename).suffix.removeprefix(".").lower()
     format_name = {"md": "markdown", "htm": "html"}.get(suffix, suffix or "unknown")
+    hierarchical = parent_characters is not None and format_name in {"pdf", "docx"}
+    description = _CHUNK_RULES.get(format_name, "当前原生解析器暂未为此格式定义分块规则。")
+    if hierarchical:
+        description += f" 按章节或版面组织父块，目标上限 {parent_characters} 字符。检索命中子块后补充父块上下文。"
     return KnowledgeChunkStrategy(
-        id=_CHUNK_STRATEGY_ID,
+        id="native-parent-child-v1" if hierarchical else _CHUNK_STRATEGY_ID,
         format=format_name,
-        description=_CHUNK_RULES.get(format_name, "当前原生解析器暂未为此格式定义分块规则。"),
+        description=description,
         max_chunk_characters=max_chunk_characters,
         long_span_overlap_characters=long_span_overlap_characters,
         max_context_characters=_MAX_CONTEXT_CHARS,
@@ -250,7 +276,8 @@ def _pack_spans(
             position.update({f"{range_key}_start": start, f"{range_key}_end": end})
         if column_end:
             position.update({"column_start": 1, "column_end": column_end})
-        return ParsedKnowledgeChunk(prefix + body, [position])
+        return ParsedKnowledgeChunk(body if prefix and (body == prefix.strip() or body.startswith(prefix))
+                                    else prefix + body, [position])
 
     for span in spans:
         body = span.text.strip()
@@ -356,6 +383,80 @@ def _render_pdf_page(commands: _OcrCommands, source: Path, page: int, deadline: 
         label, deadline, _OCR_RENDER_SECONDS,
     )
     return image
+
+
+def _numbered_heading(text: str) -> int | None:
+    """仅接受短标题，避免将参数和长句误当成章节。"""
+    if len(text) > 60 or re.search(r"[。；！？]$", text):
+        return None
+    match = re.match(r"^(第[一二三四五六七八九十百零〇\d]+([章节])|[一二三四五六七八九十]+、)", text)
+    if match:
+        return 2 if match[2] == "节" else 1
+    number = re.match(r"^(\d{1,2}(?:\.\d{1,2}){0,4})[、.\s]+(?=[^\d\s])", text)
+    return number[1].count(".") + 1 if number else None
+
+
+def _pdf_sections(text: str, location: dict[str, object]) -> Iterator[ParsedKnowledgeChunk]:
+    """在物理页内保留编号小节边界，原件仍可按页定位。"""
+    stack: list[tuple[int, str]] = []
+    section = ""
+    pending: list[str] = []
+    for line in text.splitlines():
+        level = _numbered_heading(line.strip())
+        if level:
+            if pending:
+                yield from _pack_spans(_prose_spans(pending), location, context=section)
+                pending.clear()
+            section = _section_path(stack, level, line.strip())
+            location = {**location, "section": section}
+        pending.append(line)
+    if pending:
+        yield from _pack_spans(_prose_spans(pending), location, context=section)
+
+
+def _slide_chunks(
+    commands: _OcrCommands, source: Path, page: int, deadline: float,
+) -> list[ParsedKnowledgeChunk]:
+    """仅对长扫描页启用版面恢复，任何空面板都退回整页处理。"""
+    image = _render_pdf_page(commands, source, page, deadline)
+    prefix = source.parent / "panel"
+
+    def recognize(crop: Image.Image, mode: str) -> str:
+        """共享原任务的超时与输出限制。"""
+        path = prefix.with_suffix(".png")
+        crop.save(path)
+        tsv = mode == "tsv"
+        args = [commands.recognizer, str(path), str(prefix), "-l", commands.language, "--psm", "11" if tsv else mode]
+        if tsv:
+            args.append("tsv")
+        _run_ocr_program(args, f"PDF 第 {page} 页", deadline, _OCR_RECOGNITION_SECONDS)
+        output = prefix.with_suffix(".tsv" if tsv else ".txt")
+        if output.stat().st_size > _MAX_OCR_TEXT_BYTES:
+            raise KnowledgeParsingError("版面识别结果超过文本限额")
+        return _OCR_CJK_SPACES.sub("", output.read_text(encoding="utf-8"))
+
+    chunks: list[ParsedKnowledgeChunk] = []
+    with Image.open(image) as raster:
+        count = panel_count(raster)
+        if count == 1:
+            return []
+        for index in range(count):
+            box = (0, round(index * raster.height / count), raster.width, round((index + 1) * raster.height / count))
+            lines = [_OCR_CJK_SPACES.sub("", line) for line in read_panel(raster.crop(box), recognize) if line.strip()]
+            if not lines:
+                return []
+            if len(lines) > 1 and lines[0].isdigit():
+                lines[:2] = [" ".join(lines[:2])]
+            if all(re.match(r"^\d+\s", line) for line in lines):
+                title = "编号目录"
+            else:
+                title = lines[0][:_MAX_CONTEXT_CHARS]
+            location = {"kind": "pdf", "page": page, "panel": index + 1, "section": title, "ocr": True,
+                        "bbox": list(box), "image_width": raster.width, "image_height": raster.height,
+                        "coordinate_system": "image_pixels"}
+            for line in lines:
+                chunks.extend(_pack_spans(_prose_spans([line]), location))
+    return chunks
 
 
 def _ocr_pdf_page(commands: _OcrCommands, source: Path, page: int, deadline: float) -> str:
@@ -496,7 +597,7 @@ def _pdf_chunks(
             elif ocr is not None:
                 needs_ocr = bool(page.images)
             if not needs_ocr or ocr is None:
-                yield from _pack_spans(_prose_spans(text.splitlines()), location)
+                yield from _pdf_sections(text, location)
                 continue
             if scan:
                 ocr_count += 1
@@ -520,6 +621,10 @@ def _pdf_chunks(
                     visual_chunks = list(_visual_pdf_chunks(visual_page, location, "" if scan else text))
                 except VisualParsingError:
                     visual_chunks = []
+            ratio = float(page.cropbox.height) / max(float(page.cropbox.width), 1)
+            if (scan and not visual_chunks and 2 <= round(ratio * 16 / 9) <= 6
+                    and abs(ratio * 16 / 9 - round(ratio * 16 / 9)) < 0.03):
+                visual_chunks = _slide_chunks(ocr, source, number, deadline)
             recognized = ("\n".join(c.text for c in visual_chunks) if visual_chunks
                           else _ocr_pdf_page(ocr, source, number, deadline))
             if ocr.runtime and ocr.runtime.choose(recognized, not scan):
@@ -538,15 +643,15 @@ def _pdf_chunks(
                         continue
             if visual_chunks:
                 if not scan:
-                    yield from _pack_spans(_prose_spans(text.splitlines()), location)
+                    yield from _pdf_sections(text, location)
                 yield from visual_chunks
                 continue
             if scan:
                 if not recognized:
                     raise KnowledgeParsingError(f"PDF 第 {number} 页 OCR 未识别到正文")
-                yield from _pack_spans(_prose_spans(recognized.splitlines()), {**location, "ocr": True})
+                yield from _pdf_sections(recognized, {**location, "ocr": True})
             else:
-                yield from _pack_spans(_prose_spans(text.splitlines()), location)
+                yield from _pdf_sections(text, location)
                 yield from _pack_spans(
                     _prose_spans(_ocr_new_lines(recognized, text)), {"ocr_source": "image", **location, "ocr": True},
                 )
@@ -784,6 +889,7 @@ def _docx_body_chunks(
             style = properties.find(_WORD_NS + "pStyle") if properties is not None else None
             style_id = style.get(_WORD_NS + "val", "") if style is not None else ""
             level = _word_outline(properties) or styles.get(style_id) or _heading_level(style_id)
+            level = level or _numbered_heading(text.strip())
             if level:
                 yield from paragraphs()
                 pending.clear()
@@ -1136,6 +1242,8 @@ def parse_knowledge_document(
     image_runtime: ImageRuntime | None = None,
     max_chunk_characters: int = _CHUNK_CHARS,
     long_span_overlap_characters: int = _OVERLAP_CHARS,
+    structured: bool = False,
+    parent_limit: int = 1500,
 ) -> list[ParsedKnowledgeChunk]:
     """从知识库原件生成文本及真实位置，遇到解析缺口时终止本次构建。
 
@@ -1146,6 +1254,7 @@ def parse_knowledge_document(
         pdftoppm_command: 部署方配置的 Poppler pdftoppm 可执行文件。
         ocr_language: 部署方已安装的 Tesseract 语言标识，支持加号连接。
         visual_service_url: 可选内部视觉解析服务地址；未配置时沿用现有 OCR。
+        structured: 建立批次内的父子关系，供文控结构树读取。
 
     Returns:
         按原件阅读顺序排列的非空片段。
@@ -1190,4 +1299,4 @@ def parse_knowledge_document(
         _overlap_characters.reset(overlap_token)
     if not chunks:
         raise KnowledgeParsingError("文件没有可用于建立索引的正文")
-    return chunks
+    return structure_chunks(chunks, parent_limit) if structured and extension in {".pdf", ".docx"} else chunks

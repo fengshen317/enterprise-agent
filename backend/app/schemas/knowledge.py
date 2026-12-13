@@ -330,6 +330,8 @@ class NativeParseSettings(BaseModel):
     max_chunk_characters: int = Field(ge=256, le=2048)
     long_span_overlap_characters: int = Field(ge=0, le=128)
     image_policy: ImagePolicy | None = None
+    structure_enabled: bool = True
+    parent_characters: int = Field(default=1500, ge=512, le=6000)
     visual_parse_enabled: bool = True
     visual_profile_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
 

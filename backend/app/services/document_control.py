@@ -754,7 +754,16 @@ class DocumentControlService:
                     actor_name="索引服务",
                     event_type=run.status,
                     occurred_at=run.finished_at or run.started_at,
-                    comment=run.error_code,
+                    comment=" · ".join(filter(None, [
+                        run.error_code, run.embedding_model, run.visual_model,
+                        f"子块上限 {run.max_chunk_characters} / 重叠 {run.overlap_characters}",
+                        f"{run.chunk_count} 块" if run.chunk_count is not None else "",
+                        f"共 {(run.finished_at-run.started_at).total_seconds():.1f} 秒" if run.finished_at else "",
+                        ("向量重建" if (run.details or {}).get("rebuild") else
+                         f"解析 {run.details['parse_seconds']} 秒 / 索引 {run.details['index_seconds']} 秒"
+                         if run.details and "parse_seconds" in run.details else ""),
+                        "待复核：疑似乱码或低置信度" if (run.details or {}).get("review") else "",
+                    ])),
                 )
                 for run, name in runs
             )

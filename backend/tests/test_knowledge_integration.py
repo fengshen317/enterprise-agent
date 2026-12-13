@@ -27,6 +27,7 @@ from app.cli.knowledge_migrate import copy_one, inventory
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.main import create_app
+from app.models.document_control import DocumentControlReceipt
 from app.models.identity import Workspace, WorkspaceMembership
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.schemas.chat import RunCreate
@@ -544,12 +545,59 @@ async def test_native_document_lifecycle(knowledge_app: tuple[FastAPI, AsyncClie
             if spool := os.getenv("KNOWLEDGE_TEST_PREVIEW_SPOOL"):
                 await verify_office_preview(client, reader, native, str(kb["id"]), owner.user_id, Path(spool))
         await verify_controlled_lifecycle(app, client, native, slug)
+        await verify_structure_preview(client, native)
         if real_embedding:
             await evaluate_native_baseline(client, native)
     finally:
         await qdrant.aclose()
         await native.aclose()
         admin.close()
+
+
+async def verify_structure_preview(client: AsyncClient, native: NativeKnowledge) -> None:
+    """同一 Word 样本的试解析、建库与父块检索必须一致。"""
+    from tests.test_knowledge_parsing import _package
+
+    kb = await create_kb(client, "结构化检索")
+    url = f"/api/knowledge-bases/{kb['id']}"
+    policy = {"max_chunk_characters": 256, "long_span_overlap_characters": 16, "parent_characters": 1300}
+    assert (await client.patch(f"{url}/native-parse-settings", json=policy)).status_code == 200
+    xml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+    for text in ("第一章 登记", "填报岗位" * 72, "质检编号", "第二章 保存", "归档资料"):
+        xml += f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+    data = _package({"word/document.xml": xml + "</w:body></w:document>"})
+    file = {"file": ("审核记录.docx", data)}
+    preview = await client.post(f"{url}/document-preview", data={"policy": json.dumps(policy)}, files=file)
+    assert preview.status_code == 200, preview.text
+    assert len(preview.json()) >= 3
+    uploaded = await client.post(f"{url}/documents", files=file)
+    assert uploaded.status_code == 201, uploaded.text
+    assert await native.process_next()
+    saved = await client.get(f"/api/knowledge-documents/{uploaded.json()['id']}/chunks")
+    assert saved.json()["chunks"] == preview.json(), saved.text
+    assert saved.json()["strategy"]["id"] == "native-parent-child-v1"
+    assert "1300" in saved.json()["strategy"]["description"]
+    result = await client.post(f"{url}/retrieval-test", json={"query": "质检编号", "threshold": 1})
+    assert "填报岗位" in result.json()["chunks"][0]["content"], result.text
+    summary = await client.post(f"{url}/retrieval-test", json={"query": "总结审核记录", "threshold": 1})
+    assert "归档资料" in summary.json()["chunks"][0]["content"], summary.text
+
+    # 数据集不随代码分发，本地验收时传入 InduOCRBench 的彩色拼接样本。
+    if sample := os.getenv("KNOWLEDGE_TEST_STRUCTURE_PDF"):
+        pdf = Path(sample)
+        files = {"file": (pdf.name, await asyncio.to_thread(pdf.read_bytes))}
+        trial = await client.post(f"{url}/document-preview", data={"policy": json.dumps(policy)}, files=files)
+        assert trial.status_code == 200, trial.text
+        parents = {item["positions"][0]["parent_id"] for item in trial.json()}
+        assert len(parents) == 3, trial.text
+        stored = await client.post(f"{url}/documents", files=files)
+        assert stored.status_code == 201, stored.text
+        assert await native.process_next()
+        indexed = await client.get(f"/api/knowledge-documents/{stored.json()['id']}/chunks")
+        assert indexed.json()["chunks"] == trial.json(), indexed.text
+        found = await client.post(f"{url}/retrieval-test", json={"query": "事件分析", "threshold": 1})
+        assert "供应链" in found.json()["chunks"][0]["content"], found.text
+        print(f"彩色 PDF 一致性通过，父块 {len(parents)}，子块 {len(trial.json())}")
 
 
 async def verify_controlled_lifecycle(app: FastAPI, admin: AsyncClient, native: NativeKnowledge, slug: str) -> None:
@@ -633,7 +681,11 @@ async def verify_controlled_lifecycle(app: FastAPI, admin: AsyncClient, native: 
         assert (await reader.post(ack_url, json={})).status_code == 204
         assert (await reader.post(ack_url, json={})).status_code == 204
         receipts = (await reader.get(f"{prefix}/inbox")).json()["receipts"]
-        assert next(item for item in receipts if item["issue_id"] == issue)["acknowledged_at"]
+        assert not any(item["issue_id"] == issue for item in receipts)
+        async with native.factory() as session:
+            assert await session.scalar(select(DocumentControlReceipt.acknowledged_at).where(
+                DocumentControlReceipt.issue_id == UUID(issue),
+            ))
 
 
 async def verify_office_preview(

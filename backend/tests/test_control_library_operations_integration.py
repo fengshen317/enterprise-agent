@@ -61,6 +61,7 @@ async def test_batch_folder_parse_settings_and_activity(
     assert (await admin.get(f"/api/knowledge-bases/{library_id}")).json()["native_parse_settings"] == {
         "max_chunk_characters": 1024, "long_span_overlap_characters": 32,
         "visual_parse_enabled": True, "visual_profile_id": None, "image_policy": None,
+        "parent_characters": 1500, "structure_enabled": True,
     }
     async with app.state.database.session_factory.begin() as session:
         # 审批用的空库没有向量模型，索引测试需模拟真实建库时的模型绑定。

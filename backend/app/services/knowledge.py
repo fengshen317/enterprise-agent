@@ -238,6 +238,8 @@ class KnowledgeService:
                 visual_parse_enabled=kb.native_visual_enabled,
                 visual_profile_id=kb.native_visual_profile_id,
                 image_policy=(kb.parser_config or {}).get("image_policy"),
+                structure_enabled=(kb.parser_config or {}).get("structure_enabled", True),
+                parent_characters=(kb.parser_config or {}).get("parent_characters", 1500),
             ),
             document_count=document_count,
             chunk_count=chunk_count,
@@ -618,6 +620,8 @@ class KnowledgeService:
             "max_chunk_characters": kb.native_chunk_characters,
             "long_span_overlap_characters": kb.native_overlap_characters,
             "visual_parse_enabled": kb.native_visual_enabled,
+            "structure_enabled": (kb.parser_config or {}).get("structure_enabled", True),
+            "parent_characters": (kb.parser_config or {}).get("parent_characters", 1500),
             "visual_profile_id": visual_profile_id,
             **({"image_policy": policy.model_dump()} if policy.mode != "basic" else {}),
         }
@@ -805,6 +809,8 @@ class KnowledgeService:
                     if not any(selected_models[k] or capabilities.defaults.get(k) for k in selected_models):
                         raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "请先配置视觉或多模态模型", 422)
                 kb.parser_config = {**(kb.parser_config or {}), "image_policy": policy.model_dump()}
+            kb.parser_config = {**(kb.parser_config or {}), "structure_enabled": body.structure_enabled,
+                                "parent_characters": body.parent_characters}
             kb.native_chunk_characters = body.max_chunk_characters
             kb.native_overlap_characters = body.long_span_overlap_characters
             kb.native_visual_enabled = body.visual_parse_enabled
@@ -2340,6 +2346,10 @@ class KnowledgeService:
                         doc.name,
                         (run.max_chunk_characters if run else 512),
                         (run.overlap_characters if run else 64),
+                        parent_characters=(
+                            run.details.get("parent_characters")
+                            if run and run.details and run.details.get("structure_enabled") else None
+                        ),
                     ),
                     chunks=[
                         KnowledgeChunkItem(
@@ -2398,14 +2408,14 @@ class KnowledgeService:
                 self._role,
                 shadow=True,
             )
+        elif kb.control_kind:
+            chunks = (await self.retrieve(
+                scope, KnowledgeSearchArgs(query=args.query, kb_ids=[kb_id]), controlled=True,
+                test_options=(top_k, args.threshold),
+            )).chunks
         else:
             chunks = await self._scoped_retrieval(
-                scope,
-                [kb],
-                args.query,
-                top_k,
-                args.threshold,
-                native_threshold=args.threshold,
+                scope, [kb], args.query, top_k, args.threshold, native_threshold=args.threshold,
             )
         result = [
             RetrievalTestChunk(
@@ -2783,6 +2793,7 @@ class KnowledgeService:
         args: KnowledgeSearchArgs,
         *,
         controlled: bool = False,
+        test_options: tuple[int, float] | None = None,
     ) -> KnowledgeSearchResult:
         """在用户与 Agent 共同允许的库中搜索，不截断整库候选范围。"""
         # 统一问答可在服务端身份下搜索所有可读受控库；旧的库内入口仍显式限定一个库。
@@ -2802,6 +2813,9 @@ class KnowledgeService:
         if not bases:
             raise ApplicationError("KNOWLEDGE_ACCESS_DENIED", "没有可用的知识库", 403)
         top_k = min(bases[0].retrieval_top_k if controlled else args.top_k, self.settings.knowledge_top_k)
+        threshold = bases[0].retrieval_threshold if controlled else self.settings.knowledge_similarity_threshold
+        if test_options:
+            top_k, threshold = test_options
         base_profiles = {kb.id: kb.reranker_model_profile_id for kb in bases}
         inherited = [kb.id for kb in bases if (kb.parser_config or {}).get("inherit_reranker")]
         if inherited and self.config_service:
@@ -2817,8 +2831,8 @@ class KnowledgeService:
             bases,
             args.query,
             candidate_limit,
-            bases[0].retrieval_threshold if controlled else self.settings.knowledge_similarity_threshold,
-            native_threshold=bases[0].retrieval_threshold if controlled else None,
+            threshold,
+            native_threshold=threshold if controlled else None,
         )
         if has_reranker and chunks:
             if self.config_service is None:

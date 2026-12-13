@@ -35,6 +35,7 @@ vi.mock('../../api/knowledge', async importOriginal => ({
   moveKnowledgeDocuments: vi.fn(),
   saveNativeParseSettings: vi.fn(),
   reparseAllDocuments: vi.fn(),
+  previewDocument: vi.fn(),
   listDocumentVersions: vi.fn(),
   listKnowledgeDocuments: vi.fn(),
   parseKnowledgeDocument: vi.fn(),
@@ -115,6 +116,30 @@ it('管理员批量归档当前目录文件，刷新后清除勾选', async () =
     expect(knowledge.moveKnowledgeDocuments).toHaveBeenCalledExactlyOnceWith('quality', ['v2'], null)
     expect(view.text()).toContain('已归档 1 份文件')
     expect(view.get('input[aria-label="选择 来料验收.pdf"]').element).toHaveProperty('checked', false)
+  } finally {
+    view.unmount()
+  }
+})
+
+it('未保存的父块参数用于试解析，修改参数后丢弃过期结果', async () => {
+  vi.mocked(knowledge.previewDocument).mockResolvedValue([{
+    content: '复核内容', available: true, positions: [{ parent_id: 1, section: '质量管理' }],
+  }])
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
+    const input = view.get('[aria-label="试解析文件"]')
+    const file = new File(['test'], '质量.docx')
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    await view.get('input[max="6000"]').setValue('1000')
+    await view.findAll('button').find(button => button.text() === '开始试解析')!.trigger('click')
+    await flushPromises()
+    expect(knowledge.previewDocument).toHaveBeenCalledWith('quality', file, expect.objectContaining({ parent_characters: 1000 }))
+    expect(view.text()).toContain('复核内容')
+    await view.get('input[max="6000"]').setValue('1200')
+    expect(view.text()).not.toContain('复核内容')
   } finally {
     view.unmount()
   }

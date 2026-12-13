@@ -20,6 +20,7 @@ from app.schemas.knowledge import (
     KnowledgeAccessMember,
     KnowledgeBaseInput,
     KnowledgeBaseView,
+    KnowledgeChunkItem,
     KnowledgeChunkPage,
     KnowledgeDocumentBatchFolder,
     KnowledgeDocumentFolder,
@@ -52,6 +53,7 @@ from app.services.config_service import ConfigService
 from app.services.image_understanding import ImagePolicy, Transcription, preview_image
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_objects import KnowledgeObjectRangeError, KnowledgeObjectRead
+from app.services.knowledge_parsing import KnowledgeParsingError
 from app.services.ragflow_models import RagflowModelService
 
 
@@ -294,6 +296,61 @@ async def update_retrieval_settings(
 ) -> KnowledgeBaseView:
     """管理者保存单库检索默认值。"""
     return await service(request).set_retrieval_settings(scope, kb_id, body)
+
+
+@router.post("/knowledge-bases/{kb_id}/document-preview")
+async def document_preview(
+    kb_id: UUID, request: Request, response: Response, scope: ScopeDependency,
+    file: UploadFile, policy: Annotated[str, Form()],
+) -> list[KnowledgeChunkItem]:
+    """管理者按表单设置试读整份文件，不写入对象存储、版本或索引。"""
+    response.headers["Cache-Control"] = "no-store"
+    knowledge = service(request)
+    async with knowledge.factory() as session:
+        kb = await knowledge._kb(session, scope, kb_id)
+        await knowledge.require_library_action(session, scope, kb, "manage")
+        if kb.backend != "native" or kb.status != "ready":
+            raise ApplicationError("KNOWLEDGE_NOT_READY", "仅支持就绪的原生库", 409)
+    try:
+        settings = NativeParseSettings.model_validate_json(policy)
+    except ValidationError as exc:
+        raise ApplicationError("INVALID_PARSE_SETTINGS", "请检查分块和图片参数", 422) from exc
+    filename = file.filename or ""
+    if Path(filename).suffix.lower() not in {".pdf", ".docx"}:
+        raise ApplicationError("INVALID_PREVIEW_TYPE", "试解析支持 PDF 和 DOCX", 422)
+    limit = min(knowledge.settings.knowledge_max_file_bytes, 20 * 1024 * 1024)
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise ApplicationError("PREVIEW_TOO_LARGE", "文件超过试解析上限", 413)
+    native = knowledge._native_service()
+    url = None
+    image = settings.image_policy if settings.visual_parse_enabled else None
+    if settings.visual_parse_enabled:
+        profiles = await native.visual_profiles.view()
+        selected = settings.visual_profile_id or profiles.active_profile_id
+        if selected and any(p.id == selected and p.profile.enabled for p in profiles.profiles):
+            url, _, _ = await native.visual_profiles.resolve(selected)
+        elif settings.visual_profile_id:
+            raise ApplicationError("INVALID_VISUAL_MODEL", "视觉解析档案不可用", 422)
+    if image and image.mode != "basic":
+        config: ConfigService = request.app.state.config_service
+        catalog = await config.capabilities()
+        image.vision = image.vision or catalog.defaults.get("vision")
+        image.multimodal = image.multimodal or catalog.defaults.get("multimodal")
+        if not image.vision and not image.multimodal:
+            raise ApplicationError("INVALID_IMAGE_MODEL", "请先选择可用模型", 422)
+        for role, target in (("vision", image.vision), ("multimodal", image.multimodal)):
+            if target and not any(p.id == target and role in p.roles for p in catalog.options):
+                raise ApplicationError("INVALID_IMAGE_MODEL", "模型用途不匹配或不可用", 422)
+    try:
+        chunks = await native.parse_content(
+            data, filename, settings.max_chunk_characters, settings.long_span_overlap_characters,
+            settings.structure_enabled, settings.parent_characters, url, image,
+        )
+    except KnowledgeParsingError as exc:
+        raise ApplicationError("KNOWLEDGE_PARSE_FAILED", str(exc)[:500], 422) from exc
+    return [KnowledgeChunkItem(content=c.text, ordinal=i, char_count=len(c.text), positions=c.positions)
+            for i, c in enumerate(chunks)]
 
 
 @router.post("/knowledge-bases/{kb_id}/image-preview")
