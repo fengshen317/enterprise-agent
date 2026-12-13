@@ -4,20 +4,24 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.api import admin, auth
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.core.secret_files import cipher_for
 from app.models.base import Base
 from app.models.config import IntegrationConfig
 from app.schemas.knowledge_embeddings import EmbeddingProfileDraft
+from app.schemas.model_profiles import ModelProfileDraft
 from app.services.config_service import ConfigService
 from app.services.embedding_profiles import PROBE_TEXT, EmbeddingProfiles
 from app.services.model_discovery import MediaDraft
@@ -80,6 +84,11 @@ async def test_media_credentials(
     for token in ("first-private", "second-private"):
         draft_media = MediaDraft(url="https://media.test/v1", api_key=SecretStr(token), model="video-1", kind="视频")
         await service.save_media(draft_media, uuid4())
+    admin = await service.capabilities(admin=True)
+    source = admin.options[0].credential_ref
+    assert source and (await service.provider_key(source, draft_media.url)).get_secret_value() == "second-private"
+    with pytest.raises(ApplicationError):
+        await service.provider_key(source, "https://other.test/v1")
     rows = await service.media_models()
     assert len(rows) == 1 and rows[0].has_key and "private" not in rows[0].model_dump_json()
     async with embedding_factory() as session:
@@ -126,6 +135,9 @@ async def test_model_selection_preserves_existing_connections(
     assert calls == []
     saved = await profiles.save(draft(dimensions=3, api_key="new-private-token"), user_id)
     assert saved.active.id
+    assert (await profiles.provider_key(saved.active.id, saved.active.url)).get_secret_value() == "new-private-token"
+    with pytest.raises(ApplicationError):
+        await profiles.provider_key(saved.active.id, "https://other.test/v1")
     assert saved.active.model_dump(exclude={"id"}) == {
         "url": "https://saved.test/v1", "model": "base-model", "revision": "saved-revision",
         "dimensions": 3, "has_key": True, "source": "saved", "available_to_members": True, "reference_count": 0,
@@ -273,3 +285,68 @@ def test_url_rejects_credentials_and_ambiguous_endpoints(url: str) -> None:
     """拒绝在地址中携带凭据或使用完成后的请求路径。"""
     with pytest.raises(ValidationError):
         draft(url=url)
+
+
+async def test_reuse_embedding_key_for_catalog_and_ocr(
+    embedding_factory: async_sessionmaker[AsyncSession], embedding_settings: Settings, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同址目录读取和 OCR 保存沿用加密向量凭据，默认向量档案不变。"""
+    user = uuid4()
+    embedding_settings.integration_config_key_file = tmp_path / "media.key"
+    cipher_for(embedding_settings.integration_config_key_file, create=True)
+    config = ConfigService(embedding_factory, embedding_settings)
+    profiles = EmbeddingProfiles(
+        embedding_factory, embedding_settings, transport=httpx.MockTransport(lambda _: valid_response(2)),
+    )
+    original = (await profiles.save(draft(api_key="test-only"), user)).active
+    app = FastAPI()
+    app.include_router(admin.router)
+    app.state.embedding_profiles = profiles
+    app.state.config_service = config
+    app.dependency_overrides[auth.get_system_admin] = lambda: SimpleNamespace(user_id=user)
+
+    async def catalog(url: str, key: str) -> dict[str, dict[str, object]]:
+        """确保凭据只交给原服务。"""
+        assert url == original.url + "/models" and key in {"test-only", "replacement-key"}
+        return {"demo-OCR": {}, "demo-VL": {}, "demo-embedding": {}}
+
+    monkeypatch.setattr("app.services.model_discovery.read_catalog", catalog)
+    params = {"credential_ref": "embedding:" + original.id}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        found = await client.post("/api/admin/model-catalog", params=params, json={"url": original.url})
+        assert found.status_code == 200 and "test-only" not in found.text
+        assert {item["kind"] for item in found.json()} == {"OCR", "视觉", "向量"}
+        saved = await client.put(
+            "/api/admin/media-models", params=params, json={"url": original.url, "model": "demo-OCR", "kind": "OCR"},
+        )
+        assert saved.status_code == 200 and saved.json()["has_key"] and "test-only" not in saved.text
+        choice = (await client.get("/api/admin/model-capabilities")).json()["options"][0]
+        assert choice["roles"] == ["ocr"]
+        result = await client.put("/api/admin/model-capabilities", json={"role": "ocr", "profile": choice["id"]})
+        assert result.status_code == 200
+        assert (await config.image_connection(choice["id"], "ocr")).api_key.get_secret_value() == "test-only"
+        assert (await profiles.view()).active == original
+        llm = ModelProfileDraft(
+            name="chat", provider="openai_compatible", base_url=original.url, model_id="chat",
+            api_key=SecretStr("test-only"),
+        )
+        profile = await config.add_model_profile(llm, user)
+        personal = await config.add_model_profile(llm, user, personal=True)
+        await config.activate_model_profile(profile.id, user)
+        other = ConfigService(embedding_factory, embedding_settings.model_copy(deep=True))
+        await other.load()
+        rotated = await client.put(
+            "/api/admin/provider-key", json={"url": original.url, "api_key": "replacement-key"},
+        )
+        assert rotated.status_code == 200 and rotated.json()["updated"] == 3
+        assert "replacement-key" not in rotated.text
+        assert (await other.settings_for_user(user)).llm_api_key.get_secret_value() == "replacement-key"
+        assert (await config.settings_for_user(user, model=personal.id)).llm_api_key.get_secret_value() == "test-only"
+        with pytest.raises(ApplicationError):
+            await config.add_model_profile(llm, user)
+        with pytest.raises(ApplicationError):
+            await client.put("/api/admin/provider-key", json={"url": original.url, "api_key": ""})
+        assert (await profiles.active()).api_key.get_secret_value() == "replacement-key"
+        assert (await config.image_connection(choice["id"], "ocr")).api_key.get_secret_value() == "replacement-key"
+        assert (await profiles.view()).active == original

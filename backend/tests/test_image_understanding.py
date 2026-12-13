@@ -8,7 +8,7 @@ import pytest
 from PIL import Image
 from pydantic import SecretStr
 
-from app.services.image_understanding import ImagePolicy, understand
+from app.services.image_understanding import ImagePolicy, ImageRuntime, understand
 from app.services.model_discovery import MediaDraft
 
 
@@ -33,3 +33,15 @@ def test_read_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert result.text == "表格"
     assert result.description == "折线图"
     assert len(calls) == 1
+
+    ocr = MediaDraft(url=model.url, kind="OCR", model="ocr", api_key=model.api_key)
+    runtime = ImageRuntime(policy=ImagePolicy(mode="smart"), vision=model, ocr=ocr)
+    assert runtime.choose("", False) == ocr
+    assert runtime.choose("正常文字" * 20, True) == model
+    assert ImageRuntime(policy=ImagePolicy(), ocr=ocr).choose("", True) is None
+    def transcribe(request: httpx.Request) -> httpx.Response:
+        """兼容仅能直接返回纯文字的 OCR。"""
+        return httpx.Response(200, json={"choices": [{"message": {"content": "扫描原文"}}]})
+
+    monkeypatch.setattr(httpx.Client, "_transport_for_url", lambda *_: httpx.MockTransport(transcribe))
+    assert understand(image, ImagePolicy(mode="smart"), ocr, monotonic() + 20).text == "扫描原文"

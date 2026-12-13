@@ -1,15 +1,60 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { addModelProfile } from '../api/config'
 import { saveKnowledgeVisualSettings, saveNativeEmbeddingSettings } from '../api/knowledgeModel'
-import { measureVector, mediaModels, modelLimits, readModels, saveMedia, type CatalogItem, type MediaModel } from '../api/modelDiscovery'
+import { measureVector, modelLimits, rotateProviderKey, readModels, saveMedia, type CatalogItem } from '../api/modelDiscovery'
 
-const emit = defineEmits<{ saved: [target: 'enterprise' | 'embedding' | 'visual'] }>()
+const props = defineProps<{ sources?: { id: string; name: string }[] }>()
+const changing = ref(false)
+const replacement = ref('')
+function cancelChange() {
+  changing.value = false
+  replacement.value = ''
+}
+async function register() {
+  if (!base.value || !key.value.trim() || busy.value) return
+  busy.value = 'register'
+  error.value = message.value = ''
+  try {
+    await rotateProviderKey(base.value, key.value.trim(), true)
+    key.value = ''
+    emit('connected', base.value)
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '服务接入失败'
+  } finally { busy.value = '' }
+}
+async function rotate() {
+  if (!replacement.value.trim() || busy.value || !source.value || url.value !== connected.value) return
+  busy.value = 'rotate'
+  error.value = message.value = ''
+  try {
+    const count = await rotateProviderKey(base.value, replacement.value.trim())
+    cancelChange()
+    catalog.value = []
+    selected.value = ''
+    emit('saved', 'enterprise')
+    await nextTick()
+    message.value = '已同步更新 ' + count + ' 份企业档案，请重新获取模型目录。'
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '更新未确认，请刷新后核对'
+  } finally { busy.value = '' }
+}
+const source = ref('')
+const emit = defineEmits<{ assign: [item: CatalogItem, kind: string]; connected: [address: string]; saved: [target: 'enterprise' | 'embedding' | 'visual'] }>()
+const connected = ref('')
 const url = ref('')
 function connect(address: string) {
   if (busy.value) return false
   key.value = ''
-  url.value = address
+  source.value = ''
+  cancelChange()
+  connected.value = url.value = address
+  void nextTick(async () => {
+    if (url.value !== address || !address || !props.sources?.length) return
+    source.value = props.sources[0].id
+    await nextTick()
+    await run('load')
+  })
   return true
 }
 const key = ref('')
@@ -18,13 +63,11 @@ const selected = ref('')
 const current = computed(() => catalog.value.find(item => item.id === selected.value))
 const kind = ref('')
 const kinds = computed(() => current.value?.kind === '版面识别'
-  ? ['版面识别'] : ['语言', '向量', '视觉', '视频', '多模态', '语音识别', '语音合成'])
+  ? ['版面识别'] : ['语言', '向量', '视觉', 'OCR', '视频', '多模态', '语音识别', '语音合成'])
 const filter = ref('')
 const search = ref('')
 const matches = computed(() => catalog.value.filter(item => (!filter.value || item.kind === filter.value)
   && item.id.toLowerCase().includes(search.value.trim().toLowerCase())))
-const media = ref<MediaModel[]>([])
-const mediaError = ref('')
 const busy = ref('')
 defineExpose({ connect, busy })
 const error = ref('')
@@ -34,11 +77,12 @@ const revision = ref('')
 const measured = ref(false)
 const base = computed(() => url.value.trim().replace(/\/+$/, '').replace(/\/models$/, ''))
 
-watch([url, key], () => {
+watch([url, key, source], () => {
   catalog.value = []
   selected.value = filter.value = search.value = error.value = message.value = ''
 })
-watch(url, () => { key.value = '' })
+watch(url, () => { cancelChange(); key.value = source.value = '' })
+watch(source, () => { key.value = '' })
 watch(selected, () => {
   const item = current.value
   kind.value = item && kinds.value.includes(item.kind) ? item.kind : ''
@@ -55,13 +99,6 @@ watch([kind, selected], () => {
   if (kind.value === '向量' && !dimensions.value && selected.value) void run('measure')
 })
 
-async function loadMedia() {
-  try {
-    media.value = await mediaModels()
-    mediaError.value = ''
-  } catch { mediaError.value = '媒体档案加载失败' }
-}
-onMounted(loadMedia)
 
 async function run(action: 'load' | 'measure' | 'save') {
   if (busy.value) return
@@ -73,36 +110,37 @@ async function run(action: 'load' | 'measure' | 'save') {
     if (action === 'load') {
       selected.value = search.value = filter.value = ''
       catalog.value = []
-      catalog.value = await readModels(connection.url, connection.api_key)
+      catalog.value = source.value
+        ? await readModels(connection.url, '', false, source.value)
+        : await readModels(connection.url, connection.api_key)
       if (!catalog.value.length) error.value = '目录为空，请检查密钥权限或使用手动配置。'
       return
     }
     if (action === 'measure') {
-      const probe = await measureVector(connection.url, connection.api_key, model)
+      const probe = await measureVector(connection.url, connection.api_key, model, source.value)
       if (!probe.ok || !probe.actual_dimensions) throw new Error(probe.message)
       dimensions.value = probe.actual_dimensions
       measured.value = true
       return
     }
     if (kind.value === '版面识别') {
-      if (connection.api_key) throw new Error('内置版面服务使用无鉴权内网地址，请清空密钥后重新获取。')
+      if (connection.api_key || source.value) throw new Error('内置版面服务使用无鉴权内网地址，请清空密钥后重新获取。')
       await saveKnowledgeVisualSettings({ url: connection.url + '/parse', model, revision: revision.value, enabled: true })
       emit('saved', 'visual')
       message.value = '已设为默认版面解析服务，已有文档需重新解析。'
     } else if (kind.value === '向量') {
       if (!dimensions.value) return
       await saveNativeEmbeddingSettings({ url: connection.url, model, dimensions: dimensions.value,
-        revision: revision.value, api_key: connection.api_key || undefined })
+        revision: revision.value, api_key: connection.api_key || undefined }, source.value)
       emit('saved', 'embedding')
       message.value = '已验证并设为新知识库默认向量模型。'
-    } else if (kind.value === '语言' || kind.value === '多模态') {
+    } else if (kind.value === '语言') {
       await addModelProfile({ name: model.slice(0, 100), provider: 'openai_compatible', model_id: model,
-        base_url: connection.url, api_key: connection.api_key, vision_model_id: kind.value === '多模态' ? model : '' })
+        base_url: connection.url, api_key: connection.api_key, vision_model_id: '' }, source.value)
       emit('saved', 'enterprise')
       message.value = '已加入企业档案，请在语言模型档案中测试并开放给成员后用于知识库。'
     } else {
-      const saved = await saveMedia(connection.url, connection.api_key, model, kind.value)
-      media.value = [saved, ...media.value.filter(row => row.model !== model || row.kind !== saved.kind || row.url !== saved.url)]
+      await saveMedia(connection.url, connection.api_key, model, kind.value, source.value)
       emit('saved', 'enterprise')
       message.value = '已保存，可返回默认模型按用途选择。'
     }
@@ -114,34 +152,81 @@ async function run(action: 'load' | 'measure' | 'save') {
 
 <template>
   <div class="discovery">
-    <form @submit.prevent="run('load')">
+    <form @submit.prevent="changing ? rotate() : run('load')">
       <fieldset
         :disabled="!!busy"
         class="discovery__connection"
       >
         <div class="discovery__intro">
-          <h2>接入模型服务</h2>
-          <p>填写兼容接口的基础地址和密钥，自动读取模型列表、类型及服务声明的参数。</p>
+          <h2>{{ sources?.length && url === connected ? '企业服务连接' : '接入模型服务' }}</h2>
+          <p>接入一次即可按用途选择模型。更换密钥会同步到同址企业档案。</p>
         </div>
         <label>服务地址<input
           v-model.trim="url"
+          :readonly="!!source"
           type="url"
           placeholder="https://models.example.com/v1"
           required
         /></label>
-        <label>API Key<input
+        <template v-if="source && url === connected">
+          <div class="discovery__key">
+            <strong>API Key · ••••••••</strong>
+            <button
+              v-if="!changing"
+              type="button"
+              @click="changing = true"
+            >
+              更换密钥
+            </button>
+          </div>
+          <small>复用 · {{ sources?.find(item => item.id === source)?.name }} · 同址企业模型共用</small>
+          <template v-if="changing">
+            <label>新 API Key<input
+              v-model="replacement"
+              type="password"
+              autocomplete="new-password"
+              required
+            /></label>
+            <p>验证目录后立即替换此地址下所有已配置密钥的企业档案，包括已有向量修订。请确认新密钥可调用这些模型。个人密钥不受影响。</p>
+            <div class="discovery__key">
+              <button
+                type="button"
+                @click="cancelChange"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                :disabled="!replacement.trim()"
+              >
+                {{ busy ? '验证中…' : '验证并同步更换' }}
+              </button>
+            </div>
+          </template>
+        </template>
+        <label v-if="!source">API Key<input
           v-model="key"
           type="password"
           autocomplete="new-password"
           placeholder="无鉴权服务可留空"
         /></label>
-        <button type="submit">
+        <button
+          v-if="!source && key.trim()"
+          type="button"
+          @click="register"
+        >
+          {{ busy === 'register' ? '验证中…' : '验证并接入服务商' }}
+        </button>
+        <button
+          v-if="!changing"
+          type="submit"
+        >
           {{ busy === 'load' ? '读取中…' : '获取模型' }}
         </button>
       </fieldset>
     </form>
     <fieldset
-      v-if="catalog.length"
+      v-if="catalog.length && !changing"
       :disabled="!!busy"
       class="discovery__results"
     >
@@ -207,12 +292,22 @@ async function run(action: 'load' | 'measure' | 'save') {
           <label>档案修订号<input v-model.trim="revision" /></label>
           <p>仅影响新建知识库，已有知识库继续使用原档案。</p>
         </template>
+        <p v-else-if="kind === 'OCR'">
+          适用于支持图文对话的文字识别模型。独立 /parse 服务请选择版面识别。
+        </p>
         <p v-else-if="kind === '视觉' || kind === '视频'">
           企业视觉档案可供知识库选择。请确认允许该服务接收文档图片。同名同地址同用途会更新凭据。
         </p>
         <p v-else-if="kind === '多模态'">
-          作为兼容对话接口的企业模型添加，同时用于图片问答。
+          添加后可在视觉和多模态两种用途下选择。用于普通问答时，请另选语言用途添加。
         </p>
+        <button
+          v-if="source && kind && kind !== '版面识别'"
+          type="button"
+          @click="emit('assign', current, kind)"
+        >
+          选作企业默认
+        </button>
         <button
           type="button"
           :disabled="!kind || (kind === '向量' && (!dimensions || !revision))"
@@ -234,18 +329,6 @@ async function run(action: 'load' | 'measure' | 'save') {
     >
       {{ message }}
     </p>
-    <section v-if="media.length || mediaError">
-      <h3>媒体模型档案</h3>
-      <p v-if="mediaError">
-        {{ mediaError }}
-      </p>
-      <p
-        v-for="row in media"
-        :key="JSON.stringify(row)"
-      >
-        {{ row.kind }} · {{ row.model }} · {{ row.url }} · {{ row.has_key ? '已配置密钥' : '无密钥' }}
-      </p>
-    </section>
   </div>
 </template>
 
@@ -273,6 +356,7 @@ async function run(action: 'load' | 'measure' | 'save') {
     button:hover { background: $green-hover; }
     @media (max-width: 960px) { grid-template-columns: minmax(0, 1fr); }
   }
+  &__key { display:flex; align-items:center; justify-content:space-between; gap:12px; }
   &__intro { grid-column: 1 / -1; }
   h2 { font-size: 19px; margin: 0 0 6px; }
   &__filters { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; }

@@ -12,7 +12,8 @@ export interface CatalogItem {
 }
 export interface MediaModel { url: string, model: string, kind: string, has_key: boolean }
 export interface Capabilities {
-  options: { id: string; name: string; roles: string[]; address?: string }[]
+  providers?: Record<string, string>
+  options: { id: string; name: string; roles: string[]; address?: string; credential_ref?: string | null }[]
   defaults: Record<string,string>
 }
 const capabilityPath = '/api/admin/model-capabilities'
@@ -23,14 +24,18 @@ export async function setCapability(role: string, profile: string | null): Promi
   return await requestJson(capabilityPath, { method: 'PUT', body: JSON.stringify({ role, profile }) }) as Capabilities
 }
 
-export async function readModels(url: string, apiKey: string, personal = false): Promise<CatalogItem[]> {
-  return await requestJson(personal ? '/api/me/models/catalog' : '/api/admin/model-catalog', {
+export function credentialQuery(ref?: string) {
+  return ref ? '?credential_ref=' + encodeURIComponent(ref) : ''
+}
+
+export async function readModels(url: string, apiKey: string, personal = false, source?: string): Promise<CatalogItem[]> {
+  return await requestJson(personal ? '/api/me/models/catalog' : '/api/admin/model-catalog' + credentialQuery(source), {
     method: 'POST', body: JSON.stringify({ url, api_key: apiKey }),
   }, 16000) as CatalogItem[]
 }
 
-export async function measureVector(url: string, apiKey: string, model: string): Promise<NativeEmbeddingProbe> {
-  return await requestJson('/api/admin/knowledge-embedding/measure', {
+export async function measureVector(url: string, apiKey: string, model: string, source?: string): Promise<NativeEmbeddingProbe> {
+  return await requestJson('/api/admin/knowledge-embedding/measure' + credentialQuery(source), {
     method: 'POST', body: JSON.stringify({ url, api_key: apiKey, model }),
   }, 90000) as NativeEmbeddingProbe
 }
@@ -39,8 +44,8 @@ export async function mediaModels(): Promise<MediaModel[]> {
   return await requestJson('/api/admin/media-models') as MediaModel[]
 }
 
-export async function saveMedia(url: string, apiKey: string, model: string, kind: string): Promise<MediaModel> {
-  return await requestJson('/api/admin/media-models', {
+export async function saveMedia(url: string, apiKey: string, model: string, kind: string, source?: string): Promise<MediaModel> {
+  return await requestJson('/api/admin/media-models' + credentialQuery(source), {
     method: 'PUT', body: JSON.stringify({ url, api_key: apiKey, model, kind }),
   }) as MediaModel
 }
@@ -48,4 +53,11 @@ export async function saveMedia(url: string, apiKey: string, model: string, kind
 export function modelLimits(item: CatalogItem): string {
   return [`上下文 ${item.context ?? '未知'}`, `最大输入 ${item.max_input ?? '未知'}`,
     `最大输出 ${item.max_output ?? '未知'}`].join(' · ') + '（Token）'
+}
+
+export async function rotateProviderKey(url: string, apiKey: string, create = false): Promise<number> {
+  const result = await requestJson('/api/admin/provider-key' + (create ? '?create=true' : ''), {
+    method: 'PUT', body: JSON.stringify({ url, api_key: apiKey }),
+  }, 30000) as { updated: number }
+  return result.updated
 }

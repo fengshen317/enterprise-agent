@@ -5,6 +5,7 @@ import re
 from fastapi import APIRouter, Request, Response
 
 from app.api.auth import SystemAdminDependency
+from app.api.provider_credentials import provider_key
 from app.core.errors import ApplicationError
 from app.schemas.knowledge_embeddings import (
     EmbeddingConnectionTest,
@@ -28,8 +29,11 @@ def _profiles(request: Request, response: Response) -> EmbeddingProfiles:
 @router.post("/measure")
 async def measure_dimensions(
     body: DimensionRequest, request: Request, response: Response, identity: SystemAdminDependency,
+    credential_ref: str | None = None,
 ) -> EmbeddingConnectionTest:
     """无需预填维度即可实测选中模型。"""
+    if credential_ref:
+        body.api_key = await provider_key(request, credential_ref, body.url, body.api_key)
     return await _profiles(request, response).measure(body.url, body.model, body.api_key)
 
 
@@ -44,9 +48,14 @@ async def get_embedding_profiles(
 @router.put("", response_model=EmbeddingProfilesView)
 async def save_embedding_profile(
     body: EmbeddingProfileDraft, request: Request, response: Response, identity: SystemAdminDependency,
+    credential_ref: str | None = None,
 ) -> EmbeddingProfilesView:
     """验证并保存连接，用于以后新建的知识库。"""
-    return await _profiles(request, response).save(body, identity.user_id)
+    if credential_ref:
+        body.api_key = await provider_key(request, credential_ref, body.url, body.api_key)
+    return await _profiles(request, response).save(
+        body, identity.user_id, check_provider=request.app.state.config_service.check_provider,
+    )
 
 
 @router.post("/test", response_model=EmbeddingConnectionTest)

@@ -1,6 +1,7 @@
 """部署级 API 配置，数据库覆盖值优先于环境变量。"""
 
 import asyncio
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime
@@ -31,7 +32,15 @@ from app.schemas.model_profiles import (
     ModelSelection,
 )
 from app.services.accounts import MAX_MEMBER_PASSWORD_LENGTH, MIN_MEMBER_PASSWORD_LENGTH
-from app.services.model_discovery import CapabilityChange, CapabilityOptions, MediaDraft, MediaView, ModelOption
+from app.services.embedding_profiles import EmbeddingProfiles
+from app.services.model_discovery import (
+    CapabilityChange,
+    CapabilityOptions,
+    CatalogConnection,
+    MediaDraft,
+    MediaView,
+    ModelOption,
+)
 
 logger = logging.getLogger(__name__)
 ENCRYPTED_PREFIX = "fernet:v1:"
@@ -60,6 +69,7 @@ MANAGED_KEYS: dict[str, tuple[bool, str]] = {
 ConfigGroup = Literal["llm", "search"]
 SEARCH_KEYS = frozenset({"tavily_api_key", "web_search_timeout_seconds", "web_search_max_results"})
 PROFILE_PREFIX = "llm-profile:"
+PROVIDER_PREFIX = "provider-key:"
 MEDIA_PREFIX = "media-model:"
 ENTERPRISE_POOL_PREFIX = "llm-pool:"
 ACTIVE_PROFILE_KEY = "llm-active-profile"
@@ -109,6 +119,7 @@ class ConfigService:
                         IntegrationConfig.key.in_(SECRET_KEYS), IntegrationConfig.key.startswith(PROFILE_PREFIX),
                         IntegrationConfig.key.startswith(PERSONAL_PROFILE_PREFIX),
                         IntegrationConfig.key.startswith(MEDIA_PREFIX),
+                        IntegrationConfig.key.startswith(PROVIDER_PREFIX),
                     ),
                     IntegrationConfig.value.startswith(ENCRYPTED_PREFIX),
                 )))
@@ -409,12 +420,13 @@ class ConfigService:
     async def capabilities(self, *, admin: bool = False) -> CapabilityOptions:
         """解析管理员接入的媒体连接及明确开放给成员的企业档案。"""
         options: list[ModelOption] = []
-        roles = {"视觉": ["vision"], "多模态": ["vision", "multimodal"], "视频": ["video"],
+        roles = {"OCR": ["ocr"], "视觉": ["vision"], "多模态": ["vision", "multimodal"], "视频": ["video"],
                  "语音识别": ["asr"], "语音合成": ["tts"]}
         for media in await self.media_models():
             identifier = uuid5(NAMESPACE_URL, json.dumps([media.url, media.kind, media.model])).hex
             options.append(ModelOption(id=identifier, name=media.model, roles=roles[media.kind],
-                                       address=media.url if admin else None))
+                                       address=media.url if admin else None,
+                                       credential_ref="media:" + identifier if admin and media.has_key else None))
         allowed: set[str] = set()
         for profile in await self.list_model_profiles():
             if not profile.available_to_members:
@@ -434,7 +446,17 @@ class ConfigService:
             # 老媒体档案仅供管理端维护，只有明确选作企业默认后才开放给知识库。
             allowed.update(defaults.values())
             options = [item for item in options if item.id in allowed]
-        return CapabilityOptions(options=options, defaults=defaults)
+        providers: dict[str, str] = {}
+        if admin:
+            async with self._factory() as session:
+                connections = (await session.scalars(
+                    select(IntegrationConfig).where(IntegrationConfig.key.startswith(PROVIDER_PREFIX))
+                )).all()
+            if connections:
+                cipher = await self._cipher(create=False)
+                for connection in connections:
+                    providers[self._provider(connection, cipher).url] = connection.key
+        return CapabilityOptions(options=options, defaults=defaults, providers=providers)
 
     async def change_capability(self, change: CapabilityChange, user_id: UUID) -> None:
         """拒绝跨用途档案或个人凭据，空值明确撤销默认值。"""
@@ -457,7 +479,8 @@ class ConfigService:
                 media = MediaDraft.model_validate_json(payload)
                 allowed = await session.get(IntegrationConfig, "task-default:" + role)
                 if allowed and allowed.value == identifier and (
-                    media.kind == "多模态" or (media.kind == "视觉" and role == "vision")
+                    (media.kind == "多模态" and role in ("vision", "multimodal"))
+                    or (media.kind == "视觉" and role == "vision") or (media.kind == "OCR" and role == "ocr")
                 ):
                     return media
             else:
@@ -465,10 +488,119 @@ class ConfigService:
                     IntegrationConfig.key == PROFILE_PREFIX + str(uid)))
                 if row:
                     draft = self._decode_profile(row, await self._cipher(create=False))
-                    if draft.vision_model_id and draft.base_url:
+                    if role in ("vision", "multimodal") and draft.vision_model_id and draft.base_url:
                         return MediaDraft(url=draft.base_url, model=draft.vision_model_id,
                                           kind="多模态", api_key=draft.api_key)
         raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "图片模型已不可用，请检查企业授权", 409)
+
+    @staticmethod
+    def _provider(row: IntegrationConfig, cipher: Fernet) -> CatalogConnection:
+        """读取企业连接，避免向客户端返回解密错误细节。"""
+        try:
+            raw = cipher.decrypt(row.value.removeprefix(ENCRYPTED_PREFIX).encode())
+            return CatalogConnection.model_validate_json(raw)
+        except (InvalidToken, ValueError) as exc:
+            raise ApplicationError("INVALID_PROVIDER", "企业连接无法解密", 503) from exc
+
+    @staticmethod
+    def _provider_id(url: str) -> str:
+        """地址包含网关路径，避免同域不同租户共用凭据。"""
+        return PROVIDER_PREFIX + hashlib.sha256(url.rstrip("/").encode()).hexdigest()[:48]
+
+    async def check_provider(
+        self, session: AsyncSession, url: str, secret: SecretStr,
+    ) -> None:
+        """阻止旧页面或并发保存把已轮换的密钥写回单个档案。"""
+        if not url:
+            return
+        row = await session.get(IntegrationConfig, self._provider_id(url), with_for_update=True)
+        if row:
+            current = self._provider(row, await self._cipher(create=False))
+            if current.url != url.rstrip("/") or current.api_key != secret:
+                raise ApplicationError("PROVIDER_CHANGED", "请使用服务商统一密钥，刷新后重试", 409)
+
+    async def rotate_provider_key(
+        self, embeddings: EmbeddingProfiles, url: str, secret: SecretStr, user_id: UUID, *, create: bool = False,
+    ) -> int:
+        """以完整服务地址为边界，原子轮换企业密钥并同步活跃问答配置。"""
+        async with self._lock:
+            await self._ensure_loaded()
+            provider_id = self._provider_id(url)
+            active_changed = False
+            async with self._factory.begin() as session:
+                active = await session.get(IntegrationConfig, ACTIVE_PROFILE_KEY, with_for_update=True)
+                updates = await embeddings.rotate_provider(session, url, secret)
+                rows = (await session.scalars(select(IntegrationConfig).where(or_(
+                    IntegrationConfig.key.startswith(PROFILE_PREFIX),
+                    IntegrationConfig.key.startswith(MEDIA_PREFIX),
+                )).order_by(IntegrationConfig.key).with_for_update())).all()
+                if rows:
+                    cipher = await self._cipher(create=False)
+                    for row in rows:
+                        if row.key.startswith(PROFILE_PREFIX):
+                            profile = self._decode_profile(row, cipher)
+                            if profile.provider != "openai_compatible" or profile.base_url.rstrip("/") != url:
+                                continue
+                            if not profile.api_key.get_secret_value():
+                                continue
+                            payload = profile.model_dump(exclude={"api_key"})
+                            if active and row.key == PROFILE_PREFIX + active.value:
+                                active_changed = True
+                        else:
+                            raw = cipher.decrypt(row.value.removeprefix(ENCRYPTED_PREFIX).encode())
+                            media = MediaDraft.model_validate_json(raw)
+                            if media.url != url or not media.api_key.get_secret_value():
+                                continue
+                            payload = media.model_dump(exclude={"api_key"})
+                        payload["api_key"] = secret.get_secret_value()
+                        updates[row.key] = ENCRYPTED_PREFIX + cipher.encrypt(json.dumps(payload).encode()).decode()
+                count = len(updates)
+                existing = await session.get(IntegrationConfig, provider_id, with_for_update=True)
+                if create and (existing or count):
+                    raise ApplicationError("PROVIDER_EXISTS", "已有同址连接，请从服务商列表更换密钥", 409)
+                if not create and not count and not existing:
+                    raise ApplicationError("INVALID_PROVIDER", "当前地址没有可更新的企业连接", 409)
+                cipher = await self._cipher(create=True)
+                data = json.dumps({"url": url, "api_key": secret.get_secret_value()}).encode()
+                updates[provider_id] = ENCRYPTED_PREFIX + cipher.encrypt(data).decode()
+                if active_changed:
+                    updates.update(await self._stored_config({"llm_api_key": secret.get_secret_value()}))
+                await self._write(session, updates, user_id)
+            if active_changed:
+                self._settings.llm_api_key = secret
+            return count
+
+    async def provider_key(self, source: str, url: str) -> SecretStr:
+        """只允许同一兼容服务复用企业档案，个人档案不参与解析。"""
+        if source == self._provider_id(url):
+            async with self._factory() as session:
+                row = await session.get(IntegrationConfig, source)
+                if row:
+                    provider = self._provider(row, await self._cipher(create=False))
+                    if provider.url == url:
+                        return provider.api_key
+        kind, _, identifier = source.partition(":")
+        if kind in ("media", "enterprise"):
+            try:
+                uid = UUID(identifier)
+            except ValueError as exc:
+                raise ApplicationError("INVALID_PROVIDER", "无效的企业连接", 422) from exc
+            key = MEDIA_PREFIX + uid.hex if kind == "media" else PROFILE_PREFIX + str(uid)
+            async with self._factory() as session:
+                row = await session.get(IntegrationConfig, key)
+                if row:
+                    cipher = await self._cipher(create=False)
+                    if kind == "media":
+                        payload = cipher.decrypt(row.value.removeprefix(ENCRYPTED_PREFIX).encode())
+                        media = MediaDraft.model_validate_json(payload)
+                        if media.url == url and media.api_key.get_secret_value():
+                            return media.api_key
+                    else:
+                        draft = self._decode_profile(row, cipher)
+                        if (draft.provider == "openai_compatible" and draft.base_url.rstrip("/") == url
+                                and draft.api_key.get_secret_value()):
+                            return draft.api_key
+        raise ApplicationError("INVALID_PROVIDER", "企业密钥不可用或服务地址不一致", 422)
 
     async def save_media(self, draft: MediaDraft, user_id: UUID) -> MediaView:
         """同一地址、用途和模型更新原档案，密钥沿用配置加密机制。"""
@@ -478,6 +610,7 @@ class ConfigService:
             payload = {**draft.model_dump(), "api_key": draft.api_key.get_secret_value()}
             encrypted = ENCRYPTED_PREFIX + cipher.encrypt(json.dumps(payload).encode()).decode()
             async with self._factory.begin() as session:
+                await self.check_provider(session, draft.url, draft.api_key)
                 await self._write(session, {key: encrypted}, user_id)
         return MediaView(url=draft.url, model=draft.model, kind=draft.kind, has_key=bool(payload["api_key"]))
 
@@ -512,6 +645,8 @@ class ConfigService:
             encrypted = ENCRYPTED_PREFIX + cipher.encrypt(json.dumps(payload).encode()).decode()
             async with self._factory.begin() as session:
                 prefix = PERSONAL_PROFILE_PREFIX if personal else PROFILE_PREFIX
+                if not personal:
+                    await self.check_provider(session, draft.base_url, draft.api_key)
                 stored = {f"{prefix}{profile_id}": encrypted}
                 if personal and make_default:
                     stored[PERSONAL_ACTIVE_PREFIX + user_id.hex] = str(profile_id)
@@ -558,6 +693,8 @@ class ConfigService:
                 prefix = PERSONAL_PROFILE_PREFIX if personal else PROFILE_PREFIX
                 active_key = PERSONAL_ACTIVE_PREFIX + user_id.hex if personal else ACTIVE_PROFILE_KEY
                 selected = await session.get(IntegrationConfig, active_key, with_for_update=True)
+                if not personal:
+                    await self.check_provider(session, draft.base_url, draft.api_key)
                 active = selected is not None and selected.value == str(profile_id)
                 payload = {**draft.model_dump(exclude={"api_key"}), "api_key": draft.api_key.get_secret_value()}
                 cipher = await self._cipher(create=False)
@@ -623,6 +760,16 @@ class ConfigService:
                 vision_model_id=settings.llm_vision_model if settings.llm_provider == "openai_compatible" else "",
             )
 
+    async def _shared_settings(self, session: AsyncSession, base: Settings | None) -> Settings:
+        """新请求重新读取企业默认档案，避免其他进程仍沿用本地缓存的密钥。"""
+        active = await session.get(IntegrationConfig, ACTIVE_PROFILE_KEY)
+        if active:
+            row = await session.get(IntegrationConfig, PROFILE_PREFIX + active.value)
+            if row:
+                draft = self._decode_profile(row, await self._cipher(create=False))
+                return self._validate(draft.config_values(), enforce_profile=True, base=base)
+        return (base or self._settings).model_copy(deep=True)
+
     async def settings_for_user(
         self, user_id: UUID, *, base: Settings | None = None, model: ModelSelection | None = None,
     ) -> Settings:
@@ -631,7 +778,7 @@ class ConfigService:
             await self._ensure_loaded()
             async with self._factory() as session:
                 if model == "shared":
-                    return (base or self._settings).model_copy(deep=True)
+                    return await self._shared_settings(session, base)
                 if isinstance(model, str):
                     profile_id = UUID(model.removeprefix(ENTERPRISE_SELECTION_PREFIX))
                     enterprise = await session.scalar(self._open_enterprise_profiles().where(
@@ -647,7 +794,7 @@ class ConfigService:
                 if selected is None:
                     active = await session.get(IntegrationConfig, PERSONAL_ACTIVE_PREFIX + user_id.hex)
                     if active is None:
-                        return (base or self._settings).model_copy(deep=True)
+                        return await self._shared_settings(session, base)
                     selected = active.value
                 row = await session.get(IntegrationConfig, PERSONAL_PROFILE_PREFIX + selected)
                 if row is None or row.updated_by != user_id:

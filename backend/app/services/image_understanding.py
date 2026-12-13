@@ -23,6 +23,7 @@ class ImagePolicy(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     mode: Literal["basic", "smart", "deep", "custom"] = "basic"
+    ocr: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     vision: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     multimodal: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     charts: bool = True
@@ -43,6 +44,7 @@ class ImageRuntime(BaseModel):
     """仅在解析线程中使用，不写入日志和任务快照。"""
 
     policy: ImagePolicy
+    ocr: MediaDraft | None = Field(default=None, repr=False, exclude=True)
     vision: MediaDraft | None = Field(default=None, repr=False, exclude=True)
     multimodal: MediaDraft | None = Field(default=None, repr=False, exclude=True)
 
@@ -51,10 +53,10 @@ class ImageRuntime(BaseModel):
         if self.policy.mode == "basic":
             return None
         if self.policy.mode == "deep":
-            return self.multimodal or self.vision
+            return self.multimodal or self.vision or self.ocr
         noise = re.findall(r"[�]|(?:^|\s)[A-Za-z]{1,2}(?=\s|$)", text)
         if self.policy.review and (len(text.strip()) < 24 or len(noise) >= 3):
-            return self.vision or self.multimodal
+            return self.ocr or self.vision or self.multimodal
         if mixed and (self.policy.charts or self.policy.tables):
             return self.multimodal or self.vision
         return None
@@ -91,6 +93,8 @@ def understand(image: Path, policy: ImagePolicy, model: MediaDraft, deadline: fl
     if policy.tables:
         prompt += "表格按 Markdown 行列转录到 text。"
     prompt += "图表与流程图的客观描述仅放入 description。" if policy.charts else "description 留空。"
+    if model.kind == "OCR":
+        prompt = "请按阅读顺序逐字转录图片中的文字，只输出原文，不要解释或补充。"
     encoded = base64.b64encode(image.read_bytes()).decode("ascii")
     content = [
         {"type": "text", "text": prompt},
@@ -117,6 +121,8 @@ def understand(image: Path, policy: ImagePolicy, model: MediaDraft, deadline: fl
         if result.get("refusal") or not isinstance(result["content"], str):
             raise ValueError("未返回文字")
         value = result["content"].strip().removeprefix("```json").removesuffix("```").strip()
+        if model.kind == "OCR" and value and not value.startswith("{"):
+            return Transcription(text=value)
         parsed = Transcription.model_validate_json(value)
         if not policy.charts:
             parsed.description = ""

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, nextTick } from 'vue'
-import { getCapabilities, setCapability } from '../api/modelDiscovery'
+import { getCapabilities, setCapability, readModels, measureVector, saveMedia, type CatalogItem } from '../api/modelDiscovery'
 import { activatePersonalModel, followSharedModel, listPersonalModels, personalProviders } from '../api/personalModels'
-import { activateModelProfile, listModelProfiles, listModelProviders } from '../api/config'
+import { addModelProfile, activateModelProfile, listModelProfiles, listModelProviders } from '../api/config'
 import { getKnowledgeVisualSettings, getNativeEmbeddingSettings, saveKnowledgeVisualSettings, saveNativeEmbeddingSettings } from '../api/knowledgeModel'
 import NavigationIcon from '../components/NavigationIcon.vue'
 import ModelDiscovery from './ModelDiscovery.vue'
@@ -29,8 +29,9 @@ const definitions = [
   { id: 'enterprise', title: '语言模型', code: 'LLM', help: '用于企业问答和智能体。图片理解跟随所选档案。' },
   { id: 'embedding', title: '向量模型', code: 'Embedding', help: '仅用于新建知识库，已有索引保持不变。' },
   { id: 'vision', title: '视觉模型', code: 'VLM', help: '用于知识库图片理解及低质量文字复核。' },
-  { id: 'multimodal', title: '多模态模型', code: '图文', help: '用于深度解析。可选择已开放且配置图片模型的企业档案。' },
-  { id: 'visual', title: '文档识别', code: 'OCR', help: '识别扫描页和文档插图中的文字，已入库文件需手动重解析。' },
+  { id: 'multimodal', title: '多模态模型', code: '图文', help: '用于深度解析。可选择企业接入的多模态模型。' },
+  { id: 'ocr', title: '文档识别', code: 'OCR', help: '智能解析时优先用图文接口复核低质量文字。' },
+  { id: 'visual', title: '版面解析', code: '/parse', help: '识别扫描页和文档插图中的文字，已入库文件需手动重解析。' },
   { id: 'rerank', title: '重排序', code: 'Rerank', help: '通过已开放的语言模型对受控检索结果重排。' },
   { id: 'asr', title: '语音识别', code: 'ASR', help: '保存语音识别偏好，尚未接入音频处理。' },
   { id: 'tts', title: '语音合成', code: 'TTS', help: '保存语音合成偏好，尚未接入朗读。' },
@@ -47,7 +48,7 @@ function switchScope(value: boolean) {
   notice.value = ''
 }
 type Role = typeof definitions[number]['id']
-type Choice = { profile?: ModelProfile; model: string; address: string; note: string; version?: string; active: boolean; apply?: () => Promise<unknown> }
+type Choice = { discovered?: boolean; source?: string; profile?: ModelProfile; model: string; address: string; note: string; version?: string; active: boolean; apply?: () => Promise<unknown> }
 
 const presets = ref<{ label: string; base_url: string }[]>([])
 const choices = ref<Partial<Record<Role, Choice[]>>>({})
@@ -89,6 +90,10 @@ function host(address: string) {
 function label(address: string) {
   return presets.value.find(item => norm(item.base_url) === norm(address))?.label || host(address)
 }
+function isCurrent(role: Role, item: Choice) {
+  const selected = current(role)
+  return selected?.discovered ? selected.model === item.model && selected.address === item.address : selected === item
+}
 function current(role: Role) {
   return drafts.value[role] ?? choices.value[role]?.find(item => item.active)
 }
@@ -98,9 +103,25 @@ function serviceUrl(role: string, item: Choice) {
 const linked = computed(() => roles.flatMap(role => (choices.value[role.id] ?? [])
   .filter(item => serviceUrl(role.id, item) === provider.value && !!provider.value)
   .map(item => ({ role, item }))))
+const registered = ref<Record<string,string>>({})
+const reusable = computed(() => new Set([...Object.keys(registered.value), ...roles.flatMap(role =>
+  (choices.value[role.id] ?? []).filter(item => item.source).map(item => serviceUrl(role.id, item)))]))
+const sources = computed(() => {
+  const options = new Map<string, string>()
+  if (provider.value && registered.value[provider.value]) {
+    options.set(registered.value[provider.value], label(provider.value))
+  }
+  for (const {role, item} of linked.value) {
+    if (item.source && !options.has(item.source)) {
+      options.set(item.source, [role.title, item.model, shortVersion(item.version)].filter(Boolean).join(' · '))
+    }
+  }
+  return Array.from(options, ([id, name]) => ({ id, name }))
+})
 const providers = computed(() => {
   const pool = new Map<string, string[]>()
   for (const item of presets.value) if (item.base_url) pool.set(norm(item.base_url), [])
+  for (const address of Object.keys(registered.value)) pool.set(address, ['已接入'])
   for (const [role, items] of Object.entries(choices.value)) {
     for (const item of items) {
       const address = serviceUrl(role, item)
@@ -112,9 +133,89 @@ const providers = computed(() => {
     .filter(p => (!mode.value || (mode.value === 'saved') === !!p.models.length)
       && [p.name, p.address, ...p.models].some(s => s.toLowerCase().includes(q)))
 })
+const directory = ref<Record<string, CatalogItem[]>>({})
+const pending = ref(new Set<string>())
+const unavailable = ref(new Set<string>())
+const kinds: Partial<Record<Role, string[]>> = {
+  enterprise: ['语言'], embedding: ['向量'], vision: ['视觉','多模态'], multimodal: ['多模态','视觉'],
+  ocr: ['OCR','视觉','多模态'], asr: ['语音识别'], tts: ['语音合成'], video: ['视频'],
+}
+function connection(address: string) {
+  return registered.value[address] || roles.flatMap(r => choices.value[r.id] ?? []).find(i => i.source && norm(i.address) === address)?.source
+}
+async function discoverFor(address: string) {
+  const source = connection(address)
+  if (!source || directory.value[address] || pending.value.has(address)) return
+  pending.value.add(address)
+  unavailable.value.delete(address)
+  try {
+    directory.value[address] = await readModels(address, '', false, source)
+  } catch { unavailable.value.add(address) }
+  finally { pending.value.delete(address) }
+}
+async function applyNew(role: Role, address: string, item: CatalogItem) {
+  const source = connection(address)
+  if (!source) throw new Error('服务商凭据已失效')
+  const model = item.id
+  if (role === 'enterprise') {
+    const profile = await addModelProfile({ name:model.slice(0,100), provider:'openai_compatible',
+      model_id:model, base_url:address, api_key:'', vision_model_id:'' }, source)
+    return activateModelProfile(profile.id)
+  }
+  if (role === 'embedding') {
+    const probe = await measureVector(address, '', model, source)
+    if (!probe.ok || !probe.actual_dimensions) throw new Error(probe.message)
+    return saveNativeEmbeddingSettings({url:address, model, dimensions:probe.actual_dimensions,
+      revision:new Date().toISOString().replace(/\D/g, '')}, source)
+  }
+  const kind = role === 'ocr' ? 'OCR' : role === 'multimodal' ? '多模态' : item.kind
+  await saveMedia(address, '', model, kind, source)
+  const catalog = await getCapabilities()
+  const option = catalog.options.find(o => o.address === address && o.name === model && o.roles.includes(role)
+    && o.credential_ref?.startsWith('media:'))
+  if (!option) throw new Error('未找到可用企业档案')
+  return setCapability(role, option.id)
+}
+function stageProviderModel(item: CatalogItem, kind: string) {
+  const address = provider.value
+  if (!address) return
+  const role = ({语言:'enterprise', 向量:'embedding', 视觉:'vision', 多模态:'multimodal',
+    OCR:'ocr', 视频:'video', 语音识别:'asr', 语音合成:'tts'} as Record<string,Role>)[kind]
+  if (!role) return
+  const existing = choices.value[role]?.find(i => norm(i.address) === address && i.model === item.id)
+  switchScope(false)
+  select(role, existing ?? {address, model:item.id, note:kind, active:false, discovered:true,
+    apply: () => applyNew(role, address, {...item,kind})})
+  provider.value = null
+}
+function candidates(role: Role) {
+  const existing = choices.value[role] ?? []
+  if (!kinds[role]) return existing
+  const discovered: Choice[] = []
+  for (const address of reusable.value) {
+    for (const item of directory.value[address] ?? []) {
+      if (!kinds[role]?.includes(item.kind) || existing.some(i => norm(i.address) === address && i.model === item.id)) continue
+      discovered.push({address, model:item.id, active:false, discovered:true,
+        note: item.dimensions ? item.dimensions + ' 维' : item.kind + (item.inferred ? ' · 推测' : ''),
+        apply: () => applyNew(role, address, item)})
+    }
+  }
+  return [...existing, ...discovered]
+}
+async function addedConnection(address: string) {
+  provider.value = address
+  directory.value = {}
+  await refresh()
+  discovery.value?.connect(address)
+}
+function refreshSources() {
+  directory.value = {}
+  unavailable.value.clear()
+  void refresh()
+}
 const groups = computed(() => {
   const grouped = new Map<string, Choice[]>()
-  if (opened.value) for (const item of choices.value[opened.value] ?? []) {
+  if (opened.value) for (const item of candidates(opened.value)) {
     const name = item.address ? label(item.address) : '系统默认'
     if ([name, item.model, item.note, item.version].join(' ').toLowerCase().includes(filter.value.trim().toLowerCase())) {
       grouped.set(name, [...(grouped.get(name) ?? []), item])
@@ -136,6 +237,7 @@ async function read(role: Role, shared: ReturnType<typeof listPersonalModels>, c
     const [profiles, { shared_default: fallback }] = await Promise.all([listModelProfiles(), shared])
     const rows: Choice[] = profiles.map(p => ({
       model: p.model_id, address: p.base_url, active: p.active,
+      source: p.has_api_key && p.provider === 'openai_compatible' ? 'enterprise:' + p.id : undefined,
       note: [p.name === p.model_id ? '' : p.name, p.vision_model_id && '视觉 ' + p.vision_model_id].filter(Boolean).join(' · '),
       apply: () => activateModelProfile(p.id),
     }))
@@ -148,7 +250,8 @@ async function read(role: Role, shared: ReturnType<typeof listPersonalModels>, c
   if (role === 'embedding') {
     const { active, profiles = [] } = await getNativeEmbeddingSettings()
     return [active, ...profiles.filter(p => p.id !== active.id)].filter(p => p.url && p.model)
-      .map(({ url, model, dimensions, revision, id }) => ({
+      .map(({ url, model, dimensions, revision, id, has_key, source }) => ({
+        source: has_key && source === 'saved' ? 'embedding:' + id : undefined,
         model, address: url, active: id === active.id, note: dimensions + ' 维',
         apply: () => saveNativeEmbeddingSettings({ url, model, dimensions, revision }),
         version: revision,
@@ -157,7 +260,7 @@ async function read(role: Role, shared: ReturnType<typeof listPersonalModels>, c
   if (role !== 'visual') {
     const {options, defaults: active} = await catalog
     const matches: Choice[] = options.filter(o => o.roles.includes(role)).map(o => ({
-      model: o.name, address:o.address || '', note: o.id.slice(0,8), active:active[role] === o.id,
+      source: o.credential_ref ?? undefined, model: o.name, address:o.address || '', note: o.id.slice(0,8), active:active[role] === o.id,
       apply: () => setCapability(role,o.id),
     }))
     if (active[role]) matches.push({ model:'取消默认', address:'',note:'',active:false,apply:()=>setCapability(role,null) })
@@ -180,15 +283,18 @@ async function refresh() {
   loading.value = true
   errors.value = {}
   const shared = listPersonalModels()
-  const catalog = props.admin ? getCapabilities() : Promise.resolve({options:[],defaults:{}})
+  const catalog: ReturnType<typeof getCapabilities> = props.admin ? getCapabilities() : Promise.resolve({options:[],defaults:{}})
   const results = await Promise.allSettled(roles.map(r => read(r.id, shared, catalog)))
   if (run !== generation) return
+  const providerData = await catalog.catch(() => null)
+  if (run !== generation) return
+  if (providerData) registered.value = providerData.providers ?? {}
   results.forEach((res, i) => {
     const id = roles[i].id
     choices.value[id] = res.status === 'fulfilled' ? res.value : []
     // 返回概览时重新绑定档案，避免提交已失效的候选项。
     const draft = drafts.value[id]
-    if (draft && res.status === 'fulfilled') {
+    if (draft && !draft.discovered && res.status === 'fulfilled') {
       const match = res.value.find(item => item.model === draft.model && item.address === draft.address
         && item.version === draft.version && item.note === draft.note)
       if (match && !match.active) drafts.value[id] = match
@@ -213,6 +319,7 @@ void refresh().then(() => {
 async function toggle(role: Role) {
   opened.value = opened.value === role ? undefined : role
   filter.value = ''
+  if (opened.value && kinds[role]) for (const address of reusable.value) void discoverFor(address)
   await nextTick()
   search.value?.focus()
   search.value?.closest('.popover')?.scrollIntoView?.({ block: 'nearest' })
@@ -367,6 +474,9 @@ async function save() {
         class="linked"
       >
         <h3>已接入模型</h3>
+        <p v-if="linked.some(row => row.item.active && !row.item.profile)">
+          企业默认用途 · {{ linked.filter(row => row.item.active && !row.item.profile).map(row => row.role.title).join('、') }}
+        </p>
         <div
           v-for="({ role, item }, index) in linked"
           :key="index"
@@ -399,7 +509,10 @@ async function save() {
         v-if="admin"
         v-show="provider !== null"
         ref="discovery"
-        @saved="refresh"
+        :sources="sources"
+        @connected="addedConnection"
+        @assign="stageProviderModel"
+        @saved="refreshSources"
       />
       <div
         v-show="provider === null"
@@ -425,7 +538,7 @@ async function save() {
           </button>
         </div>
         <p class="introduction">
-          {{ mine ? '个人语言模型用于普通对话，图片理解跟随档案。受控文档沿用库内设置。' : '知识库可单独绑定模型。语音和视频目前仅保存偏好。' }}
+          {{ mine ? '个人语言模型用于普通对话，图片理解跟随档案。受控文档沿用库内设置。' : '同一服务商连接共用企业密钥。选择后保存生效，语音和视频仅保存偏好。' }}
         </p>
         <div
           v-for="role in defaults"
@@ -512,7 +625,7 @@ async function save() {
                 >
                   <button
                     data-choice
-                    :aria-pressed="current(role.id) === item"
+                    :aria-pressed="isCurrent(role.id, item)"
                     @click="select(role.id,item)"
                   >
                     <svg
@@ -524,13 +637,29 @@ async function save() {
                       aria-hidden="true"
                     ><path :d="symbol(name)" /></svg>
                     <b>{{ item.model }}</b><small :title="item.version">{{ item.note }} {{ shortVersion(item.version) }}</small>
-                    <span v-if="current(role.id) === item">✓</span>
+                    <span v-if="isCurrent(role.id, item)">✓</span>
                   </button>
                 </div>
               </details>
-              <p v-if="!groups.length">
-                未找到可用模型，可从左侧接入服务。
+              <p v-if="pending.size && kinds[role.id]">
+                正在读取服务商目录…
               </p>
+              <p v-if="unavailable.size && kinds[role.id]">
+                部分目录读取失败，已保存的模型仍可选。可从服务商页面检查密钥。
+              </p>
+              <p v-if="!groups.length && !pending.size">
+                {{ filter ? '没有匹配的模型' : '尚未添加该用途的模型，可从左侧接入服务。' }}
+              </p>
+              <template v-if="!groups.length && !filter && admin && role.id !== 'personal' && role.id !== 'visual'">
+                <button
+                  v-for="address in reusable"
+                  :key="address"
+                  class="advanced"
+                  @click="connect(address)"
+                >
+                  从 {{ label(address) }} 获取模型
+                </button>
+              </template>
               <button
                 v-if="['enterprise','embedding','visual'].includes(role.id)"
                 class="advanced"

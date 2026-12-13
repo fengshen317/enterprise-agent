@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 from base64 import urlsafe_b64encode
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
@@ -154,6 +155,32 @@ class EmbeddingProfiles:
         return EmbeddingConnection(
             profile.url, profile.model, profile.revision, profile.dimensions, await self._secret(profile)
         )
+
+    async def rotate_provider(
+        self, session: AsyncSession, url: str, secret: SecretStr,
+    ) -> dict[str, str]:
+        """锁定同址有鉴权的已保存向量档案，沿用修订号和原有向量空间。"""
+        rows = await session.scalars(select(IntegrationConfig).where(
+            IntegrationConfig.key.startswith(PROFILE_PREFIX),
+        ).order_by(IntegrationConfig.key).with_for_update())
+        updates: dict[str, str] = {}
+        for row in rows:
+            profile = self._decode(row)
+            if profile.url == url and profile.key_ciphertext:
+                cipher = await self._cipher()
+                profile.key_ciphertext = cipher.encrypt(secret.get_secret_value().encode()).decode()
+                updates[row.key] = profile.model_dump_json()
+        return updates
+
+    async def provider_key(self, identifier: str, url: str) -> SecretStr:
+        """只复用已保存的同址连接，避免把部署环境密钥转入其他档案。"""
+        async with self._factory() as session:
+            row = await session.get(IntegrationConfig, PROFILE_PREFIX + identifier)
+            if row:
+                profile = self._decode(row)
+                if profile.url == url and profile.key_ciphertext:
+                    return await self._secret(profile)
+        raise ApplicationError("INVALID_PROVIDER", "向量密钥不可用或服务地址不一致", 422)
 
     async def resolve(self, model: str, revision: str) -> EmbeddingConnection:
         """读取知识库固定的模型档案，不使用该库以外的默认选择。"""
@@ -309,7 +336,10 @@ class EmbeddingProfiles:
         """请求一个合成向量，保留尚未保存的修改。"""
         return await self._probe(await self._draft_connection(draft))
 
-    async def save(self, draft: EmbeddingProfileDraft, user_id: UUID) -> EmbeddingProfilesView:
+    async def save(
+        self, draft: EmbeddingProfileDraft, user_id: UUID, *,
+        check_provider: Callable[[AsyncSession, str, SecretStr], Awaitable[None]] | None = None,
+    ) -> EmbeddingProfilesView:
         """通过探针后提交档案与默认选择，避免并发请求改写已有向量空间。"""
         candidate = await self._draft_connection(draft)
         result = await self._probe(candidate)
@@ -329,6 +359,8 @@ class EmbeddingProfiles:
                 raise ApplicationError(
                     "KNOWLEDGE_EMBEDDING_PROFILE_CHANGED", "嵌入档案已更新，请重新加载并测试", 409
                 )
+            if check_provider:
+                await check_provider(session, candidate.url, candidate.api_key)
             raw_key = candidate.api_key.get_secret_value()
             ciphertext = (await self._cipher(create_in=session)).encrypt(raw_key.encode()).decode() if raw_key else None
             stored = _StoredProfile(

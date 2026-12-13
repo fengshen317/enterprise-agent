@@ -19,12 +19,15 @@ async def test_discovery_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
                   "architecture": {"input_modalities": ["text", "image"]}, "secret": "private"},
             "b": {"type": "embedding", "dimensions": "768", "max_input_tokens": 1024},
             "c-video": {"max_output_tokens": -1},
+            "deepseek/OCR": {"type": "chat"},
+            "qwen/Qwen3-VL-Instruct": {"type": "chat"},
         }
     monkeypatch.setattr("app.services.model_discovery.read_catalog", catalog)
-    a, b, c = await discover(CatalogConnection(url="https://gateway.test/v1/", api_key=SecretStr("temporary")))
+    a, b, c, ocr, vl = await discover(CatalogConnection(url="https://gateway.test/v1/", api_key=SecretStr("temporary")))
     assert a.kind == "多模态" and a.context == 8192 and a.max_input is None and a.max_output == 512
     assert "private" not in a.model_dump_json()
     assert b.kind == "向量" and b.dimensions == 768 and b.max_input == 1024
+    assert ocr.kind == "OCR" and vl.kind == "视觉"
     assert c.inferred and c.kind == "视频" and c.max_output is None
 
 

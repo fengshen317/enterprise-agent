@@ -335,11 +335,12 @@ async def document_preview(
     if image and image.mode != "basic":
         config: ConfigService = request.app.state.config_service
         catalog = await config.capabilities()
+        image.ocr = image.ocr or catalog.defaults.get("ocr")
         image.vision = image.vision or catalog.defaults.get("vision")
         image.multimodal = image.multimodal or catalog.defaults.get("multimodal")
-        if not image.vision and not image.multimodal:
+        if not image.ocr and not image.vision and not image.multimodal:
             raise ApplicationError("INVALID_IMAGE_MODEL", "请先选择可用模型", 422)
-        for role, target in (("vision", image.vision), ("multimodal", image.multimodal)):
+        for role, target in (("ocr", image.ocr), ("vision", image.vision), ("multimodal", image.multimodal)):
             if target and not any(p.id == target and role in p.roles for p in catalog.options):
                 raise ApplicationError("INVALID_IMAGE_MODEL", "模型用途不匹配或不可用", 422)
     try:
@@ -368,10 +369,10 @@ async def image_preview(
         settings = ImagePolicy.model_validate_json(policy)
     except ValidationError as exc:
         raise ApplicationError("INVALID_IMAGE_POLICY", "解析参数不正确", 422) from exc
-    if role not in ("vision", "multimodal") or settings.mode == "basic":
-        raise ApplicationError("INVALID_IMAGE_POLICY", "请选择视觉或多模态解析", 422)
+    if role not in ("ocr", "vision", "multimodal") or settings.mode == "basic":
+        raise ApplicationError("INVALID_IMAGE_POLICY", "请选择 OCR、视觉或多模态解析", 422)
     config: ConfigService = request.app.state.config_service
-    identifier = settings.vision if role == "vision" else settings.multimodal
+    identifier = {"ocr": settings.ocr, "vision": settings.vision, "multimodal": settings.multimodal}[role]
     if not identifier:
         raise ApplicationError("INVALID_IMAGE_MODEL", "请选择有效的企业模型", 422)
     model = await config.image_connection(identifier, role)

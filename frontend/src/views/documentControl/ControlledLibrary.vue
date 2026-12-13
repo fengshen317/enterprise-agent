@@ -64,7 +64,7 @@ const previewResult = ref('')
 const previewError = ref('')
 const invalidImages = computed(() => visualParseEnabled.value && policy.value.mode !== 'basic'
   && (!imageRoles.some(selectedImage) || imageRoles.some(r => policy.value[r] && !selectedImage(r))))
-async function tryImage(role: 'vision' | 'multimodal') {
+async function tryImage(role: 'ocr' | 'vision' | 'multimodal') {
   const target = selectedImage(role)
   if (!target || previewBusy.value || !sampleImage.value) return
   previewBusy.value = true
@@ -77,10 +77,10 @@ async function tryImage(role: 'vision' | 'multimodal') {
     previewError.value = error instanceof Error ? error.message : '解析预览失败'
   } finally { previewBusy.value = false }
 }
-const imageRoles = ['vision', 'multimodal'] as const
+const imageRoles = ['vision', 'multimodal', 'ocr'] as const
 const capabilities = ref<import('../../api/modelDiscovery').Capabilities>({ options: [], defaults: {} })
 function basicPolicy(): import('../../api/knowledge').ImagePolicy {
-  return { mode: 'basic', vision:null, multimodal:null, charts:true, tables:true, clean:true, review:true }
+  return { mode: 'basic', ocr:null, vision:null, multimodal:null, charts:true, tables:true, clean:true, review:true }
 }
 const policy = ref(basicPolicy())
 function eligible(role: string) {
@@ -1208,7 +1208,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
               v-for="role in imageRoles"
               :key="role"
             >
-              <label :for="'image-' + role">{{ role === 'vision' ? '视觉模型 VLM' : '多模态模型' }}</label>
+              <label :for="'image-' + role">{{ role === 'vision' ? '视觉模型 VLM' : role === 'ocr' ? '文档识别 OCR' : '多模态模型' }}</label>
               <select
                 :id="'image-' + role"
                 v-model="policy[role]"
@@ -1236,7 +1236,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
               v-if="!imageRoles.some(selectedImage)"
               class="parse-config__warn"
             >
-              请至少选择一个可用的视觉或多模态模型。
+              请至少选择一个可用的 OCR、视觉或多模态模型。
             </p>
             <div
               v-if="policy.mode === 'custom'"

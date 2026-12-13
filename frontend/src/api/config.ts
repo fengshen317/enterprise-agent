@@ -1,3 +1,4 @@
+import { credentialQuery } from './modelDiscovery'
 import { ApiError, requestJson } from './client'
 
 export interface ConfigItem {
@@ -133,8 +134,8 @@ export async function discoverModelCatalog(providerId: string, apiKey: string): 
   return body as string[]
 }
 
-export async function addModelProfile(profile: ModelProfileDraft): Promise<ModelProfile> {
-  return parseProfile(await requestJson('/api/admin/model-profiles', {
+export async function addModelProfile(profile: ModelProfileDraft, source?: string): Promise<ModelProfile> {
+  return parseProfile(await requestJson('/api/admin/model-profiles' + credentialQuery(source), {
     method: 'POST', body: JSON.stringify(profile),
   }))
 }

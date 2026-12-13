@@ -21,10 +21,10 @@ vi.mock('../api/personalModels', () => ({
   listPersonalModels: async () => ({ profiles: [{ id: 'mine', name: '个人', model_id: 'mine-chat', base_url: 'https://models.test' }], shared_default: { model_id: 'chat-example' } }),
 }))
 vi.mock('../api/knowledgeModel', () => ({
-  getNativeEmbeddingSettings: async () => ({ active: { model: 'bge', dimensions: 512, url: 'test' } }),
+  getNativeEmbeddingSettings: async () => ({ active: { model: 'bge', dimensions: 512, url: 'https://gateway.test/v1', source: 'saved', id: 'saved', has_key: true } }),
   getKnowledgeVisualSettings: async () => ({ profile: null }),
 }))
-vi.mock('../api/modelDiscovery', () => ({ mediaModels: async () => [],
+vi.mock('../api/modelDiscovery', () => ({ readModels: vi.fn().mockResolvedValue([{ id: 'text-ocr', kind: 'OCR' }]),
   getCapabilities: async () => ({ defaults: { vision: "v" }, options: [{ id: "v", name: "test-vl", roles: ["vision","multimodal"] }] }) }))
 
 it('概览展示默认模型、维度和缺失配置，可直达视觉设置并保留接入草稿', async () => {
@@ -99,7 +99,7 @@ it.each(['embedding','visual','enterprise','personal'])('旧入口 %s 留在同�
   await flushPromises()
   expect(view.find('.model-center__nav').exists()).toBe(false)
   expect(view.get('[data-picker="' + section + '"]').attributes('aria-expanded')).toBe('true')
-  expect(view.findAll('[data-picker]')).toHaveLength(section === 'personal' ? 1 : 9)
+  expect(view.findAll('[data-picker]')).toHaveLength(section === 'personal' ? 1 : 10)
   view.unmount()
 })
 
@@ -111,5 +111,22 @@ it('普通成员仅挂载个人用途和个人接入', async () => {
   expect(view.text()).toContain('mine-chat')
   expect(view.find('[data-picker=enterprise]').exists()).toBe(false)
   expect(view.find('.discovery').exists()).toBe(false)
+  view.unmount()
+})
+
+it('文档识别可直接从已接入的向量服务发现模型', async () => {
+  const { view } = await mountModelCenter(true, 'discover')
+  await flushPromises()
+  await view.get('[data-picker=ocr]').trigger('click')
+  await flushPromises()
+  expect(view.get('.popover').text()).toContain('text-ocr')
+  await view.get('[data-choice]').trigger('click')
+  expect(view.get('[data-picker=ocr]').text()).toContain('text-ocr')
+  await view.get('[aria-label="撤销文档识别"]').trigger('click')
+  expect(view.get('[data-picker=ocr]').text()).toContain('未配置')
+  await view.findAll('[data-provider]').find(b => b.text().includes('gateway.test'))!.trigger('click')
+  await flushPromises()
+  expect(view.get('.discovery__connection').text()).toContain('复用 · 向量模型 · bge')
+  expect(view.get('[aria-label="选择模型"]').text()).toContain('text-ocr')
   view.unmount()
 })

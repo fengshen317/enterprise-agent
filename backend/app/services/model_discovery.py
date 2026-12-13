@@ -49,7 +49,7 @@ class MediaView(BaseModel):
 class MediaDraft(DimensionRequest):
     """单独保存媒体档案，避免被误选为问答默认模型。"""
 
-    kind: Literal["视觉", "视频", "多模态", "语音识别", "语音合成"]
+    kind: Literal["OCR", "视觉", "视频", "多模态", "语音识别", "语音合成"]
 
 
 class ModelOption(BaseModel):
@@ -59,19 +59,21 @@ class ModelOption(BaseModel):
     name: str
     roles: list[str]
     address: str | None = None
+    credential_ref: str | None = None
 
 
 class CapabilityOptions(BaseModel):
     """按用途列出可选档案与默认值。"""
 
     options: list[ModelOption] = Field(default_factory=list)
+    providers: dict[str, str] = Field(default_factory=dict)
     defaults: dict[str, str] = Field(default_factory=dict)
 
 
 class CapabilityChange(BaseModel):
     """每次只改动一种用途。"""
 
-    role: Literal["vision", "multimodal", "asr", "tts", "video", "rerank"]
+    role: Literal["ocr", "vision", "multimodal", "asr", "tts", "video", "rerank"]
     profile: str | None = Field(pattern=r"^[a-f0-9]{32}$")
 
 
@@ -107,6 +109,8 @@ def _kind(fields: dict[str, object], identifier: str) -> tuple[str, bool]:
         "output_modalities", "modality", "modalities", "sub_type",
     )).lower()
     for text, inferred in [(tags, False), (identifier.lower(), True)]:
+        if "ocr" in text or (not inferred and "ocr" in identifier.lower() and "chat" in text):
+            return "OCR", inferred or "ocr" not in text
         if re.search(r"embed|feature-extraction|\bbge-(?!rerank)", text):
             return "向量", inferred
         if re.search(r"speech.to.text|automatic.speech.recognition|\basr\b|whisper", text):
@@ -119,6 +123,8 @@ def _kind(fields: dict[str, object], identifier: str) -> tuple[str, bool]:
             return "多模态", inferred
         if re.search(r"vision|image|\bvl\b|ocr", text):
             return "视觉", inferred
+        if "chat" in text and not inferred and re.search(r"vision|\bvl\b", identifier.lower()):
+            return "视觉", True
         if re.search(r"chat|llm|language|text-generation|instruct", text):
             return "语言", inferred
     return "未知", False

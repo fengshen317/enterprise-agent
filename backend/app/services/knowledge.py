@@ -606,6 +606,7 @@ class KnowledgeService:
             if not self.config_service:
                 raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "未配置模型服务", 409)
             defaults = (await self.config_service.capabilities()).defaults
+            policy.ocr = policy.ocr or defaults.get("ocr")
             policy.vision = policy.vision or defaults.get("vision")
             policy.multimodal = policy.multimodal or defaults.get("multimodal")
         visual_profile_id = kb.native_visual_profile_id
@@ -801,13 +802,13 @@ class KnowledgeService:
                     if not self.config_service or not body.visual_parse_enabled:
                         raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "请先启用图片识别", 422)
                     capabilities = await self.config_service.capabilities()
-                    selected_models = {"vision": policy.vision, "multimodal": policy.multimodal}
+                    selected_models = {"ocr": policy.ocr, "vision": policy.vision, "multimodal": policy.multimodal}
                     for task, chosen in selected_models.items():
                         target = chosen or capabilities.defaults.get(task)
                         if target and not any(o.id == target and task in o.roles for o in capabilities.options):
                             raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "所选图片模型未开放或用途不符", 422)
                     if not any(selected_models[k] or capabilities.defaults.get(k) for k in selected_models):
-                        raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "请先配置视觉或多模态模型", 422)
+                        raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "请先配置 OCR、视觉或多模态模型", 422)
                 kb.parser_config = {**(kb.parser_config or {}), "image_policy": policy.model_dump()}
             kb.parser_config = {**(kb.parser_config or {}), "structure_enabled": body.structure_enabled,
                                 "parent_characters": body.parent_characters}

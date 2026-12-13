@@ -53,6 +53,7 @@ export interface KnowledgeBase {
 }
 export interface ImagePolicy {
   mode: 'basic' | 'smart' | 'deep' | 'custom'
+  ocr?: string | null
   vision: string | null
   multimodal: string | null
   charts: boolean

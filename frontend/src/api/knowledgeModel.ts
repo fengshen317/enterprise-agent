@@ -1,3 +1,4 @@
+import { credentialQuery } from './modelDiscovery'
 import { ApiError, requestJson } from './client'
 
 const settingsPath = '/api/admin/knowledge-model'
@@ -89,9 +90,9 @@ export async function getNativeEmbeddingSettings(): Promise<NativeEmbeddingSetti
   return parseNativeEmbeddingSettings(await requestJson(nativeSettingsPath))
 }
 
-export async function saveNativeEmbeddingSettings(setup: NativeEmbeddingSetup): Promise<NativeEmbeddingSettings> {
+export async function saveNativeEmbeddingSettings(setup: NativeEmbeddingSetup, source?: string): Promise<NativeEmbeddingSettings> {
   return parseNativeEmbeddingSettings(await requestJson(
-    nativeSettingsPath, { method: 'PUT', body: JSON.stringify(setup) }, modelSetupTimeout,
+    nativeSettingsPath + credentialQuery(source), { method: 'PUT', body: JSON.stringify(setup) }, modelSetupTimeout,
   ))
 }
 

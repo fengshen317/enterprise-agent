@@ -656,6 +656,7 @@ class NativeKnowledge:
             config = ConfigService(self.factory, self.settings)
             runtime = ImageRuntime(
                 policy=policy,
+                ocr=await config.image_connection(policy.ocr, "ocr") if policy.ocr else None,
                 vision=await config.image_connection(policy.vision, "vision") if policy.vision else None,
                 multimodal=await config.image_connection(policy.multimodal, "multimodal")
                 if policy.multimodal else None,

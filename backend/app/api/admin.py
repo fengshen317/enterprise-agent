@@ -7,6 +7,7 @@ from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.auth import ScopeDependency, SystemAdminDependency
+from app.api.provider_credentials import provider_key
 from app.capabilities.registry import ToolRegistry
 from app.core.errors import ApplicationError
 from app.schemas.admin import AdminAuditView, MemberCreate, MemberPage, MemberUpdate, MemberView
@@ -231,11 +232,30 @@ async def discover_models(
 
 @router.post("/model-catalog")
 async def inspect_catalog(
-    body: CatalogConnection, response: Response, identity: SystemAdminDependency,
+    body: CatalogConnection, request: Request, response: Response, identity: SystemAdminDependency,
+    credential_ref: str | None = None,
 ) -> list[CatalogItem]:
     """查询管理员指定的模型服务。"""
     response.headers["Cache-Control"] = "no-store"
+    if credential_ref:
+        body.api_key = await provider_key(request, credential_ref, body.url, body.api_key)
     return await discover(body)
+
+
+@router.put("/provider-key")
+async def rotate_provider_key(
+    body: CatalogConnection, request: Request, response: Response, identity: SystemAdminDependency,
+    create: bool = False,
+) -> dict[str, int]:
+    """目录验证成功后再替换企业连接，失败保留原凭据。"""
+    response.headers["Cache-Control"] = "no-store"
+    if not body.api_key.get_secret_value() or not await discover(body):
+        raise ApplicationError("INVALID_PROVIDER", "请提供可读取模型目录的新密钥", 422)
+    config: ConfigService = request.app.state.config_service
+    updated = await config.rotate_provider_key(
+        request.app.state.embedding_profiles, body.url, body.api_key, identity.user_id, create=create,
+    )
+    return {"updated": updated}
 
 
 @router.get("/model-capabilities")
@@ -270,10 +290,13 @@ async def media_models(request: Request, response: Response, identity: SystemAdm
 @router.put("/media-models")
 async def save_media_model(
     body: MediaDraft, request: Request, response: Response, identity: SystemAdminDependency,
+    credential_ref: str | None = None,
 ) -> MediaView:
     """保存非问答用途的媒体服务连接。"""
     response.headers["Cache-Control"] = "no-store"
     config: ConfigService = request.app.state.config_service
+    if credential_ref:
+        body.api_key = await provider_key(request, credential_ref, body.url, body.api_key)
     return await config.save_media(body, identity.user_id)
 
 
@@ -289,11 +312,14 @@ async def list_model_profiles(
 
 @router.post("/model-profiles", response_model=ModelProfileView, status_code=201)
 async def add_model_profile(
-    body: ModelProfileDraft, request: Request, response: Response, identity: SystemAdminDependency
+    body: ModelProfileDraft, request: Request, response: Response, identity: SystemAdminDependency,
+    credential_ref: str | None = None,
 ) -> ModelProfileView:
     """保存独立模型，默认选择由管理员另行操作。"""
     response.headers["Cache-Control"] = "no-store"
     config_service: ConfigService = request.app.state.config_service
+    if credential_ref:
+        body.api_key = await provider_key(request, credential_ref, body.base_url, body.api_key)
     return await config_service.add_model_profile(body, identity.user_id)
 
 
