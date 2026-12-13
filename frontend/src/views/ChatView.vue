@@ -34,6 +34,9 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const conversations = ref<Conversation[]>([])
+const historyFailed = ref(false)
+const historyLoading = ref(false)
+let historyRevision = 0
 const agents = ref<Agent[]>([])
 const messages = ref<Message[]>([])
 const replyEntries = computed(() => buildReplyEntries(messages.value))
@@ -240,11 +243,21 @@ function selectModel(key: string): void {
 }
 async function refreshList(append = false): Promise<void> {
   const key = draftScope.value?.join(':')
-  const items = await listConversations(append ? conversations.value.length : 0)
-  if (!alive || key !== draftScope.value?.join(':')) return
-  conversations.value = append ? [...conversations.value, ...items] : items
-  more.value = items.length === 50
-
+  const token = ++historyRevision
+  const current = () => alive && token === historyRevision && key === draftScope.value?.join(':')
+  historyLoading.value = true
+  historyFailed.value = false
+  try {
+    const items = await listConversations(append ? conversations.value.length : 0)
+    if (!current()) return
+    conversations.value = append ? [...conversations.value, ...items] : items
+    more.value = items.length === 50
+  } catch {
+    // 历史列表刷新失败不能让已成功发送的问题显示为发送失败。
+    if (current()) historyFailed.value = true
+  } finally {
+    if (token === historyRevision) historyLoading.value = false
+  }
 }
 function rememberedAgent(): string | null {
   try {
@@ -1190,7 +1203,19 @@ onBeforeUnmount(() => {
           <NavigationIcon icon="chat" /><strong>{{ item.title }}</strong><time>{{ formatTime(item.updated_at) }}</time><span>›</span>
         </RouterLink>
         <p
-          v-if="!conversations.length"
+          v-if="historyFailed"
+          class="chat__hint"
+        >
+          最近对话暂时无法读取。
+          <button
+            type="button"
+            @click="refreshList()"
+          >
+            重试加载对话
+          </button>
+        </p>
+        <p
+          v-else-if="!historyLoading && !conversations.length"
           class="chat__hint"
         >
           还没有对话，发送第一个问题后会保存在这里。
@@ -1266,7 +1291,19 @@ onBeforeUnmount(() => {
         <strong>{{ item.title }}</strong><time>{{ formatTime(item.updated_at) }}</time><span>›</span>
       </RouterLink>
       <p
-        v-if="!conversations.length"
+        v-if="historyFailed"
+        class="chat__hint"
+      >
+        历史对话暂时无法读取。
+        <button
+          type="button"
+          @click="refreshList()"
+        >
+          重试加载对话
+        </button>
+      </p>
+      <p
+        v-else-if="!historyLoading && !conversations.length"
         class="chat__hint"
       >
         还没有对话记录。

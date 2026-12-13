@@ -1,5 +1,34 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { requestJson } from './client'
+import { requestJson, setSecurityContext } from './client'
+
+function stalled() {
+  return (_url: string, init: RequestInit) => new Promise<Response>((_, reject) => {
+    init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+  })
+}
+
+it('默认 GET 建连超时后用新信号重试一次', async () => {
+  vi.useFakeTimers()
+  const fetcher = vi.fn(stalled()).mockImplementationOnce(stalled()).mockResolvedValueOnce(Response.json({ ok: true }))
+  vi.stubGlobal('fetch', fetcher)
+  const result = expect(requestJson('/api/tools')).resolves.toEqual({ ok: true })
+  await Promise.all([result, vi.advanceTimersByTimeAsync(12_000)])
+  expect(fetcher).toHaveBeenCalledTimes(2)
+})
+
+it('连续超时有上限，切换工作空间后不重发', async () => {
+  vi.useFakeTimers()
+  const fetcher = vi.fn(stalled())
+  vi.stubGlobal('fetch', fetcher)
+  const result = expect(requestJson('/api/tools')).rejects.toMatchObject({ isTimeout: true })
+  await Promise.all([result, vi.advanceTimersByTimeAsync(24_000)])
+  expect(fetcher).toHaveBeenCalledTimes(2)
+  const stale = expect(requestJson('/api/tools')).rejects.toMatchObject({ isTimeout: true })
+  setSecurityContext('', 'other')
+  await Promise.all([stale, vi.advanceTimersByTimeAsync(12_000)])
+  setSecurityContext('', '')
+  expect(fetcher).toHaveBeenCalledTimes(3)
+})
 
 afterEach(() => {
   vi.useRealTimers()

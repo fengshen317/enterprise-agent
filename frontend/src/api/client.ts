@@ -53,7 +53,13 @@ async function responseError(response: Response, path: string): Promise<ApiError
 }
 
 export async function requestJson(path: string, init: RequestInit = {}, timeoutMs?: number): Promise<unknown> {
+  return requestAttempt(path, init, timeoutMs, timeoutMs === undefined)
+}
+
+async function requestAttempt(path: string, init: RequestInit, timeoutMs: number | undefined, allowRetry: boolean): Promise<unknown> {
   const controller = new AbortController()
+  const context = securityHeaders()
+  let receivedHeaders = false
   const method = (init.method ?? 'GET').toUpperCase()
   // 只读页面仍需下载完整正文，弱网下可能在收到响应头后多等几秒。
   const defaultTimeout = method === 'GET' || method === 'HEAD' ? READ_TIMEOUT_MS : OTHER_REQUEST_TIMEOUT_MS
@@ -64,14 +70,21 @@ export async function requestJson(path: string, init: RequestInit = {}, timeoutM
       ...init,
       credentials: 'include',
       signal: init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal,
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...securityHeaders(), ...init.headers },
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...context, ...init.headers },
     })
+    receivedHeaders = true
     requestId = response.headers.get('X-Request-ID')
     if (!response.ok) throw await responseError(response, path)
     if (response.status === 204) return null
     return await response.json() as unknown
   } catch (error) {
     if (init.signal?.aborted) throw error
+    // 短时断链仅补发一次默认只读请求，避免跨会话读取或重复提交审批。
+    if (allowRetry && (method === 'GET' || method === 'HEAD') && !receivedHeaders
+      && (controller.signal.aborted || error instanceof TypeError)
+      && JSON.stringify(context) === JSON.stringify(securityHeaders())) {
+      return requestAttempt(path, init, timeoutMs, false)
+    }
     if (controller.signal.aborted) throw new ApiError('网络响应超时，请稍后重试', HTTP_TIMEOUT_STATUS, requestId)
     if (error instanceof ApiError) throw error
     throw new ApiError('无法连接服务，请稍后重试', 0, requestId)

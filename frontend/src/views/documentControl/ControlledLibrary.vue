@@ -296,6 +296,23 @@ function folderPath(folderId: string | null | undefined): string {
   return names.join(' / ') || '根目录'
 }
 
+let profileRevision = 0
+async function loadVisualChoices(): Promise<void> {
+  const token = ++profileRevision
+  const libraryId = props.kbId
+  const current = () => alive && token === profileRevision && props.kbId === libraryId && kb.value?.id === libraryId
+  try {
+    const choices = await getKnowledgeVisualProfileChoices()
+    if (!current()) return
+    capabilities.value = choices.capabilities ?? {options:[],defaults:{}}
+    visualProfiles.value = choices.profiles
+    visualActiveProfileId.value = choices.active_profile_id
+    visualProfilesError.value = ''
+  } catch (cause) {
+    if (current()) visualProfilesError.value = cause instanceof Error ? cause.message : '视觉模型档案加载失败'
+  }
+}
+
 async function load(quiet = false): Promise<void> {
   clearTimeout(timer)
   const stamp = ++loadStamp
@@ -312,23 +329,19 @@ async function load(quiet = false): Promise<void> {
     if (parseSettingsLibraryId.value !== library.id) {
       resetParseSettings()
       parseSettingsLibraryId.value = library.id
-      try {
-        const choices = await getKnowledgeVisualProfileChoices()
-        capabilities.value = choices.capabilities ?? {options:[],defaults:{}}
-        visualProfiles.value = choices.profiles
-        visualActiveProfileId.value = choices.active_profile_id
-        visualProfilesError.value = ''
-      } catch (cause) {
-        capabilities.value = {options:[],defaults:{}}
-        visualProfiles.value = []
-        visualActiveProfileId.value = null
-        visualProfilesError.value = cause instanceof Error ? cause.message : '视觉模型档案加载失败'
-      }
+      capabilities.value = {options:[],defaults:{}}
+      visualProfiles.value = []
+      visualActiveProfileId.value = null
+      visualProfilesError.value = ''
+      // 解析配置的可选模型不应阻塞文件列表。
+      void loadVisualChoices()
       selectedFiles.value = []
       events.value = []
       eventsOffset.value = 0
       eventsStamp++
       eventsBusy.value = false
+    } else if (!quiet && visualProfilesError.value) {
+      void loadVisualChoices()
     }
     if ((workflowTab.value === 'working' && !canSeeWorking.value)
       || (workflowTab.value === 'issues' && !canPublish.value)
@@ -342,21 +355,32 @@ async function load(quiet = false): Promise<void> {
     const folderRequest = listKnowledgeFolders(props.kbId)
       .then(data => ({ data, error: '' }))
       .catch((value: unknown) => ({ data: [] as KnowledgeFolder[], error: value instanceof Error ? value.message : '目录暂时不可用' }))
-    const libraryRequest = listAllKnowledgeBases().catch(() => [] as KnowledgeBase[])
-    const [docs, flow, draftResult, folderResult, libraryRows] = await Promise.all([
-      listKnowledgeDocuments(props.kbId), getLibraryWorkflow(props.kbId),
-      draftsRequest, folderRequest, libraryRequest,
+    // 切换库的候选列表慢时，当前库仍然可以浏览。
+    void listAllKnowledgeBases().then(rows => {
+      if (current() && kb.value?.id === library.id) libraries.value = rows.filter(item => item.control_kind)
+    }).catch(() => { if (current()) libraries.value = [] })
+    const flowRequest = getLibraryWorkflow(props.kbId).catch((reason: unknown) => {
+      if (reason instanceof ApiError && [401, 403, 404].includes(reason.status)) throw reason
+      return undefined
+    })
+    const [docs, flow, draftResult, folderResult] = await Promise.all([
+      listKnowledgeDocuments(props.kbId), flowRequest,
+      draftsRequest, folderRequest,
     ])
     if (!current()) return
     workflow.value = flow
     documents.value = docs
     folders.value = folderResult.data
     folderError.value = folderResult.error
-    libraries.value = libraryRows.filter(item => item.control_kind)
     if (selectedFolder.value && !folderResult.data.some(item => item.id === selectedFolder.value)) selectedFolder.value = null
     drafts.value = draftResult.data?.items ?? []
     editorAvailable.value = draftResult.data?.editor_available ?? false
     draftError.value = draftResult.error
+    if (!flow) {
+      working.value = []
+      error.value = '审批流程暂时无法读取，请重试。'
+      return
+    }
     const knownIds = new Set(docs.map(item => item.id))
     const neededIds = [...new Set([
       ...flow.revisions.filter(item => item.status !== 'released' && item.status !== 'superseded').map(item => item.document_id),
@@ -378,6 +402,8 @@ async function load(quiet = false): Promise<void> {
     if (current()) {
       error.value = value instanceof Error ? value.message : '无法读取受控库'
       if (value instanceof ApiError && [401, 403, 404].includes(value.status)) {
+        parseSettingsLibraryId.value = ''
+        libraries.value = []
         kb.value = undefined
         documents.value = []
         working.value = []
@@ -1103,7 +1129,6 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     role="alert"
   >
     {{ error }} <button
-      v-if="!kb"
       type="button"
       :disabled="loading"
       @click="load()"
@@ -1591,7 +1616,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     </button>
   </section>
   <ControlWorkflowSettings
-    v-if="kb && canManage && workflowTab === 'release'"
+    v-if="kb && workflow && canManage && workflowTab === 'release'"
     :reviewers="workflow?.reviewers ?? []"
     :members="workflow?.members ?? []"
     :initial="workflow?.settings"

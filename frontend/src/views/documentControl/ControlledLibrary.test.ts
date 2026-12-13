@@ -105,6 +105,29 @@ beforeEach(() => {
   vi.mocked(listControlActivity).mockResolvedValue([])
 })
 
+it('可选的模型和切换库列表未返回时仍显示文件', async () => {
+  vi.mocked(knowledge.getKnowledgeVisualProfileChoices).mockReturnValueOnce(new Promise(() => {}))
+  vi.mocked(knowledge.listAllKnowledgeBases).mockReturnValueOnce(new Promise(() => {}))
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    expect(view.text()).toContain('来料验收.pdf')
+  } finally { view.unmount() }
+})
+
+it('流程读取失败仍展示已授权的文件列表并允许重试', async () => {
+  vi.mocked(getLibraryWorkflow).mockRejectedValueOnce(new Error('超时'))
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    expect(view.text()).toContain('来料验收.pdf')
+    expect(view.text()).toContain('审批流程暂时无法读取')
+    await view.findAll('button').find(button => button.text() === '重试')!.trigger('click')
+    await flushPromises()
+    expect(view.text()).not.toContain('审批流程暂时无法读取')
+  } finally { view.unmount() }
+})
+
 it('管理员批量归档当前目录文件，刷新后清除勾选', async () => {
   vi.mocked(knowledge.moveKnowledgeDocuments).mockResolvedValue(1)
   const view = openLibrary(true)

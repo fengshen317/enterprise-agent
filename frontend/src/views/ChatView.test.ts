@@ -133,6 +133,20 @@ beforeEach(() => {
   vi.mocked(workApi.listPendingWork).mockResolvedValue([])
 })
 
+it('对话列表加载失败不影响模型且可单独重试', async () => {
+  vi.mocked(api.listConversations).mockRejectedValueOnce(new Error('超时'))
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('还没有对话')
+  expect(wrapper.text()).toContain('模型 A')
+  await wrapper.findAll('button').find(b => b.text() === '重试加载对话')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('测试对话')
+  wrapper.unmount()
+})
+
 it('从待处理进入对应对话并聚焦原浏览器任务卡，在进度中保留查询范围和来源', async () => {
   const clarification: api.Clarification = {
     ...pendingQuestion, id: 'r1', mode: 'text', options: [], browser_task_id: 'daily-report',
