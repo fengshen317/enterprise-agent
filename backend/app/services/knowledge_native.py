@@ -40,7 +40,7 @@ from app.services.knowledge_migration import (
 from app.services.knowledge_objects import KnowledgeObjectError, KnowledgeObjectNotFound, S3KnowledgeObjectStore
 from app.services.knowledge_parsing import KnowledgeParsingError, ParsedKnowledgeChunk, parse_knowledge_document
 from app.services.knowledge_permissions import library_visible
-from app.services.knowledge_previews import KnowledgePreviews
+from app.services.knowledge_previews import KnowledgePreviews, convert_legacy_office
 from app.services.knowledge_vectors import KnowledgeVectors
 from app.services.knowledge_visual_profiles import KnowledgeVisualProfiles
 
@@ -651,6 +651,10 @@ class NativeKnowledge:
         parent_limit: int, visual_url: str | None, policy: ImagePolicy | None,
     ) -> list[ParsedKnowledgeChunk]:
         """试解析和正式任务共用同一个解析器。"""
+        try:
+            filename, data = await convert_legacy_office(self.settings.knowledge_preview_spool, filename, data)
+        except ValueError as exc:
+            raise KnowledgeParsingError(str(exc)) from exc
         runtime = None
         if policy and policy.mode != "basic":
             config = ConfigService(self.factory, self.settings)

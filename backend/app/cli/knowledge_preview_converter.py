@@ -9,19 +9,21 @@ from pathlib import Path
 from uuid import UUID
 
 OFFICE_SUFFIXES = frozenset({".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"})
+LEGACY_TARGETS = {".doc": "docx", ".xls": "xlsx", ".ppt": "pptx"}
 MAX_PREVIEW_BYTES = 32 * 1024 * 1024
 CONVERSION_SECONDS = 60
 LOG = logging.getLogger(__name__)
 
 
 def convert(job: Path, command: str) -> None:
-    """在临时用户配置内调用 Office，通过原子重命名发布只读 PDF。"""
+    """在临时用户配置内调用 Office，通过原子重命名发布 PDF 或解析专用的 OOXML 副本。"""
     try:
         (job / "ready").rename(job / "running")
     except FileNotFoundError:
         return
     try:
         source = next(item for item in job.iterdir() if item.stem == "source" and item.suffix in OFFICE_SUFFIXES)
+        target = LEGACY_TARGETS[source.suffix] if (job / "index").exists() else "pdf"
         with tempfile.TemporaryDirectory(prefix="sequence-office-") as temporary:
             location = Path(temporary)
             profile = location / "profile"
@@ -37,21 +39,22 @@ def convert(job: Path, command: str) -> None:
                 [
                     command, f"-env:UserInstallation={profile.as_uri()}",
                     "--headless", "--norestore", "--nodefault", "--nofirststartwizard",
-                    "--convert-to", "pdf", "--outdir", str(location), str(source),
+                    "--convert-to", target, "--outdir", str(location), str(source),
                 ],
                 cwd=location, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=CONVERSION_SECONDS,
             )
-            rendered = location / "source.pdf"
+            rendered = location / f"source.{target}"
             if rendered.stat().st_size > MAX_PREVIEW_BYTES:
                 raise ValueError("预览件过大")
             with rendered.open("rb") as stream:
-                if stream.read(5) != b"%PDF-":
+                signature = b"%PDF-" if target == "pdf" else b"PK\x03\x04"
+                if stream.read(len(signature)) != signature:
                     raise ValueError("预览件格式无效")
             pending = job / "preview.tmp"
             pending.write_bytes(rendered.read_bytes())
-            pending.rename(job / "preview.pdf")
-    except (OSError, StopIteration, ValueError, subprocess.SubprocessError):
+            pending.rename(job / f"preview.{target}")
+    except (OSError, KeyError, StopIteration, ValueError, subprocess.SubprocessError):
         LOG.warning("office_preview_conversion_failed %s", job.name)
         try:
             (job / "failed").touch()

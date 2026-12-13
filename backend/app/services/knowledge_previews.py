@@ -15,7 +15,7 @@ from pypdf.errors import PdfReadError
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.cli.knowledge_preview_converter import MAX_PREVIEW_BYTES, OFFICE_SUFFIXES
+from app.cli.knowledge_preview_converter import LEGACY_TARGETS, MAX_PREVIEW_BYTES, OFFICE_SUFFIXES
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.services.knowledge_objects import KnowledgeObjectError, S3KnowledgeObjectStore
 
@@ -37,18 +37,20 @@ class PreviewJob:
     digest: str
 
 
-def _submit_job(job: Path, suffix: str, content: bytes) -> None:
+def _submit_job(job: Path, suffix: str, content: bytes, *, indexing: bool = False) -> None:
     """输入写完后再创建可领取标记。"""
     job.mkdir(mode=0o700, parents=True)
     (job / ("source" + suffix)).write_bytes(content)
+    if indexing:
+        (job / "index").touch()
     (job / "ready").touch(exist_ok=False)
 
 
-def _read_job(job: Path) -> bytes | None:
+def _read_job(job: Path, target: str = "pdf") -> bytes | None:
     """检查隔离进程的结果，拒绝越界输出和链接。"""
     if job.is_symlink():
         raise ValueError("预览目录无效")
-    result = job / "preview.pdf"
+    result = job / f"preview.{target}"
     if result.is_symlink():
         raise ValueError("预览件格式无效")
     if not result.is_file():
@@ -57,9 +59,33 @@ def _read_job(job: Path) -> bytes | None:
         return None
     with result.open("rb") as stream:
         payload = stream.read(MAX_PREVIEW_BYTES + 1)
-    if not payload.startswith(b"%PDF-") or len(payload) > MAX_PREVIEW_BYTES:
+    signature = b"%PDF-" if target == "pdf" else b"PK\x03\x04"
+    if not payload.startswith(signature) or len(payload) > MAX_PREVIEW_BYTES:
         raise ValueError("预览件格式或大小不符合要求")
     return payload
+
+
+async def convert_legacy_office(spool: Path | None, filename: str, content: bytes) -> tuple[str, bytes]:
+    """仅为索引转换旧格式，原件、版本和 PDF 预览均保持独立。"""
+    suffix = Path(filename).suffix.lower()
+    target = LEGACY_TARGETS.get(suffix)
+    if target is None:
+        return filename, content
+    if spool is None:
+        raise ValueError("未配置旧版 Office 转换服务，请检查知识库工作进程的共享目录")
+    job = spool / str(uuid4())
+    try:
+        async with asyncio.timeout(PREVIEW_TIMEOUT_SECONDS):
+            await asyncio.to_thread(_submit_job, job, suffix, content, indexing=True)
+            while (result := await asyncio.to_thread(_read_job, job, target)) is None:  # noqa: ASYNC110
+                await asyncio.sleep(0.25)
+            return f"{filename[:-len(suffix)]}.{target}", result
+    except TimeoutError as exc:
+        raise ValueError("旧版 Office 转换超时，请检查转换服务后重试") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{suffix} 转换失败，请检查文件是否加密、损坏或转换结果过大") from exc
+    finally:
+        await asyncio.to_thread(shutil.rmtree, job, True)
 
 
 def rendered_pdf_page_count(content: bytes) -> int | None:
