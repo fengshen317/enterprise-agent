@@ -59,6 +59,7 @@ ORIGINAL_READ_PROGRESS = 0.10
 TEXT_EXTRACTED_PROGRESS = 0.30
 VECTORS_WRITTEN_PROGRESS = 0.95
 IDENTIFIER_PATTERN = re.compile(r"[A-Z0-9]+(?:[-_./][A-Z0-9]+)*", re.ASCII)
+SHORT_OVERVIEW_CHUNKS = 16
 
 
 def outline(chunks: list[ParsedKnowledgeChunk]) -> list[dict[str, object]]:
@@ -79,8 +80,25 @@ def outline(chunks: list[ParsedKnowledgeChunk]) -> list[dict[str, object]]:
     return entries
 
 
+def overview_topic(query: str) -> str:
+    """提取带明确主题的概览问句，避免仅凭年份或会话指代检索。"""
+    text = unicodedata.normalize("NFKC", query).strip()
+    text = re.sub(r"(?<=[\u4e00-\u9fff0-9])[ \t]+(?=[\u4e00-\u9fff])", "", text)
+    match = re.fullmatch(r"(.+?)(?:都|主要|具体)?(?:讲了|说了|介绍了)(?:什么|哪些)(?:内容|方面)?[呢吗?。!]*", text)
+    if not match:
+        return ""
+    topic = re.sub(r"^(?:请问|请帮我|帮我|关于)", "", match[1]).strip(" 《》「」:，,")
+    if re.fullmatch(r"(?:刚才|之前|上次|前面|今天|昨天|刚刚)?(?:你|我|我们|他|她|大家|这|那)?", topic):
+        return ""
+    if len(topic) > 80 or len(re.findall(r"[a-zA-Z\u4e00-\u9fff]", topic.replace("年", ""))) < 2:
+        return ""
+    return topic
+
+
 def query_terms(query: str) -> list[str]:
     """按显式词组和中文问句边界提取少量关键词，避免将通用问法当作证据。"""
+    if topic := overview_topic(query):
+        return [topic.lower()]
     parts = re.split(
         r"请问|请帮我|帮我|请|简述|介绍|总结|概括|有哪些|哪些|什么|怎么|如何|讲了|说了|内容|主要|一下|多少|是什么|的|是|[^\w]+",
         unicodedata.normalize("NFKC", query).lower(),
@@ -1154,11 +1172,18 @@ class NativeKnowledge:
                 )
             )
             words = query_terms(query)
+            topic = overview_topic(query)
             if words:
                 # 参数绑定及转义保证文件名中的下划线只匹配其本身。
-                matches = [func.lower(KnowledgeIndexedChunk.content).contains(word, autoescape=True)
-                           for word in words]
-                names = [func.lower(KnowledgeDocument.name).contains(word, autoescape=True) for word in words]
+                content = func.lower(KnowledgeIndexedChunk.content)
+                name = func.lower(KnowledgeDocument.name)
+                if topic:
+                    # OCR 常将年份和中文标题分开，题名查询两端必须采用一致的空格规则。
+                    content = func.replace(content, " ", "")
+                    name = func.replace(name, " ", "")
+                    words = [topic.lower().replace(" ", "")]
+                matches = [content.contains(word, autoescape=True) for word in words]
+                names = [name.contains(word, autoescape=True) for word in words]
                 strength: ColumnElement[int] = case((matches[0], 1), else_=0)
                 for term in matches[1:] + names:
                     strength = strength + case((term, 1), else_=0)
@@ -1190,7 +1215,7 @@ class NativeKnowledge:
                 return []
             sources = (await session.execute(scoped_chunks.where(KnowledgeIndexedChunk.id.in_(candidates)))).all()
             ranked = sorted(sources, key=lambda row: (-candidates[row[0].id][0], row[0].id))
-            overview = bool(re.search(r"总结|摘要|概括|讲了|说了|主要内容|全文|综述", query))
+            overview = bool(topic or re.search(r"总结|摘要|概括|讲了|说了|主要内容|全文|综述", query))
             results: list[KnowledgeChunk] = []
             seen: set[tuple[UUID, str]] = set()
             for chunk, doc in ranked:
@@ -1204,7 +1229,12 @@ class NativeKnowledge:
                 if overview:
                     run = await session.get(KnowledgeIndexRun, chunk.run_id)
                     entries = (run.details or {}).get("outline", []) if run else []
-                    if entries:
+                    if not shadow and 0 < doc.chunk_count <= SHORT_OVERVIEW_CHUNKS:
+                        # 短报告的目录和要点可能拆成多行，单取父块首行会丢掉其余条目。
+                        related = list(await session.scalars(scoped_chunks.where(
+                            KnowledgeIndexedChunk.run_id == chunk.run_id,
+                        ).order_by(KnowledgeIndexedChunk.ordinal).limit(SHORT_OVERVIEW_CHUNKS)))
+                    elif entries:
                         # 均匀选取章节以覆盖末尾，仍从有权限的当前批次读取原始引用。
                         count = min(10, len(entries))
                         indices = [entries[round(i * (len(entries)-1) / max(1, count-1))]["ordinal"]

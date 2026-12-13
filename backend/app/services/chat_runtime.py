@@ -36,6 +36,7 @@ from app.services.config_service import ConfigService
 from app.services.context_builder import ContextBuilder
 from app.services.controlled_answer import ControlledAnswer, answer_controlled
 from app.services.knowledge import KnowledgeService
+from app.services.knowledge_native import overview_topic
 from app.services.system_logs import emit_system_log, system_log_context
 
 if TYPE_CHECKING:
@@ -376,17 +377,29 @@ class ChatRuntime:
             answer = await answer_controlled(service, scope, question, [UUID(selected_id)])
         else:
             # 自由提问只在用户询问资料时探测受控库，避免普通聊天每轮都生成向量。
-            if assembly_scope.get("mode") != "all_readable" or not any(
-                marker.casefold() in question.casefold() for marker in CONTROLLED_QUERY_MARKERS
-            ) or len(question) > 2000:
+            if assembly_scope.get("mode") != "all_readable" or len(question) > 2000:
                 return None
+            topic = overview_topic(question)
+            if not topic and not any(
+                marker.casefold() in question.casefold() for marker in CONTROLLED_QUERY_MARKERS
+            ):
+                return None
+            # 仅清理检索用的题名，回答和审计仍使用用户原话。
+            search = f"{topic}讲了什么" if topic else question
             try:
-                hits = await service.retrieve(scope, KnowledgeSearchArgs(query=question), controlled=True)
+                hits = await service.retrieve(scope, KnowledgeSearchArgs(query=search), controlled=True)
             except ApplicationError as exc:
                 if exc.code == "KNOWLEDGE_ACCESS_DENIED":
                     return None
                 raise
-            matched = [
+            # 同一条精确命中也可能附带较低的向量分，优先采信完整题名。
+            title_key = topic.casefold().replace(" ", "")
+            exact = [
+                source for source in hits.chunks
+                if len(title_key) >= 4
+                and title_key in (source.document_name + "\n" + source.content).casefold().replace(" ", "")
+            ]
+            matched = exact or [
                 source for source in hits.chunks
                 if source.similarity is None or source.similarity >= AUTO_CONTROLLED_MIN_SIMILARITY
             ]

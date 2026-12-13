@@ -597,6 +597,12 @@ async def verify_structure_preview(client: AsyncClient, native: NativeKnowledge)
         assert indexed.json()["chunks"] == trial.json(), indexed.text
         found = await client.post(f"{url}/retrieval-test", json={"query": "事件分析", "threshold": 1})
         assert "供应链" in found.json()["chunks"][0]["content"], found.text
+        overview = await client.post(f"{url}/retrieval-test", json={
+            "query": "2022 年 工 业 信 息 安 全都讲了什么", "threshold": 1,
+        })
+        hit = overview.json()["chunks"][0]
+        assert hit["document_id"] == stored.json()["id"]
+        assert all(term in hit["content"] for term in ("事件分析", "政策动向", "技术趋势", "产业发展", "供应链"))
         print(f"彩色 PDF 一致性通过，父块 {len(parents)}，子块 {len(trial.json())}")
 
 
@@ -686,6 +692,23 @@ async def verify_controlled_lifecycle(app: FastAPI, admin: AsyncClient, native: 
             assert await session.scalar(select(DocumentControlReceipt.acknowledged_at).where(
                 DocumentControlReceipt.issue_id == UUID(issue),
             ))
+        if sample := os.getenv("KNOWLEDGE_TEST_STRUCTURE_PDF"):
+            pdf = Path(sample)
+            uploaded = await upload_document(admin, base_id, pdf.name, await asyncio.to_thread(pdf.read_bytes))
+            assert await native.process_next()
+            flow = f"{prefix}/documents/{uploaded['id']}"
+            assert (await admin.post(f"{flow}/submit", json={"reviewer_id": str(approver.user_id)})).status_code == 204
+            assert (await reviewer.post(f"{flow}/decide", json={"decision": "approve"})).status_code == 204
+            assert (await admin.post(f"{flow}/release", json=recipients)).status_code == 204
+            conversation = (await reader.post("/api/conversations", json={"title": "概览验收"})).json()["id"]
+            run = await reader.post(f"/api/conversations/{conversation}/runs", json={
+                "content": "2022 年 工 业 信 息 安 全都讲了什么", "idempotency_key": "overview-reader",
+            })
+            assert run.status_code == 202, run.text
+            final = await settled(reader, run.json()["run"]["id"])
+            assert final["run"]["status"] == "completed", final
+            assert "供应链" in final["message"]["content"], final["message"]["content"]
+            assert "[1]" in final["message"]["content"]
 
 
 async def verify_office_preview(

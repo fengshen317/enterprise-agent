@@ -76,6 +76,37 @@ async def test_default_assistant_routes_only_relevant_controlled_hits(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("question", ["2022 年 工 业 信 息 安 全都讲了什么", "2022年工业信息安全都讲了什么？"])
+async def test_overview_without_document_marker(question: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """省略报告二字时仍查受控库，年份相同的低分无关材料不可入选。"""
+    from app.services.knowledge_native import query_terms
+
+    scope = ResourceScope(uuid4(), uuid4())
+    source = KnowledgeChunk(content="2022年工业信息安全态势报告", kb_id=uuid4(), document_id=uuid4(),
+                            document_name="colourful_background_1.pdf", similarity=0.5)
+    other = source.model_copy(update={"content": "2022年财务报表", "document_id": uuid4()})
+    retrieve = AsyncMock(return_value=KnowledgeSearchResult(chunks=[other, source]))
+    answer = AsyncMock(return_value=ControlledAnswer(answer="事件分析 [1]", sources=[], mode="generated"))
+    monkeypatch.setattr("app.services.chat_runtime.answer_controlled", answer)
+    runtime = object.__new__(ChatRuntime)
+    runtime.knowledge_service = SimpleNamespace(retrieve=retrieve)
+    runtime.settings = Settings(_env_file=None, environment="test", knowledge_enabled=True)
+    runtime.store = SimpleNamespace(run_scope=AsyncMock(return_value=scope))
+    runtime._record_controlled_answer = AsyncMock()  # type: ignore[method-assign]
+    result = await runtime._controlled_reply(uuid4(), question, {"mode": "all_readable"}, None)
+    assert result == "事件分析 [1]"
+    assert retrieve.await_args.kwargs["controlled"]
+    assert query_terms(retrieve.await_args.args[1].query) == ["2022年工业信息安全"]
+    assert answer.await_args.kwargs["sources"] == [source]
+    assert answer.await_args.args[2] == question
+    retrieve.reset_mock()
+    for text in ("刚才你都讲了什么", "你好", "2022 年都讲了什么"):
+        assert await runtime._controlled_reply(uuid4(), text, {"mode": "all_readable"}, None) is None
+    assert await runtime._controlled_reply(uuid4(), question, {"mode": "selected"}, None) is None
+    retrieve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("can_read", [True, False])
 async def test_controlled_history_rechecks_current_document(can_read: bool) -> None:
     """受控历史只在当前文件及索引运行仍可读时保留回答正文。
