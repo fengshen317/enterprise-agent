@@ -8,6 +8,7 @@ import pytest
 
 from app.cli.knowledge_preview_converter import convert
 from app.services import knowledge_previews as previews
+from app.services.knowledge_parsing import native_chunk_strategy
 
 
 @pytest.mark.asyncio
@@ -58,3 +59,12 @@ async def test_failed_conversion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     with pytest.raises(ValueError, match="转换失败"):
         await previews.convert_legacy_office(tmp_path, "说明书.doc", b"data")
     assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
+
+
+@pytest.mark.parametrize("suffix", ["doc", "xls", "ppt"])
+def test_legacy_chunk_strategy(suffix: str) -> None:
+    """分块明细显示转换方式，同时保留原件格式。"""
+    strategy = native_chunk_strategy("说明书." + suffix.upper(), parent_characters=1500)
+    assert strategy.format == suffix
+    assert suffix.upper() + "X" in strategy.description
+    assert ("父块" in strategy.description) == (suffix == "doc")

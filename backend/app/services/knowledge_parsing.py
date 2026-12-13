@@ -67,6 +67,9 @@ _chunk_characters: ContextVar[int] = ContextVar("knowledge_chunk_characters", de
 _overlap_characters: ContextVar[int] = ContextVar("knowledge_overlap_characters", default=_OVERLAP_CHARS)
 _CHUNK_RULES = {
     "pdf": "按原件物理页切分。扫描页和带图页面的补充 OCR 单独记录，保留原件页码。",
+    "doc": "从原件生成 DOCX 临时副本，按章节、段落和表格行切分。插图 OCR 单独成块，位置以副本为准。",
+    "xls": "从原件生成 XLSX 临时副本，按工作表和相邻有效行切分，保留副本中的工作表名称和行列范围。",
+    "ppt": "从原件生成 PPTX 临时副本，按幻灯片切分，保留副本中的幻灯片序号。",
     "docx": "按章节、正文段落和表格行切分。插图 OCR 单独成块，保留原件段落或表格行位置。",
     "xlsx": "按工作表切分，在同一工作表内合并相邻有效行，并保留工作表名称和实际行列范围。",
     "csv": "按实际行切分并合并相邻有效行，保留行列范围。",
@@ -210,7 +213,7 @@ def native_chunk_strategy(
     """从文件格式和解析器常量生成当前策略说明。"""
     suffix = PurePath(filename).suffix.removeprefix(".").lower()
     format_name = {"md": "markdown", "htm": "html"}.get(suffix, suffix or "unknown")
-    hierarchical = parent_characters is not None and format_name in {"pdf", "docx"}
+    hierarchical = parent_characters is not None and format_name in {"pdf", "doc", "docx"}
     description = _CHUNK_RULES.get(format_name, "当前原生解析器暂未为此格式定义分块规则。")
     if hierarchical:
         description += f" 按章节或版面组织父块，目标上限 {parent_characters} 字符。检索命中子块后补充父块上下文。"
