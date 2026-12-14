@@ -41,6 +41,7 @@ from app.services.model_discovery import (
     MediaView,
     ModelOption,
     image_generator,
+    parsing_defaults,
 )
 
 logger = logging.getLogger(__name__)
@@ -523,6 +524,7 @@ class ConfigService:
             defaults = {row.key.split(":")[1]: row.value for row in rows if row.value}
         if not admin:
             # 老媒体档案仅供管理端维护，只有明确选作企业默认后才开放给知识库。
+            defaults = parsing_defaults(defaults, options)
             allowed.update(defaults.values())
             options = [item for item in options if item.id in allowed]
         providers: dict[str, str] = {}

@@ -62,6 +62,15 @@ class ModelOption(BaseModel):
     credential_ref: str | None = None
 
 
+def parsing_defaults(defaults: dict[str, str], options: list[ModelOption]) -> dict[str, str]:
+    """仅继承当前可用且用途匹配的图文默认值，保留管理端原始配置以便修正。"""
+    eligible = {(role, item.id) for item in options for role in item.roles}
+    return {
+        role: identifier for role, identifier in defaults.items()
+        if role not in {"ocr", "vision", "multimodal"} or (role, identifier) in eligible
+    }
+
+
 class CapabilityOptions(BaseModel):
     """按用途列出可选档案与默认值。"""
 

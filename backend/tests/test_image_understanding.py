@@ -10,7 +10,15 @@ from pydantic import SecretStr
 
 from app.services.image_understanding import ImagePolicy, ImageRuntime, understand
 from app.services.knowledge_parsing import KnowledgeParsingError, _OcrCommands, _review_image
-from app.services.model_discovery import MediaDraft, _kind
+from app.services.model_discovery import MediaDraft, ModelOption, _kind, parsing_defaults
+
+
+def test_legacy_image_defaults() -> None:
+    """历史绘图档案和用途不匹配的旧引用不应阻塞可用多模态模型。"""
+    defaults = {"ocr": "old", "vision": "q", "multimodal": "q", "rerank": "r"}
+    options = [ModelOption(id="q", name="Qwen", roles=["multimodal"])]
+    assert parsing_defaults(defaults, options) == {"multimodal": "q", "rerank": "r"}
+    assert defaults["ocr"] == "old"
 
 
 def test_image_direction() -> None:
