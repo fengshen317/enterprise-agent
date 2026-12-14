@@ -121,7 +121,8 @@ export async function requestJpeg(path: string, signal: AbortSignal): Promise<{ 
   }
 }
 
-const FORM_TIMEOUT_MS = 60000
+const FORM_TIMEOUT_MS = 60_000
+const MAX_UPLOAD_MS = 10 * FORM_TIMEOUT_MS
 
 interface FormRequestOptions {
   headers?: Record<string, string>
@@ -143,7 +144,14 @@ function requestFormWithProgress(path: string, form: FormData, options: FormRequ
     request.timeout = FORM_TIMEOUT_MS
     Object.entries({ Accept: 'application/json', ...securityHeaders(), ...options.headers })
       .forEach(([name, value]) => request.setRequestHeader(name, value))
+    const started = performance.now()
+    let lastLoaded = 0
     request.upload.onprogress = event => {
+      // XHR 从发送时计时，慢链路仍在传输时应留出完整的等待窗口。
+      if (event.loaded > lastLoaded) {
+        lastLoaded = event.loaded
+        request.timeout = Math.min(MAX_UPLOAD_MS, Math.ceil(performance.now() - started) + FORM_TIMEOUT_MS)
+      }
       if (event.lengthComputable && event.total > 0) options.onProgress?.(event.loaded / event.total)
     }
     request.onload = () => {
@@ -157,7 +165,7 @@ function requestFormWithProgress(path: string, form: FormData, options: FormRequ
         headers: id ? { 'X-Request-ID': id } : {},
       }))
     }
-    request.ontimeout = () => reject(new ApiError('上传超时，请检查后端服务', HTTP_TIMEOUT_STATUS))
+    request.ontimeout = () => reject(new ApiError('上传超时，请刷新确认文件是否已入库后再重试', HTTP_TIMEOUT_STATUS))
     request.onerror = () => reject(new ApiError('无法连接服务，请稍后重试', 0))
     request.send(form)
   })

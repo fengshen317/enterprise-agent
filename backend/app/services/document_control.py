@@ -62,6 +62,15 @@ UNAVAILABLE_DOCUMENT_STATUSES = ("uploading", "deleting", "delete_failed")
 UNRELEASED_STATUSES = ("review", "returned", "approved")
 
 
+def _stored_settings(kb: KnowledgeBase) -> DocumentControlSettings | None:
+    """仅分离并发控制版本号，其他未知字段仍需严格校验。"""
+    if not kb.document_control_config:
+        return None
+    return DocumentControlSettings.model_validate({
+        key: value for key, value in kb.document_control_config.items() if key != "_version"
+    })
+
+
 def _approval_template_snapshot(
     configured: DocumentControlSettings | None,
     nodes: list[dict[str, Any]],
@@ -553,13 +562,7 @@ class DocumentControlService:
                 members=members,
                 reviewers=reviewers,
                 issues=list(issue_map.values()),
-                settings=(
-                    DocumentControlSettings.model_validate({
-                        key: value for key, value in kb.document_control_config.items() if key != "_version"
-                    })
-                    if kb.document_control_config
-                    else None
-                ),
+                settings=_stored_settings(kb),
                 settings_version=int((kb.document_control_config or {}).get("_version", 0)),
             )
 
@@ -1085,11 +1088,7 @@ class DocumentControlService:
             if doc.status != "failed" and (doc.status != "ready" or doc.active_run_id is None):
                 raise ApplicationError("DOCUMENT_VERSION_NOT_READY", "原件尚未保存，暂不能送审", 409)
 
-            configured = (
-                DocumentControlSettings.model_validate(kb.document_control_config)
-                if kb.document_control_config
-                else None
-            )
+            configured = _stored_settings(kb)
             if configured is not None and configured.publish_mode == "direct":
                 nodes: list[dict[str, Any]] = []
                 reviewer_ids: set[UUID] = set()
@@ -1539,11 +1538,7 @@ class DocumentControlService:
             if scheduled_at is not None:
                 if scheduled_at.tzinfo is None or scheduled_at.utcoffset() is None:
                     raise ApplicationError("DOCUMENT_CONTROL_SCHEDULE_TIME_INVALID", "预约生效时间必须包含时区", 422)
-                configured = (
-                    DocumentControlSettings.model_validate(kb.document_control_config)
-                    if kb.document_control_config
-                    else None
-                )
+                configured = _stored_settings(kb)
                 if settings and not settings.allow_scheduled_release:
                     raise ApplicationError("DOCUMENT_CONTROL_SCHEDULING_DISABLED", "此流程不允许预约生效", 422)
                 if configured and not configured.allow_scheduled_release:

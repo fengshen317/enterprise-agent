@@ -1,5 +1,31 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { requestJson, setSecurityContext } from './client'
+import { requestForm, requestJson, setSecurityContext } from './client'
+
+it('文控上传只在字节增加时续期，总时限十分钟且超时不重发', async () => {
+  vi.useFakeTimers()
+  const xhr = {
+    open: vi.fn(), setRequestHeader: vi.fn(), send: vi.fn(), timeout: 0,
+    upload: { onprogress: vi.fn<(event: { loaded: number }) => void>() }, ontimeout: () => {},
+  }
+  vi.stubGlobal('XMLHttpRequest', class { constructor() { return xhr } })
+  const result = expect(requestForm('/documents', new FormData(), { onProgress: vi.fn() }))
+    .rejects.toMatchObject({ isTimeout: true })
+  expect(xhr.timeout).toBe(60_000)
+  vi.advanceTimersByTime(45_000)
+  xhr.upload.onprogress({ loaded: 1 })
+  expect(xhr.timeout).toBe(105_000)
+  vi.advanceTimersByTime(10_000)
+  xhr.upload.onprogress({ loaded: 1 })
+  expect(xhr.timeout).toBe(105_000)
+  for (let loaded = 2; loaded <= 12; loaded++) {
+    vi.advanceTimersByTime(45_000)
+    xhr.upload.onprogress({ loaded })
+  }
+  expect(xhr.timeout).toBe(600_000)
+  xhr.ontimeout()
+  await result
+  expect(xhr.send).toHaveBeenCalledTimes(1)
+})
 
 function stalled() {
   return (_url: string, init: RequestInit) => new Promise<Response>((_, reject) => {

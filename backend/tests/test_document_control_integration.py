@@ -49,6 +49,28 @@ async def prepare_revisions(
         return slug, kb_id, doc_ids
 
 
+async def test_direct_submit_without_reviewer(
+    knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow],
+) -> None:
+    """直接发布没有审批人，也必须能冻结原件并进入待发布。"""
+    app, admin, _ = knowledge_app
+    _, kb_id, documents = await prepare_revisions(app, app.state.test_scope)
+    async with app.state.database.session_factory.begin() as session:
+        await session.execute(
+            update(KnowledgeBase).where(KnowledgeBase.id == kb_id).values(
+                document_control_config={"publish_mode": "direct", "_version": 1}
+            )
+        )
+    response = await admin.post(f"{API}/documents/{documents[0]}/submit", json={"reviewer_id": None})
+    assert response.status_code == 204, response.text
+    flow = await admin.get(f"{API}/libraries/{kb_id}/workflow")
+    assert flow.status_code == 200, flow.text
+    assert flow.json()["settings_version"] == 1
+    assert any(item["status"] == "approved" for item in flow.json()["revisions"])
+    released = await admin.post(f"{API}/documents/{documents[0]}/release", json={"recipient_ids": []})
+    assert released.status_code == 204, released.text
+
+
 async def test_reviewer_progress_without_candidates(
     knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow],
 ) -> None:
