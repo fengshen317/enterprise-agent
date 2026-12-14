@@ -24,7 +24,7 @@ from app.schemas.knowledge_embeddings import EmbeddingProfileDraft
 from app.schemas.model_profiles import ModelProfileDraft
 from app.services.config_service import ConfigService
 from app.services.embedding_profiles import PROBE_TEXT, EmbeddingProfiles
-from app.services.model_discovery import MediaDraft
+from app.services.model_discovery import CapabilityChange, MediaDraft
 
 
 @pytest.fixture
@@ -308,12 +308,18 @@ async def test_reuse_embedding_key_for_catalog_and_ocr(
 
     async def catalog(url: str, key: str) -> dict[str, dict[str, object]]:
         """确保凭据只交给原服务。"""
-        assert url == original.url + "/models" and key in {"test-only", "replacement-key"}
+        assert url == original.url + "/models" and key in {"test-only", "replacement-key-test"}
         return {"demo-OCR": {}, "demo-VL": {}, "demo-embedding": {}}
 
     monkeypatch.setattr("app.services.model_discovery.read_catalog", catalog)
     params = {"credential_ref": "embedding:" + original.id}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        preview = "/api/admin/provider-key/preview"
+        masked = await client.post(preview, params=params, json={"url": original.url})
+        assert masked.json() == {"masked": "••••••••"}
+        assert masked.headers["cache-control"] == "no-store"
+        with pytest.raises(ApplicationError):
+            await client.post(preview, params=params, json={"url": "https://other.test/v1"})
         found = await client.post("/api/admin/model-catalog", params=params, json={"url": original.url})
         assert found.status_code == 200 and "test-only" not in found.text
         assert {item["kind"] for item in found.json()} == {"OCR", "视觉", "向量"}
@@ -337,16 +343,59 @@ async def test_reuse_embedding_key_for_catalog_and_ocr(
         other = ConfigService(embedding_factory, embedding_settings.model_copy(deep=True))
         await other.load()
         rotated = await client.put(
-            "/api/admin/provider-key", json={"url": original.url, "api_key": "replacement-key"},
+            "/api/admin/provider-key", json={"url": original.url, "api_key": "replacement-key-test"},
         )
+        masked = await client.post(preview, params=params, json={"url": original.url})
+        assert masked.json() == {"masked": "repl••••••••test"}
         assert rotated.status_code == 200 and rotated.json()["updated"] == 3
-        assert "replacement-key" not in rotated.text
-        assert (await other.settings_for_user(user)).llm_api_key.get_secret_value() == "replacement-key"
+        assert "replacement-key-test" not in rotated.text
+        assert (await other.settings_for_user(user)).llm_api_key.get_secret_value() == "replacement-key-test"
         assert (await config.settings_for_user(user, model=personal.id)).llm_api_key.get_secret_value() == "test-only"
         with pytest.raises(ApplicationError):
             await config.add_model_profile(llm, user)
         with pytest.raises(ApplicationError):
             await client.put("/api/admin/provider-key", json={"url": original.url, "api_key": ""})
-        assert (await profiles.active()).api_key.get_secret_value() == "replacement-key"
-        assert (await config.image_connection(choice["id"], "ocr")).api_key.get_secret_value() == "replacement-key"
+        assert (await profiles.active()).api_key.get_secret_value() == "replacement-key-test"
+        assert (await config.image_connection(choice["id"], "ocr")).api_key.get_secret_value() == "replacement-key-test"
         assert (await profiles.view()).active == original
+
+
+async def test_worker_image_grants(
+    embedding_factory: async_sessionmaker[AsyncSession], embedding_settings: Settings, tmp_path: Path,
+) -> None:
+    """升级后独立进程只能使用已开放的图像连接，换钥与撤销同时生效。"""
+    user = uuid4()
+    embedding_settings.integration_config_key_file = tmp_path / "api.key"
+    cipher_for(embedding_settings.integration_config_key_file, create=True)
+    api = ConfigService(embedding_factory, embedding_settings)
+    media = MediaDraft(url="https://vision.test/v1", model="demo", kind="OCR", api_key=SecretStr("old-secret"))
+    await api.save_media(media, user)
+    identifier = (await api.capabilities(admin=True)).options[0].id
+    await api.change_capability(CapabilityChange(role="ocr", profile=identifier), user)
+    embedding_settings.knowledge_native_enabled = True
+    worker_settings = embedding_settings.model_copy(update={"integration_config_key_file": tmp_path / "absent"})
+    worker = ConfigService(embedding_factory, worker_settings)
+    await api.load()
+    assert (await worker.image_connection(identifier, "ocr")).api_key.get_secret_value() == "old-secret"
+    with pytest.raises(ApplicationError):
+        await worker.image_connection(identifier, "vision")
+    await api.save_media(media.model_copy(update={"api_key": SecretStr("new-secret")}), user)
+    assert (await worker.image_connection(identifier, "ocr")).api_key.get_secret_value() == "new-secret"
+    await api.change_capability(CapabilityChange(role="ocr", profile=None), user)
+    with pytest.raises(ApplicationError):
+        await worker.image_connection(identifier, "ocr")
+    assert not worker_settings.integration_config_key_file.exists()
+
+    profile = await api.add_model_profile(ModelProfileDraft(
+        name="shared", provider="openai_compatible", base_url=media.url, model_id="chat",
+        vision_model_id="vision", api_key=SecretStr("new-secret"),
+    ), user)
+    await api.set_model_availability(profile.id, True, user)
+    assert (await worker.image_connection(profile.id.hex, "vision")).model == "vision"
+    await api.rotate_provider_key(
+        EmbeddingProfiles(embedding_factory, embedding_settings), media.url, SecretStr("rotated"), user, create=False,
+    )
+    assert (await worker.image_connection(profile.id.hex, "multimodal")).api_key.get_secret_value() == "rotated"
+    await api.set_model_availability(profile.id, False, user)
+    with pytest.raises(ApplicationError):
+        await worker.image_connection(profile.id.hex, "vision")

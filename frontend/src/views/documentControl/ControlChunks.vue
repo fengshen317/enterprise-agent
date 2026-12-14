@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { ApiError } from '../../api/client'
 import { listDocumentChunks, type KnowledgeChunkItem, type KnowledgeChunkPage } from '../../api/knowledge'
 import { knowledgeLocation } from '../../utils/knowledgeLocation'
@@ -41,7 +41,30 @@ const rows = computed(() => {
   }) ?? []
 })
 
-async function load(offset = 0, indexRunId?: string, structure = false): Promise<void> {
+const visibleOffset = ref(0)
+const PREFETCH_DISTANCE = 160
+
+function onScroll(): void {
+  const el = list.value
+  const current = page.value
+  if (!el || !el.clientHeight || !current || tree.value) return
+  const bottom = el.scrollHeight - el.scrollTop - el.clientHeight
+  const start = (el.firstElementChild as HTMLElement | null)?.offsetTop ?? 0
+  let offset = current.offset
+  for (let i = current.limit; i < current.chunks.length; i += current.limit) {
+    const row = el.children[i] as HTMLElement | undefined
+    if (!row) break
+    if (bottom > 1 && row.offsetTop - start > el.scrollTop + el.clientHeight / 3) break
+    offset = current.offset + i
+  }
+  visibleOffset.value = offset
+  const next = current.offset + current.chunks.length
+  if (!loading.value && !error.value && bottom <= PREFETCH_DISTANCE && next < current.total) {
+    void load(next, current.index_run_id ?? undefined, false, true)
+  }
+}
+
+async function load(offset = 0, indexRunId?: string, structure = false, append = false): Promise<void> {
   if (loading.value) return
   loading.value = true
   tree.value = undefined
@@ -49,6 +72,15 @@ async function load(offset = 0, indexRunId?: string, structure = false): Promise
   batchChanged.value = false
   try {
     const result = await listDocumentChunks(props.documentId, offset, PAGE_SIZE, indexRunId)
+    if (append && page.value) {
+      const current = page.value
+      if (result.index_run_id !== current.index_run_id || current.total !== result.total) {
+        throw new ApiError('分块索引批次已变化', HTTP_CONFLICT)
+      }
+      if (result.offset !== offset || !result.chunks.length) throw new Error('分块读取不完整，请重试。')
+      if (alive) current.chunks.push(...result.chunks)
+      return
+    }
     if (structure && result.index_run_id) {
       // 同一章节可能跨分页，按批次读取，避免拼入另一版内容。
       const items = [...result.chunks]
@@ -66,11 +98,12 @@ async function load(offset = 0, indexRunId?: string, structure = false): Promise
       if (list.value) list.value.scrollTop = 0
       // 分页或刷新后不保留旧批次的选中块，避免原文继续显示过时的位置。
       emit('clear')
+      visibleOffset.value = result.offset
       page.value = result
     }
   } catch (value) {
     if (!alive) return
-    if (indexRunId && value instanceof ApiError && value.status === HTTP_CONFLICT) {
+    if ((append || indexRunId) && value instanceof ApiError && value.status === HTTP_CONFLICT) {
       page.value = undefined
       emit('clear')
       batchChanged.value = true
@@ -83,14 +116,30 @@ async function load(offset = 0, indexRunId?: string, structure = false): Promise
       error.value = value instanceof Error ? value.message : '无法读取分块明细，请重试。'
     }
   } finally {
-    if (alive) loading.value = false
+    if (alive) {
+      loading.value = false
+      await nextTick()
+      if (alive && !error.value) onScroll()
+    }
   }
 }
 
-function turnPage(direction: -1 | 1): void {
+async function turnPage(direction: -1 | 1): Promise<void> {
   const current = page.value
   if (!current) return
-  const offset = current.offset + direction * current.limit
+  const offset = visibleOffset.value + direction * current.limit
+  // 按钮翻到尚未加载的相邻页也采用追加，保留向上回滚的路径。
+  if (offset === current.offset + current.chunks.length && direction === 1 && offset < current.total) {
+    await load(offset, current.index_run_id ?? undefined, false, true)
+    if (!alive || error.value || page.value !== current) return
+  }
+  const el = list.value
+  const target = el?.children[offset - current.offset] as HTMLElement | undefined
+  if (el && target) {
+    el.scrollTop = target.offsetTop - (el.firstElementChild as HTMLElement).offsetTop
+    visibleOffset.value = offset
+    return
+  }
   if (offset >= 0 && offset < current.total) {
     // 返回第一页也沿用同一批分块，避免重新解析完成时混读两个索引批次。
     void load(offset, current.index_run_id ?? undefined)
@@ -172,7 +221,7 @@ onBeforeUnmount(() => { alive = false })
       {{ error }}
     </p>
     <p
-      v-else-if="loading"
+      v-else-if="loading && !rows.length"
       class="document-control__muted"
       role="status"
     >
@@ -190,6 +239,7 @@ onBeforeUnmount(() => { alive = false })
       class="control-chunks__list"
       aria-label="分块列表"
       tabindex="0"
+      @scroll.passive="onScroll"
     >
       <li
         v-for="row in rows"
@@ -229,7 +279,7 @@ onBeforeUnmount(() => { alive = false })
     >
       <button
         type="button"
-        :disabled="loading || page.offset === 0"
+        :disabled="loading || visibleOffset === 0"
         @click="turnPage(-1)"
       >
         上一页
@@ -237,10 +287,10 @@ onBeforeUnmount(() => { alive = false })
       <span
         class="document-control__muted"
         aria-live="polite"
-      >第 {{ Math.floor(page.offset / page.limit) + 1 }} / {{ Math.ceil(page.total / page.limit) }} 页</span>
+      >{{ loading ? '加载中… ' : '' }}第 {{ Math.floor(visibleOffset / page.limit) + 1 }} / {{ Math.ceil(page.total / page.limit) }} 页</span>
       <button
         type="button"
-        :disabled="loading || page.offset + page.limit >= page.total"
+        :disabled="loading || visibleOffset + page.limit >= page.total"
         @click="turnPage(1)"
       >
         下一页
@@ -286,6 +336,7 @@ onBeforeUnmount(() => { alive = false })
     margin: 0;
     padding: 0 12px;
     overflow-y: auto;
+    overscroll-behavior: contain;
     list-style: none;
     border: 1px solid $line;
     border-radius: 6px;

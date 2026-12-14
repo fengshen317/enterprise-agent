@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, nextTick } from 'vue'
-import { getCapabilities, setCapability, readModels, measureVector, saveMedia, type CatalogItem } from '../api/modelDiscovery'
+import { getCapabilities, setCapability, measureVector, saveMedia, type CatalogItem } from '../api/modelDiscovery'
 import { activatePersonalModel, followSharedModel, listPersonalModels, personalProviders } from '../api/personalModels'
 import { addModelProfile, activateModelProfile, listModelProfiles, listModelProviders } from '../api/config'
 import { getKnowledgeVisualSettings, getNativeEmbeddingSettings, saveKnowledgeVisualSettings, saveNativeEmbeddingSettings } from '../api/knowledgeModel'
@@ -133,25 +133,8 @@ const providers = computed(() => {
     .filter(p => (!mode.value || (mode.value === 'saved') === !!p.models.length)
       && [p.name, p.address, ...p.models].some(s => s.toLowerCase().includes(q)))
 })
-const directory = ref<Record<string, CatalogItem[]>>({})
-const pending = ref(new Set<string>())
-const unavailable = ref(new Set<string>())
-const kinds: Partial<Record<Role, string[]>> = {
-  enterprise: ['语言'], embedding: ['向量'], vision: ['视觉','多模态'], multimodal: ['多模态','视觉'],
-  ocr: ['OCR','视觉','多模态'], asr: ['语音识别'], tts: ['语音合成'], video: ['视频'],
-}
 function connection(address: string) {
   return registered.value[address] || roles.flatMap(r => choices.value[r.id] ?? []).find(i => i.source && norm(i.address) === address)?.source
-}
-async function discoverFor(address: string) {
-  const source = connection(address)
-  if (!source || directory.value[address] || pending.value.has(address)) return
-  pending.value.add(address)
-  unavailable.value.delete(address)
-  try {
-    directory.value[address] = await readModels(address, '', false, source)
-  } catch { unavailable.value.add(address) }
-  finally { pending.value.delete(address) }
 }
 async function applyNew(role: Role, address: string, item: CatalogItem) {
   const source = connection(address)
@@ -188,34 +171,17 @@ function stageProviderModel(item: CatalogItem, kind: string) {
     apply: () => applyNew(role, address, {...item,kind})})
   provider.value = null
 }
-function candidates(role: Role) {
-  const existing = choices.value[role] ?? []
-  if (!kinds[role]) return existing
-  const discovered: Choice[] = []
-  for (const address of reusable.value) {
-    for (const item of directory.value[address] ?? []) {
-      if (!kinds[role]?.includes(item.kind) || existing.some(i => norm(i.address) === address && i.model === item.id)) continue
-      discovered.push({address, model:item.id, active:false, discovered:true,
-        note: item.dimensions ? item.dimensions + ' 维' : item.kind + (item.inferred ? ' · 推测' : ''),
-        apply: () => applyNew(role, address, item)})
-    }
-  }
-  return [...existing, ...discovered]
-}
 async function addedConnection(address: string) {
   provider.value = address
-  directory.value = {}
   await refresh()
   discovery.value?.connect(address)
 }
 function refreshSources() {
-  directory.value = {}
-  unavailable.value.clear()
   void refresh()
 }
 const groups = computed(() => {
   const grouped = new Map<string, Choice[]>()
-  if (opened.value) for (const item of candidates(opened.value)) {
+  if (opened.value) for (const item of choices.value[opened.value] ?? []) {
     const name = item.address ? label(item.address) : '系统默认'
     if ([name, item.model, item.note, item.version].join(' ').toLowerCase().includes(filter.value.trim().toLowerCase())) {
       grouped.set(name, [...(grouped.get(name) ?? []), item])
@@ -319,7 +285,6 @@ void refresh().then(() => {
 async function toggle(role: Role) {
   opened.value = opened.value === role ? undefined : role
   filter.value = ''
-  if (opened.value && kinds[role]) for (const address of reusable.value) void discoverFor(address)
   await nextTick()
   search.value?.focus()
   search.value?.closest('.popover')?.scrollIntoView?.({ block: 'nearest' })
@@ -510,6 +475,7 @@ async function save() {
         v-show="provider !== null"
         ref="discovery"
         :sources="sources"
+        :linked="linked.filter(row => row.role.id !== 'personal').map(row => row.item.model)"
         @connected="addedConnection"
         @assign="stageProviderModel"
         @saved="refreshSources"
@@ -641,13 +607,7 @@ async function save() {
                   </button>
                 </div>
               </details>
-              <p v-if="pending.size && kinds[role.id]">
-                正在读取服务商目录…
-              </p>
-              <p v-if="unavailable.size && kinds[role.id]">
-                部分目录读取失败，已保存的模型仍可选。可从服务商页面检查密钥。
-              </p>
-              <p v-if="!groups.length && !pending.size">
+              <p v-if="!groups.length">
                 {{ filter ? '没有匹配的模型' : '尚未添加该用途的模型，可从左侧接入服务。' }}
               </p>
               <template v-if="!groups.length && !filter && admin && role.id !== 'personal' && role.id !== 'visual'">

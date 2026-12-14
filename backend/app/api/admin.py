@@ -242,6 +242,18 @@ async def inspect_catalog(
     return await discover(body)
 
 
+@router.post("/provider-key/preview")
+async def preview_provider_key(
+    body: CatalogConnection, request: Request, response: Response, identity: SystemAdminDependency,
+    credential_ref: str,
+) -> dict[str, str]:
+    """仅允许管理员核对同址凭据，短密钥不显示任何字符。"""
+    response.headers["Cache-Control"] = "no-store"
+    secret = (await provider_key(request, credential_ref, body.url, body.api_key)).get_secret_value()
+    mask = "••••••••"
+    return {"masked": f"{secret[:4]}{mask}{secret[-4:]}" if len(secret) >= 16 else mask}
+
+
 @router.put("/provider-key")
 async def rotate_provider_key(
     body: CatalogConnection, request: Request, response: Response, identity: SystemAdminDependency,

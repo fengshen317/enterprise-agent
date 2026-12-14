@@ -71,6 +71,8 @@ SEARCH_KEYS = frozenset({"tavily_api_key", "web_search_timeout_seconds", "web_se
 PROFILE_PREFIX = "llm-profile:"
 PROVIDER_PREFIX = "provider-key:"
 MEDIA_PREFIX = "media-model:"
+IMAGE_GRANT_PREFIX = "worker-image:"
+IMAGE_DEFAULTS = ("task-default:ocr", "task-default:vision", "task-default:multimodal")
 ENTERPRISE_POOL_PREFIX = "llm-pool:"
 ACTIVE_PROFILE_KEY = "llm-active-profile"
 PERSONAL_PROFILE_PREFIX = "personal-model:"
@@ -210,6 +212,8 @@ class ConfigService:
                     values.pop(key)
                     logger.warning("config_legacy_value_invalid", extra={"key": key})
             candidate = self._validate(values, enforce_profile=False)
+            if self._settings.knowledge_native_enabled:
+                await self._sync_image_grants(session)
         self._apply(candidate, values)
         self._loaded = True
         logger.info("config_loaded", extra={"count": len(values)})
@@ -244,8 +248,7 @@ class ConfigService:
             await self._ensure_loaded()
             return self._validate(values, enforce_profile=group == "llm")
 
-    @staticmethod
-    async def _write(session: AsyncSession, values: dict[str, str], user_id: UUID) -> None:
+    async def _write(self, session: AsyncSession, values: dict[str, str], user_id: UUID) -> None:
         """把配置值及对应的模型标识一起写入同一事务。"""
         updated_at = datetime.now(UTC)
         statement = insert(IntegrationConfig).values([
@@ -260,6 +263,79 @@ class ConfigService:
                 "updated_at": statement.excluded.updated_at,
             },
         ))
+
+        if self._settings.knowledge_native_enabled and any(
+            key.startswith((MEDIA_PREFIX, PROFILE_PREFIX, ENTERPRISE_POOL_PREFIX)) or key in IMAGE_DEFAULTS
+            for key in values
+        ):
+            await self._sync_image_grants(session)
+
+    async def _image_cipher(self, *, create: bool) -> Fernet:
+        """只由 API 在共享卷创建独立密钥，解析进程不接触主密钥。"""
+        path = self._settings.knowledge_embedding_config_key_file.with_name("worker-image.key")
+        try:
+            return await asyncio.to_thread(cipher_for, path, create=create)
+        except (ValueError, OSError) as exc:
+            raise ApplicationError("IMAGE_KEY_UNAVAILABLE", "无法读取图像解析密钥，请检查知识库配置卷", 503) from exc
+
+    async def _sync_image_grants(self, session: AsyncSession) -> None:
+        """升级启动及配置变更时只同步允许解析的连接，与授权变更同事务提交。"""
+        # 多个 API 实例的授权快照需串行刷新，避免旧事务清除其他实例新授予的连接。
+        if session.get_bind().dialect.name == "postgresql":
+            await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(IMAGE_GRANT_PREFIX))))
+        defaults = set(await session.scalars(select(IntegrationConfig.value).where(
+            IntegrationConfig.key.in_(IMAGE_DEFAULTS), IntegrationConfig.value != "",
+        )))
+        # 轮换使用批量 upsert，当前会话的身份映射可能仍缓存旧密文。
+        rows = list(await session.scalars(self._open_enterprise_profiles().execution_options(populate_existing=True)))
+        if defaults:
+            rows.extend(await session.scalars(select(IntegrationConfig).where(
+                IntegrationConfig.key.in_([MEDIA_PREFIX + uid for uid in defaults]),
+            ).execution_options(populate_existing=True)))
+        grants: dict[str, str] = {}
+        if rows:
+            master = await self._cipher(create=False)
+            worker = await self._image_cipher(create=True)
+            for row in rows:
+                if row.key.startswith(PROFILE_PREFIX):
+                    draft = self._decode_profile(row, master)
+                    if not draft.vision_model_id or not draft.base_url:
+                        continue
+                    media = MediaDraft(url=draft.base_url, model=draft.vision_model_id,
+                                       kind="多模态", api_key=draft.api_key)
+                else:
+                    raw = master.decrypt(row.value.removeprefix(ENCRYPTED_PREFIX).encode())
+                    media = MediaDraft.model_validate_json(raw)
+                    if media.kind not in ("OCR", "视觉", "多模态"):
+                        continue
+                # 绑定原档案密文，旧版本回滚或并发更新后不得误用过期凭据。
+                digest = hashlib.sha256(row.value.encode()).hexdigest()
+                payload = {**media.model_dump(), "api_key": media.api_key.get_secret_value()}
+                grants[IMAGE_GRANT_PREFIX + digest[:48]] = worker.encrypt(
+                    json.dumps([row.key, digest, payload]).encode()
+                ).decode()
+        await session.execute(delete(IntegrationConfig).where(
+            IntegrationConfig.key.startswith(IMAGE_GRANT_PREFIX), IntegrationConfig.key.not_in(list(grants)),
+        ))
+        if grants:
+            statement = insert(IntegrationConfig).values([{"key": k, "value": v} for k, v in grants.items()])
+            await session.execute(statement.on_conflict_do_update(
+                index_elements=[IntegrationConfig.key], set_={"value": statement.excluded.value},
+            ))
+
+    async def _worker_image(self, session: AsyncSession, row: IntegrationConfig) -> MediaDraft:
+        """校验授权副本与当前企业档案匹配，缺失时拒绝使用旧凭据。"""
+        digest = hashlib.sha256(row.value.encode()).hexdigest()
+        grant = await session.get(IntegrationConfig, IMAGE_GRANT_PREFIX + digest[:48])
+        if grant:
+            cipher = await self._image_cipher(create=False)
+            try:
+                key, version, payload = json.loads(cipher.decrypt(grant.value.encode()))
+                if key == row.key and version == digest:
+                    return MediaDraft.model_validate(payload)
+            except (InvalidToken, ValueError, TypeError) as exc:
+                raise ApplicationError("IMAGE_GRANT_INVALID", "图像解析授权无法解密，请检查知识库配置卷", 503) from exc
+        raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "图像解析授权不可用，请核对企业模型配置", 409)
 
     async def _stored_config(self, values: dict[str, str]) -> dict[str, str]:
         """加密当前配置中的非空凭据，供保存和模型切换复用。"""
@@ -474,9 +550,12 @@ class ConfigService:
         async with self._factory() as session:
             row = await session.get(IntegrationConfig, MEDIA_PREFIX + uid.hex)
             if row is not None:
-                cipher = await self._cipher(create=False)
-                payload = cipher.decrypt(row.value.removeprefix(ENCRYPTED_PREFIX).encode())
-                media = MediaDraft.model_validate_json(payload)
+                if self._settings.knowledge_native_enabled:
+                    media = await self._worker_image(session, row)
+                else:
+                    cipher = await self._cipher(create=False)
+                    payload = cipher.decrypt(row.value.removeprefix(ENCRYPTED_PREFIX).encode())
+                    media = MediaDraft.model_validate_json(payload)
                 allowed = await session.get(IntegrationConfig, "task-default:" + role)
                 if allowed and allowed.value == identifier and (
                     (media.kind == "多模态" and role in ("vision", "multimodal"))
@@ -486,9 +565,11 @@ class ConfigService:
             else:
                 row = await session.scalar(self._open_enterprise_profiles().where(
                     IntegrationConfig.key == PROFILE_PREFIX + str(uid)))
-                if row:
+                if row and role in ("vision", "multimodal"):
+                    if self._settings.knowledge_native_enabled:
+                        return await self._worker_image(session, row)
                     draft = self._decode_profile(row, await self._cipher(create=False))
-                    if role in ("vision", "multimodal") and draft.vision_model_id and draft.base_url:
+                    if draft.vision_model_id and draft.base_url:
                         return MediaDraft(url=draft.base_url, model=draft.vision_model_id,
                                           kind="多模态", api_key=draft.api_key)
         raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "图片模型已不可用，请检查企业授权", 409)

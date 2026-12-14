@@ -33,6 +33,34 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
+it('连续阅读时页码双向更新，跳页复用已打开的 PDF', async () => {
+  const reader = document.createElement('div')
+  reader.className = 'document-preview__reader'
+  document.body.append(reader)
+  const view = mount(PdfSourcePreview, { attachTo: reader, props: { url: '/sample.pdf', page: 1 } })
+  try {
+    await flushPromises()
+    const pages = view.findAll('[data-pdf-page]')
+    expect(pages).toHaveLength(2)
+    Object.defineProperty(pages[1]!.element, 'offsetTop', { value: 800 })
+    reader.scrollTop = 850
+    reader.dispatchEvent(new Event('scroll'))
+    expect(view.emitted('visiblePage')?.at(-1)).toEqual([2])
+    await view.setProps({ page: 2 })
+    expect(reader.scrollTop).toBe(850)
+    reader.scrollTop = 0
+    reader.dispatchEvent(new Event('scroll'))
+    expect(view.emitted('visiblePage')?.at(-1)).toEqual([1])
+    await view.setProps({ page: 1 })
+    await view.setProps({ page: 2 })
+    expect(reader.scrollTop).toBe(800)
+    expect(pdf.getDocument).toHaveBeenCalledTimes(1)
+  } finally {
+    view.unmount()
+    reader.remove()
+  }
+})
+
 it('优先用分块来源区域高亮 PDF，缺少坐标时匹配原文文字', async () => {
   const reader = document.createElement('div')
   document.body.append(reader)

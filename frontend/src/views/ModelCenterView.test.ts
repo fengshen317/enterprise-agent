@@ -24,7 +24,7 @@ vi.mock('../api/knowledgeModel', () => ({
   getNativeEmbeddingSettings: async () => ({ active: { model: 'bge', dimensions: 512, url: 'https://gateway.test/v1', source: 'saved', id: 'saved', has_key: true } }),
   getKnowledgeVisualSettings: async () => ({ profile: null }),
 }))
-vi.mock('../api/modelDiscovery', () => ({ readModels: vi.fn().mockResolvedValue([{ id: 'text-ocr', kind: 'OCR' }]),
+vi.mock('../api/modelDiscovery', () => ({ keyPreview: vi.fn().mockResolvedValue('••••••••'), readModels: vi.fn().mockResolvedValue([{ id: 'text-ocr', kind: 'OCR' }]),
   getCapabilities: async () => ({ defaults: { vision: "v" }, options: [{ id: "v", name: "test-vl", roles: ["vision","multimodal"] }] }) }))
 
 it('概览展示默认模型、维度和缺失配置，可直达视觉设置并保留接入草稿', async () => {
@@ -119,11 +119,7 @@ it('文档识别可直接从已接入的向量服务发现模型', async () => {
   await flushPromises()
   await view.get('[data-picker=ocr]').trigger('click')
   await flushPromises()
-  expect(view.get('.popover').text()).toContain('text-ocr')
-  await view.get('[data-choice]').trigger('click')
-  expect(view.get('[data-picker=ocr]').text()).toContain('text-ocr')
-  await view.get('[aria-label="撤销文档识别"]').trigger('click')
-  expect(view.get('[data-picker=ocr]').text()).toContain('未配置')
+  expect(view.get('.popover').text()).not.toContain('text-ocr')
   await view.findAll('[data-provider]').find(b => b.text().includes('gateway.test'))!.trigger('click')
   await flushPromises()
   expect(view.get('.discovery__connection').text()).toContain('复用 · 向量模型 · bge')

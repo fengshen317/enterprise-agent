@@ -28,6 +28,13 @@ export function credentialQuery(ref?: string) {
   return ref ? '?credential_ref=' + encodeURIComponent(ref) : ''
 }
 
+export async function keyPreview(url: string, source: string): Promise<string> {
+  const result = await requestJson('/api/admin/provider-key/preview' + credentialQuery(source), {
+    method: 'POST', body: JSON.stringify({ url }),
+  }) as { masked: string }
+  return result.masked
+}
+
 export async function readModels(url: string, apiKey: string, personal = false, source?: string): Promise<CatalogItem[]> {
   return await requestJson(personal ? '/api/me/models/catalog' : '/api/admin/model-catalog' + credentialQuery(source), {
     method: 'POST', body: JSON.stringify({ url, api_key: apiKey }),

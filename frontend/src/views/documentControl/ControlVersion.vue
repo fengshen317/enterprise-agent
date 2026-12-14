@@ -974,7 +974,7 @@ onBeforeUnmount(() => { alive = false })
               :document="selected"
               :initial-page="selected.id === documentId ? initialPage : undefined"
               :selected-chunk="selectedChunk"
-              :interactive-pdf="showChunks"
+              interactive-pdf
               embedded
             />
             <ControlChunks

@@ -5,6 +5,7 @@ import { measureVector, readModels, rotateProviderKey, saveMedia } from '../api/
 
 vi.mock('../api/modelDiscovery', async importOriginal => ({
   ...await importOriginal<typeof import('../api/modelDiscovery')>(),
+  keyPreview: vi.fn().mockResolvedValue('abcd••••••••1234'),
   rotateProviderKey: vi.fn(), saveMedia: vi.fn(), mediaModels: vi.fn().mockResolvedValue([]), readModels: vi.fn(), measureVector: vi.fn(),
 }))
 
@@ -23,14 +24,14 @@ it('按选择实测未知维度，换地址后清空密钥和旧目录', async (
   await flushPromises()
   expect(readModels).toHaveBeenCalledWith('https://example.test/v1', 'temporary')
   expect(measureVector).not.toHaveBeenCalled()
-  const models = view.get('[aria-label="选择模型"]')
   for (const [name, size] of [['first', '512'], ['second', '768']]) {
-    await models.setValue(name)
+    await view.get(`[aria-label="${name}"]`).setValue(true)
     await flushPromises()
     expect(view.get<HTMLInputElement>('input[readonly]').element.value).toBe(size)
+    expect(view.text()).toContain('最大输入 4096')
+    await view.get(`[aria-label="${name}"]`).setValue(false)
   }
   expect(measureVector).toHaveBeenCalledTimes(2)
-  expect(view.text()).toContain('最大输入 4096')
   await address.setValue('https://new.test/v1')
   expect(view.get<HTMLInputElement>('input[type=password]').element.value).toBe('')
   expect(view.find('[aria-label="选择模型"]').exists()).toBe(false)
@@ -49,13 +50,14 @@ it('向量档案复用同址密钥，连续添加视觉和 OCR，换地址后清
   expect(readModels).toHaveBeenLastCalledWith(url, '', false, source)
   expect(view.find('input[type=password]').exists()).toBe(false)
   for (const kind of ['视觉', 'OCR']) {
-    await view.get('[aria-label="选择模型"]').setValue(kind)
+    await view.get(`[aria-label="${kind}"]`).setValue(true)
     const actions = view.findAll('.discovery__results button')
     await actions.find(button => button.text() === '选作企业默认')!.trigger('click')
     expect(view.emitted('assign')?.at(-1)?.[1]).toBe(kind)
     await actions.find(button => button.text() === '添加模型')!.trigger('click')
     await flushPromises()
     expect(saveMedia).toHaveBeenLastCalledWith(url, '', kind, kind, source)
+    await view.get(`[aria-label="${kind}"]`).setValue(false)
   }
   await view.get('input[type=url]').setValue('https://new.test/v1')
   await view.get('form').trigger('submit')
@@ -80,5 +82,30 @@ it('更换企业密钥需要明确确认，完成后清除输入与旧目录', a
   expect(view.find('input[type=password]').exists()).toBe(false)
   expect(view.text()).toContain('已同步更新 3 份企业档案')
   expect(view.html()).not.toContain('updated-test-secret')
+  view.unmount()
+})
+
+it('跨筛选只保存勾选的模型，部分失败只保留失败项', async () => {
+  const source = 'enterprise:test'
+  vi.mocked(saveMedia).mockClear().mockRejectedValueOnce(new Error('失败'))
+  vi.mocked(readModels).mockResolvedValue(['视觉', '未知', '视频'].map(kind => ({
+    id: kind, kind, inferred: false, dimensions: null, max_input: null, max_output: null, context: null,
+  })))
+  const view = mount(ModelDiscovery, { props: { sources: [{ id: source, name: '服务' }] } })
+  view.vm.connect('https://gateway.test/v1')
+  await flushPromises()
+  expect(view.text()).toContain('abcd••••••••1234')
+  expect(view.text()).toContain('已选 0 个')
+  await view.get('[aria-label="视觉"]').setValue(true)
+  await view.get('[aria-label="搜索模型"]').setValue('未知')
+  await view.get('[aria-label="未知"]').setValue(true)
+  await view.get('[aria-label="未知 用途"]').setValue('OCR')
+  expect(saveMedia).not.toHaveBeenCalled()
+  await view.findAll('button').find(b => b.text().includes('添加所选模型'))!.trigger('click')
+  await flushPromises()
+  expect(vi.mocked(saveMedia).mock.calls.map(c => c.slice(2))).toEqual([['视觉','视觉',source],['未知','OCR',source]])
+  expect(view.text()).toContain('已选 1 个')
+  expect(view.get<HTMLInputElement>('[aria-label="视觉"]').element.checked).toBe(true)
+  expect(view.text()).toContain('1 个未确认保存')
   view.unmount()
 })

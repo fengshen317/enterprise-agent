@@ -90,6 +90,11 @@ function goToPage(): void {
     && (!pdfPageCount.value || pageInput.value <= pdfPageCount.value)) page.value = pageInput.value
 }
 
+function onVisiblePage(number: number): void {
+  page.value = pageInput.value = number
+  pdfHighlightState.value = 'none'
+}
+
 function movePage(direction: -1 | 1): void {
   const target = page.value + direction
   if (target < 1 || (pdfPageCount.value && target > pdfPageCount.value)) return
@@ -310,6 +315,7 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
         :page="page"
         :selected-chunk="selectedChunk"
         @page-count="pdfPageCount = $event"
+        @visible-page="onVisiblePage"
         @highlight-state="pdfHighlightState = $event"
       />
       <iframe
@@ -406,7 +412,7 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
   &__sections button[aria-pressed='true'] { background: $selection; border-color: $selection; }
   &__pages { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 400; }
   &__pages input { width: 63px; min-height: 34px; padding-inline: 5px; border: 1px solid $line; border-radius: $control-radius; color: $ink; }
-  &__reader { height: clamp(320px, 58dvh, 720px); flex: 0 0 auto; overflow: auto; background: $paper; }
+  &__reader { position: relative; overscroll-behavior: contain; height: clamp(320px, 58dvh, 720px); flex: 0 0 auto; overflow: auto; background: $paper; }
   &__reader iframe { display: block; width: 100%; height: 100%; border: 0; }
   &__reader img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
   &__reader pre { padding: 16px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.75 $log-mono; }
