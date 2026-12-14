@@ -61,7 +61,7 @@ watch([pdf, () => props.page, () => props.selectedChunk], ([doc, page, chunk], [
 }, { flush: 'post' })
 
 watch(() => props.url, async (url, _previous, onCleanup) => {
-  const task = getDocument({ url, withCredentials: true })
+  const task = getDocument({ url, withCredentials: true, disableStream: true, disableAutoFetch: true })
   let active = true
   onCleanup(() => { active = false; void task.destroy() })
   pdf.value = undefined

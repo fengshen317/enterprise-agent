@@ -40,6 +40,7 @@ from app.services.model_discovery import (
     MediaDraft,
     MediaView,
     ModelOption,
+    image_generator,
 )
 
 logger = logging.getLogger(__name__)
@@ -499,6 +500,8 @@ class ConfigService:
         roles = {"OCR": ["ocr"], "视觉": ["vision"], "多模态": ["vision", "multimodal"], "视频": ["video"],
                  "语音识别": ["asr"], "语音合成": ["tts"]}
         for media in await self.media_models():
+            if image_generator(media.model):
+                continue
             identifier = uuid5(NAMESPACE_URL, json.dumps([media.url, media.kind, media.model])).hex
             options.append(ModelOption(id=identifier, name=media.model, roles=roles[media.kind],
                                        address=media.url if admin else None,
@@ -510,7 +513,7 @@ class ConfigService:
             allowed.add(profile.id.hex)
             address = profile.base_url if admin else None
             options.append(ModelOption(id=profile.id.hex, name=profile.name, roles=["rerank"], address=address))
-            if profile.vision_model_id:
+            if profile.vision_model_id and not image_generator(profile.vision_model_id):
                 options.append(ModelOption(id=profile.id.hex, name=profile.vision_model_id,
                                            roles=["vision", "multimodal"], address=address))
         async with self._factory() as session:
@@ -685,6 +688,8 @@ class ConfigService:
 
     async def save_media(self, draft: MediaDraft, user_id: UUID) -> MediaView:
         """同一地址、用途和模型更新原档案，密钥沿用配置加密机制。"""
+        if image_generator(draft.model):
+            raise ApplicationError("INVALID_MODEL_ROLE", "绘图模型不支持文档识别，请选择图文对话模型", 422)
         key = MEDIA_PREFIX + uuid5(NAMESPACE_URL, json.dumps([draft.url, draft.kind, draft.model])).hex
         async with self._lock:
             cipher = await self._cipher(create=True)

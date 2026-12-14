@@ -323,13 +323,15 @@ async function run(action: 'load' | 'measure' | 'save') {
           <label class="discovery__check">
             <input
               v-model="checked"
+              :disabled="item.kind === '图像生成'"
               type="checkbox"
               :value="item.id"
               :aria-label="item.id"
             />
             <span>{{ item.id }} <small v-if="linked?.includes(item.id) && url === connected">已接入</small></span>
           </label>
-          <small v-if="!checked.includes(item.id)">{{ item.kind }}{{ item.inferred ? '（推测）' : '' }}</small>
+          <small v-if="item.kind === '图像生成'">图像生成 · 不支持文档解析</small>
+          <small v-else-if="!checked.includes(item.id)">{{ item.kind }}{{ item.inferred ? '（推测）' : '' }}</small>
           <select
             v-else
             :aria-label="item.id + ' 用途'"

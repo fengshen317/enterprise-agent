@@ -18,12 +18,14 @@ it('滚到底部连续追加同批次分块，回滚不丢失首屏和选中态'
   list.element.scrollTop = 700
   await list.trigger('scroll')
   await flushPromises()
-  expect(listDocumentChunks).toHaveBeenLastCalledWith('file', 20, 20, 'batch')
+  expect(listDocumentChunks).toHaveBeenLastCalledWith('file', 20, 20, 'batch', expect.any(AbortSignal))
   expect(view.findAll('li')).toHaveLength(21)
   expect(list.element.scrollTop).toBe(700)
   list.element.scrollTop = 0
   await list.trigger('scroll')
   expect(view.get('li [aria-pressed=true]').text()).toBe('1')
   expect(view.emitted('clear')).toHaveLength(1)
+  const signal = vi.mocked(listDocumentChunks).mock.calls[0][4]
   view.unmount()
+  expect(signal?.aborted).toBe(true)
 })

@@ -619,10 +619,10 @@ export async function readDocumentText(id: string, signal: AbortSignal): Promise
   }
 }
 
-export async function listDocumentChunks(id: string, offset = 0, limit = 20, indexRunId?: string): Promise<KnowledgeChunkPage> {
+export async function listDocumentChunks(id: string, offset = 0, limit = 20, indexRunId?: string, signal?: AbortSignal): Promise<KnowledgeChunkPage> {
   const query = new URLSearchParams({ offset: String(offset), limit: String(limit) })
   if (indexRunId) query.set('index_run_id', indexRunId)
-  const body = await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/chunks?' + query)
+  const body = await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/chunks?' + query, { signal })
   return parseChunkPage(body)
 }
 

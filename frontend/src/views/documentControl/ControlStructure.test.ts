@@ -17,7 +17,7 @@ it('按索引批次跨分页读取同一个父块', async () => {
   await flushPromises()
   await view.findAll('button').find(button => button.text() === '文档结构')!.trigger('click')
   await flushPromises()
-  expect(listDocumentChunks).toHaveBeenLastCalledWith('doc', 1, 100, 'batch')
+  expect(listDocumentChunks).toHaveBeenLastCalledWith('doc', 1, 100, 'batch', expect.any(AbortSignal))
   expect(view.get('details').text()).toContain('后文')
   expect(view.findAll('details')).toHaveLength(1)
 })

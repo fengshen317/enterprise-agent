@@ -8,7 +8,7 @@ import subprocess
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -35,9 +35,10 @@ from pypdf import PdfReader, apply_configuration
 from pypdf.errors import PyPdfError
 
 from app.schemas.knowledge import KnowledgeChunkStrategy
-from app.services.image_understanding import ImageRuntime, Transcription, understand
+from app.services.image_understanding import ImageRuntime, Transcription, review_reason, understand
 from app.services.knowledge_panels import panel_count, read_panel
 from app.services.knowledge_visual import VisualPage, VisualParsingError, recognize_visual_page
+from app.services.model_discovery import image_generator
 
 _MIB = 1024 * 1024
 _MAX_INPUT_BYTES = 64 * _MIB
@@ -46,7 +47,9 @@ _MAX_OFFICE_ENTRIES = 4096
 _MAX_PDF_PAGES = 1000
 _MAX_OCR_PAGES = 20
 _MAX_MIXED_OCR_PAGES = 40
-_MAX_WORD_OCR_IMAGES = 100
+_MAX_WORD_OCR_IMAGES = 150
+_MAX_VISUAL_FAILURES = 2
+_SMART_VISUAL_SECONDS = 90
 _MAX_OCR_IMAGE_PIXELS = 24_000_000
 _OCR_MAX_PX = 2400
 _OCR_RENDER_SECONDS = 15
@@ -142,7 +145,7 @@ class _Span:
     last_column: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass
 class _OcrCommands:
     """由部署方传入受信任的本机程序路径和识别语言。"""
 
@@ -150,21 +153,50 @@ class _OcrCommands:
     recognizer: str
     language: str
     runtime: ImageRuntime | None = None
+    failures: dict[tuple[str, str], int] = field(default_factory=dict)
+    fallback: set[str] = field(default_factory=set)
+    visual_seconds: float = 0.0
+
+    @property
+    def allowance(self) -> float:
+        """视觉等待只补偿一次，不得无限延长本地识别时限。"""
+        return min(self.visual_seconds, _SMART_VISUAL_SECONDS)
 
 
 def _review_image(
-    commands: _OcrCommands, image: Path, text: str, mixed: bool, deadline: float,
+    commands: _OcrCommands, image: Path, text: str, mixed: bool, deadline: float, context: str = "",
 ) -> tuple[Transcription, str]:
     """服务失败时保留已有 OCR，避免空转录覆盖可检索的原文。"""
     runtime = commands.runtime
-    if runtime and (model := runtime.choose(text, mixed)):
+    if runtime and (model := runtime.choose(text, mixed, context)):
+        if image_generator(model.model) and runtime.policy.mode == "deep":
+            raise KnowledgeParsingError("当前配置为绘图模型，请改选支持图片输入和文本输出的模型，或仅本次使用基础解析")
+        # 失败计数仅在本次文档中有效，避免同一不可用服务耗尽整份文档的 OCR 时间。
+        key = (model.url, model.model)
+        if commands.failures.get(key, 0) >= _MAX_VISUAL_FAILURES:
+            return Transcription(text=""), ""
+        strict = runtime.policy.mode == "deep"
+        started = monotonic()
+        if not strict:
+            remaining = _SMART_VISUAL_SECONDS - commands.visual_seconds
+            if remaining <= 0:
+                commands.fallback.add("budget")
+                return Transcription(text=""), ""
+            deadline = min(started + remaining, deadline + remaining)
         try:
             result = understand(image, runtime.policy, model, deadline)
             if result.text.strip() or result.description.strip():
+                commands.failures.pop(key, None)
                 return result, model.model
+            raise VisualParsingError("图文模型返回空内容")
         except VisualParsingError as exc:
             if runtime.policy.mode == "deep":
                 raise KnowledgeParsingError("深度解析失败，请检查图文模型连接或返回格式") from exc
+            commands.failures[key] = commands.failures.get(key, 0) + 1
+            commands.fallback.add("vision")
+        finally:
+            if not strict:
+                commands.visual_seconds += monotonic() - started
     return Transcription(text=""), ""
 
 
@@ -630,18 +662,26 @@ def _pdf_chunks(
                 visual_chunks = _slide_chunks(ocr, source, number, deadline)
             recognized = ("\n".join(c.text for c in visual_chunks) if visual_chunks
                           else _ocr_pdf_page(ocr, source, number, deadline))
-            if ocr.runtime and ocr.runtime.choose(recognized, not scan):
+            supplement = location
+            candidate = ocr.runtime and ocr.runtime.choose(recognized, not scan, text)
+            if candidate and ocr.allowance >= _SMART_VISUAL_SECONDS:
+                ocr.fallback.add("budget")
+            elif candidate and ocr.runtime:
                 image = _render_pdf_page(ocr, source, number, deadline)
                 try:
-                    result, name = _review_image(ocr, image, recognized, not scan, deadline)
+                    spent = ocr.allowance
+                    result, name = _review_image(ocr, image, recognized, not scan, deadline, text)
+                    deadline += ocr.allowance - spent
                 finally:
                     image.unlink(missing_ok=True)
                 if name:
-                    yield from _descriptions(result, location, name)
+                    reason = "deep" if ocr.runtime.policy.mode == "deep" else review_reason(recognized, text)
+                    supplement = {**location, "review_reason": reason}
+                    yield from _descriptions(result, supplement, name)
                     if result.text.strip():
                         visual_chunks = []
                         recognized = result.text
-                        location = {**location, "visual_model": name, "ocr_source": "vision"}
+                        supplement = {**supplement, "visual_model": name, "ocr_source": "vision"}
                     elif not recognized and scan:
                         continue
             if visual_chunks:
@@ -652,11 +692,11 @@ def _pdf_chunks(
             if scan:
                 if not recognized:
                     raise KnowledgeParsingError(f"PDF 第 {number} 页 OCR 未识别到正文")
-                yield from _pdf_sections(recognized, {**location, "ocr": True})
+                yield from _pdf_sections(recognized, {**supplement, "ocr": True})
             else:
                 yield from _pdf_sections(text, location)
                 yield from _pack_spans(
-                    _prose_spans(_ocr_new_lines(recognized, text)), {"ocr_source": "image", **location, "ocr": True},
+                    _prose_spans(_ocr_new_lines(recognized, text)), {"ocr_source": "image", **supplement, "ocr": True},
                 )
         if uncovered:
             pages = "、".join(map(str, uncovered[:12]))
@@ -856,16 +896,19 @@ def _docx_body_chunks(
                         _recognize_image(ocr, image_file, image_label, deadline) if image_file.exists() else ""
                     )
                     if ocr.runtime and image_file.exists():
-                        reviews[key] = _review_image(ocr, image_file, image_cache[key], True, deadline)
+                        spent = ocr.allowance
+                        reviews[key] = _review_image(ocr, image_file, image_cache[key], True, deadline, section)
+                        deadline += ocr.allowance - spent
                 finally:
                     image_file.unlink(missing_ok=True)
             image_location = {**location, "ocr": True, "ocr_source": "image", "image": index}
             text = image_cache[key]
             if key in reviews:
                 result, name = reviews[key]
-                yield from _descriptions(result, {**location, "image": index}, name)
+                reason = "deep" if ocr.runtime and ocr.runtime.policy.mode == "deep" else review_reason(text, section)
+                yield from _descriptions(result, {**location, "image": index, "review_reason": reason}, name)
                 if name and result.text.strip():
-                    image_location.update(visual_model=name, ocr_source="vision")
+                    image_location.update(visual_model=name, ocr_source="vision", review_reason=reason)
                     text = result.text
             if text:
                 context = f"章节：{section}，图片文字" if section else "图片文字"
@@ -892,7 +935,11 @@ def _docx_body_chunks(
             style = properties.find(_WORD_NS + "pStyle") if properties is not None else None
             style_id = style.get(_WORD_NS + "val", "") if style is not None else ""
             level = _word_outline(properties) or styles.get(style_id) or _heading_level(style_id)
-            level = level or _numbered_heading(text.strip())
+            # 目录与正文的编号相同，将目录页码混入章节路径会导致重复父块。
+            if re.fullmatch(r"(?:toc|目录)\s*[1-9]", style_id, re.IGNORECASE):
+                level = None
+            else:
+                level = level or _numbered_heading(text.strip())
             if level:
                 yield from paragraphs()
                 pending.clear()
@@ -1302,4 +1349,6 @@ def parse_knowledge_document(
         _overlap_characters.reset(overlap_token)
     if not chunks:
         raise KnowledgeParsingError("文件没有可用于建立索引的正文")
+    if ocr and ocr.fallback and chunks[0].positions and isinstance(chunks[0].positions[0], dict):
+        chunks[0].positions[0]["visual_fallback"] = True
     return structure_chunks(chunks, parent_limit) if structured and extension in {".pdf", ".docx"} else chunks

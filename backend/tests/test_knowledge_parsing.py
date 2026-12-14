@@ -257,6 +257,19 @@ def test_word_image_ocr_uses_visible_crop_and_preserves_paragraph_and_table_loca
     assert reviewed[4].text.endswith("复核 73")
 
 
+def test_toc_not_a_heading() -> None:
+    """目录里的章节号和页码不应成为正文父节点。"""
+    ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    content = _package({
+        "word/document.xml": f'<w:document xmlns:w="{ns}"><w:body>'
+        '<w:p><w:pPr><w:pStyle w:val="TOC2"/></w:pPr><w:r><w:t>1.1 审批</w:t><w:tab/><w:t>3</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>第一章 管理</w:t></w:r></w:p></w:body></w:document>',
+    })
+    toc, body = parse_knowledge_document("管理.docx", content, structured=True)
+    assert "审批" in toc.text and isinstance(toc.positions[0], dict) and "section" not in toc.positions[0]
+    assert "管理" in body.text
+
+
 def test_docx_numbered_structure() -> None:
     """无样式编号也应保留父级路径与段落号。"""
     xml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'

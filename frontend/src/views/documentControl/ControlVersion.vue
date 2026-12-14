@@ -191,6 +191,15 @@ const canRetryParse = computed(() => {
 })
 const previewLabels = { pending: '生成中', ready: '已生成', failed: '生成失败，可下载原件' }
 const statusRefreshDelay = 5000
+const staleStatus = ref(false)
+const chunkSummary = computed(() => {
+  const doc = selected.value
+  if (!doc) return ''
+  if (doc.status === 'failed' || documentProcessing(doc.status)) {
+    return doc.chunk_count ? '上次成功 ' + doc.chunk_count + ' 个分块' : '暂无成功分块'
+  }
+  return doc.chunk_count + ' 个分块'
+})
 let alive = true
 
 async function load(): Promise<void> {
@@ -526,6 +535,7 @@ watch([
 })
 
 watch([() => selected.value?.id, () => selected.value?.status, () => selected.value?.preview_status], ([selectedId, status, preview], _previous, onCleanup) => {
+  staleStatus.value = false
   if (!selectedId || !status || (!documentProcessing(status) && preview !== 'pending')) return
   const id = selectedId
   let timer: ReturnType<typeof setTimeout>
@@ -537,6 +547,7 @@ watch([() => selected.value?.id, () => selected.value?.status, () => selected.va
   async function refreshStatus(): Promise<void> {
     const updated = await getKnowledgeDocument(id).catch(() => undefined)
     if (!currentSelection || selected.value?.id !== id) return
+    staleStatus.value = !updated
     if (updated) updateDocument(updated)
     if (!updated || (updated.status === status && updated.preview_status === preview)) {
       timer = setTimeout(() => void refreshStatus(), statusRefreshDelay)
@@ -826,7 +837,7 @@ onBeforeUnmount(() => { alive = false })
         class="document-control__parsing"
         aria-label="解析诊断"
       >
-        <summary>知识解析 · {{ parseStage(selected) }} · {{ selected.chunk_count }} 个分块</summary>
+        <summary>知识解析 · {{ parseStage(selected) }} · {{ chunkSummary }}</summary>
         <header class="document-control__parsing-head">
           <div>
             <h3>解析诊断</h3>
@@ -867,7 +878,11 @@ onBeforeUnmount(() => { alive = false })
           aria-label="解析进度"
         />
         <div class="document-control__meta">
-          <span>分块 {{ selected.chunk_count }} 个</span>
+          <span>{{ chunkSummary }}</span>
+          <span
+            v-if="staleStatus"
+            role="status"
+          >暂时无法刷新，显示上次状态，正在自动重试。</span>
           <span v-if="selected.searchable !== undefined">{{ selected.searchable ? '当前可检索' : '当前不可检索' }}</span>
           <span v-if="selected.preview_status">预览{{ previewLabels[selected.preview_status] }}</span>
         </div>

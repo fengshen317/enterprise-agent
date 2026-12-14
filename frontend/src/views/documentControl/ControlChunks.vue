@@ -11,6 +11,10 @@ const PAGE_SIZE = 20
 const HTTP_CONFLICT = 409
 const page = ref<KnowledgeChunkPage>()
 const tree = ref<KnowledgeChunkItem[]>()
+const visualFallback = computed(() => {
+  const pos = page.value?.chunks[0]?.positions?.[0]
+  return pos && typeof pos === 'object' && 'visual_fallback' in pos && pos.visual_fallback === true
+})
 const hasStructure = computed(() => {
   const pos = page.value?.chunks[0]?.positions?.[0]
   return pos && typeof pos === 'object' && 'parent_id' in pos
@@ -19,7 +23,16 @@ const list = ref<HTMLOListElement>()
 const loading = ref(false)
 const error = ref('')
 const batchChanged = ref(false)
+const requests = new AbortController()
 let alive = true
+
+const reviewLabels = new Map([
+  ['diagram', '疑似流程图或结构图'],
+  ['noise', 'OCR 噪声较多'],
+  ['sparse', 'OCR 文字偏少'],
+  ['table', '疑似表格'],
+  ['deep', '深度解析'],
+])
 
 const rows = computed(() => {
   const current = page.value
@@ -34,6 +47,7 @@ const rows = computed(() => {
       number: (chunk.ordinal ?? current.offset + index) + 1,
       characterCount: chunk.char_count ?? Array.from(chunk.content).length,
       location: [...new Set(locations)].join(' · '),
+      reviewReason: reviewLabels.get(String(visualPositions[0]?.review_reason)),
       generated: visualPositions.some(position => position.generated === true),
       visualModel: visualPositions.find(position => typeof position.visual_model === 'string')?.visual_model,
       minimumConfidence: confidences.length ? Math.round(Math.min(...confidences) * 100) : undefined,
@@ -71,7 +85,7 @@ async function load(offset = 0, indexRunId?: string, structure = false, append =
   error.value = ''
   batchChanged.value = false
   try {
-    const result = await listDocumentChunks(props.documentId, offset, PAGE_SIZE, indexRunId)
+    const result = await listDocumentChunks(props.documentId, offset, PAGE_SIZE, indexRunId, requests.signal)
     if (append && page.value) {
       const current = page.value
       if (result.index_run_id !== current.index_run_id || current.total !== result.total) {
@@ -86,7 +100,7 @@ async function load(offset = 0, indexRunId?: string, structure = false, append =
       const items = [...result.chunks]
       const batchLimit = 100
       while (alive && items.length < result.total) {
-        const batch = await listDocumentChunks(props.documentId, items.length, batchLimit, result.index_run_id)
+        const batch = await listDocumentChunks(props.documentId, items.length, batchLimit, result.index_run_id, requests.signal)
         if (!batch.chunks.length || batch.index_run_id !== result.index_run_id || batch.offset !== items.length) {
           throw new Error('结构读取不完整，请刷新分块。')
         }
@@ -147,7 +161,10 @@ async function turnPage(direction: -1 | 1): Promise<void> {
 }
 
 void load()
-onBeforeUnmount(() => { alive = false })
+onBeforeUnmount(() => {
+  alive = false
+  requests.abort()
+})
 </script>
 
 <template>
@@ -191,6 +208,9 @@ onBeforeUnmount(() => { alive = false })
         文档结构
       </button>
     </div>
+    <p v-if="visualFallback">
+      部分图片未完成模型复核，已保留本地识别结果，请对照原件检查。
+    </p>
     <div
       v-if="page?.strategy && !tree"
       class="control-chunks__strategy"
@@ -251,6 +271,7 @@ onBeforeUnmount(() => { alive = false })
           <span>{{ row.location || '无位置标记' }}</span>
           <span>{{ row.characterCount }} 字符</span>
           <span v-if="row.generated">模型生成描述</span>
+          <span v-if="row.reviewReason">视觉复核 · {{ row.reviewReason }}</span>
           <span v-if="row.visualModel">{{ row.visualModel }}</span>
           <span v-if="row.minimumConfidence !== undefined">最低识别置信度 {{ row.minimumConfidence }}%</span>
           <span v-if="!row.available">已停用</span>

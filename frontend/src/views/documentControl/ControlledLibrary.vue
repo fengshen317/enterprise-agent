@@ -1193,7 +1193,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
               基础解析 · 原文与 OCR
             </option>
             <option value="smart">
-              智能解析 · 复核低质量文字和图文页
+              智能解析 · 复核低质量 OCR、疑似流程图与表格
             </option>
             <option value="deep">
               深度多模态 · 逐张处理扫描页与插图

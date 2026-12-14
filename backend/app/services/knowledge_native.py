@@ -771,6 +771,8 @@ class NativeKnowledge:
             if run:
                 review = any("�" in c.text or any(isinstance(p, dict) and isinstance(p.get("confidence"), (int, float))
                              and p["confidence"] < 0.65 for p in c.positions) for c in chunks)
+                first = chunks[0].positions[0] if chunks[0].positions else {}
+                review = review or (isinstance(first, dict) and first.get("visual_fallback") is True)
                 run.details = {**(run.details or {}), "outline": outline(chunks), "review": review,
                                "parse_seconds": round(parse_seconds, 2),
                                "index_seconds": round(perf_counter() - started, 2)}

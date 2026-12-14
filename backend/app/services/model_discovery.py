@@ -100,10 +100,22 @@ def _limit(fields: dict[str, object], *names: str) -> int | None:
     return None
 
 
+def image_generator(identifier: str) -> bool:
+    """已知绘图系列不能用于文档图文对话，兼容带服务商前缀的目录。"""
+    return bool(re.search(r"(?:^|/)(?:gpt-image|dall-e|stable-diffusion)(?:[-.:]|$)", identifier.strip(), re.I))
+
+
 def _kind(fields: dict[str, object], identifier: str) -> tuple[str, bool]:
     """优先使用明确的模态与任务声明，仅在缺失时按名称提示。"""
     if fields.get("type") == "layout_ocr":
         return "版面识别", False
+    output = str(fields.get("output_modalities", "")).lower()
+    task = str(fields.get("task", "")) + " " + str(fields.get("pipeline_tag", ""))
+    generation = re.search(r"text[-_]to[-_]image|image[-_]generation", task, re.I)
+    if ("image" in output and "text" not in output) or generation:
+        return "图像生成", False
+    if image_generator(identifier):
+        return "图像生成", True
     tags = " ".join(str(fields.get(k, "")) for k in (
         "type", "model_type", "task", "pipeline_tag", "capabilities", "input_modalities",
         "output_modalities", "modality", "modalities", "sub_type",
