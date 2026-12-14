@@ -577,8 +577,8 @@ export async function activateDocumentVersion(id: string, expectedCurrentId: str
   }))
 }
 
-export async function parseKnowledgeDocument(id: string, parserSettings?: ParserSettings): Promise<KnowledgeDocument> {
-  const body = parserSettings ? { parser_settings: parserSettings } : {}
+export async function parseKnowledgeDocument(id: string, parserSettings?: ParserSettings, basicOnce = false): Promise<KnowledgeDocument> {
+  const body = basicOnce ? { basic_once: true } : parserSettings ? { parser_settings: parserSettings } : {}
   return parseDocument(await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/parse', { method: 'POST', body: JSON.stringify(body) }))
 }
 

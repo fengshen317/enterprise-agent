@@ -38,6 +38,7 @@ from app.models.knowledge_editing import KnowledgeEditDraft
 from app.schemas.auth import ResourceScope
 from app.schemas.knowledge import (
     MAX_RESTRICTED_DOCUMENTS,
+    DocumentParseInput,
     DocumentReaders,
     KnowledgeAccessMember,
     KnowledgeBaseInput,
@@ -2094,7 +2095,8 @@ class KnowledgeService:
             return self._document_view(doc)
 
     async def parse(
-        self, scope: ResourceScope, document_id: UUID, parser_settings: ParserSettings | None
+        self, scope: ResourceScope, document_id: UUID, parser_settings: ParserSettings | None,
+        *, basic_once: bool = False,
     ) -> KnowledgeDocumentView:
         """重新写配置并触发解析；失败保留可重试状态。
 
@@ -2102,6 +2104,7 @@ class KnowledgeService:
             scope: 可信用户和空间。
             document_id: 文档标识。
             parser_settings: 可选本次解析覆盖。
+            basic_once: 本次只使用原生解析和本地 OCR。
 
         Returns:
             文档公开视图。
@@ -2113,6 +2116,8 @@ class KnowledgeService:
             await self.require_library_action(session, scope, kb, "manage")
             self._require_content_write(kb, controlled_draft=True)
             await self._require_document_read(session, scope, kb, doc)
+            if basic_once and kb.backend != "native":
+                raise ApplicationError("NATIVE_REQUIRED", "仅原生知识库支持单次基础解析", 422)
             if kb.backend == "native":
                 self._native_service()
                 queued = await session.get(KnowledgeDocument, document_id, with_for_update=True, populate_existing=True)
@@ -2125,6 +2130,8 @@ class KnowledgeService:
                 if queued.status not in {"uploaded", "parsing"}:
                     if queued.status != "failed" or not queued.native_config_snapshot:
                         queued.native_config_snapshot = await self._native_config_snapshot(kb)
+                    if basic_once:
+                        queued.native_config_snapshot = DocumentParseInput.basic_snapshot(queued.native_config_snapshot)
                     queued.status = "uploaded"
                     queued.index_attempt = 0
                     queued.pending_run_id = None

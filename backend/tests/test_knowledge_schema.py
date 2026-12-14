@@ -10,9 +10,21 @@ from app.schemas.knowledge import (
     CHUNKER_COMPONENT,
     EXTRACTOR_COMPONENT,
     PARSER_COMPONENT,
+    DocumentParseInput,
     KnowledgeBaseInput,
     ParserSettings,
 )
+
+
+def test_single_basic_retry() -> None:
+    """必须显式选择，且单次解析不修改库策略或原始快照。"""
+    assert not DocumentParseInput().basic_once
+    original: dict[str, object] = {"image_policy": {"mode": "deep"}, "visual_profile_id": "remote",
+                                   "max_chunk_characters": 512}
+    once = DocumentParseInput.basic_snapshot(original)
+    assert once["image_policy"] is None and once["visual_profile_id"] is None
+    assert once["visual_parse_enabled"] and once["max_chunk_characters"] == 512
+    assert original["image_policy"] == {"mode": "deep"}
 
 
 def test_worker_import_resolves_document_owner_foreign_key() -> None:

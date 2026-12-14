@@ -574,6 +574,12 @@ class DocumentParseInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     parser_settings: ParserSettings | None = None
+    basic_once: bool = False
+
+    @staticmethod
+    def basic_snapshot(snapshot: dict[str, object]) -> dict[str, object]:
+        """为单次基础解析保留 OCR 和原分块参数，不向外部图像服务发送图片。"""
+        return {**snapshot, "image_policy": None, "visual_profile_id": None, "visual_parse_enabled": True}
 
 
 class KnowledgeSearchArgs(BaseModel):

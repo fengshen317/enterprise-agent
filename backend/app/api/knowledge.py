@@ -685,7 +685,7 @@ async def parse_document(
     Returns:
         文档公开视图。
     """
-    return await service(request).parse(scope, document_id, body.parser_settings)
+    return await service(request).parse(scope, document_id, body.parser_settings, basic_once=body.basic_once)
 
 
 @router.post("/knowledge-documents/{document_id}/delete", status_code=204)

@@ -327,6 +327,23 @@ it('库管理员独立启用在线编辑后刷新入口，无需改写成员授�
   }
 })
 
+it('失败草稿可以单独使用基础解析', async () => {
+  vi.mocked(knowledge.getKnowledgeDocument).mockResolvedValue({ ...draft, status: 'failed', original_available: true })
+  vi.mocked(knowledge.parseKnowledgeDocument).mockResolvedValue({ ...draft, status: 'uploaded', progress: 0 })
+  const view = openLibrary()
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text().startsWith('待处理版本'))!.trigger('click')
+    await view.findAll('tbody button').find(button => button.text() === '查看原文')!.trigger('click')
+    await flushPromises()
+    await view.findAll('dialog button').find(button => button.text() === '仅本次使用基础解析')!.trigger('click')
+    await flushPromises()
+    expect(knowledge.parseKnowledgeDocument).toHaveBeenCalledWith('v3', undefined, true)
+  } finally {
+    view.unmount()
+  }
+})
+
 it('对解析完成的草稿发起重解析后留在详情中查看待处理状态，解析结束可送审', async () => {
   vi.useFakeTimers()
   let latest = draft

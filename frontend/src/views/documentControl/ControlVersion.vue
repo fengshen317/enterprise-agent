@@ -459,17 +459,17 @@ function updateDocument(document: KnowledgeDocument): void {
     ? { ...document, uploaded_by_name: document.uploaded_by_name ?? item.uploaded_by_name } : item)
 }
 
-async function retryParse(): Promise<void> {
+async function retryParse(basicOnce = false): Promise<void> {
   const doc = selected.value
   if (!doc || !canRetryParse.value || busy.value) return
   busy.value = true
   parseError.value = ''
   parseNotice.value = ''
   try {
-    const updated = await parseKnowledgeDocument(doc.id)
+    const updated = basicOnce ? await parseKnowledgeDocument(doc.id, undefined, true) : await parseKnowledgeDocument(doc.id)
     if (alive) {
       updateDocument(updated)
-      parseNotice.value = '已提交重新解析。'
+      parseNotice.value = basicOnce ? '已提交单次基础解析，库配置保持不变。' : '已提交重新解析。'
       emit('parseRetried')
     }
   } catch (value) {
@@ -846,9 +846,18 @@ onBeforeUnmount(() => { alive = false })
               v-if="canRetryParse"
               type="button"
               :disabled="busy"
-              @click="retryParse"
+              @click="retryParse()"
             >
               重新解析
+            </button>
+            <button
+              v-if="canRetryParse && selected.status === 'failed'"
+              type="button"
+              :disabled="busy"
+              title="仅这份文件使用本地 OCR，不更改库配置"
+              @click="retryParse(true)"
+            >
+              仅本次使用基础解析
             </button>
           </div>
         </header>
