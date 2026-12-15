@@ -157,7 +157,7 @@ def test_single_slow_page_does_not_starve_next_one(tmp_path: Path, monkeypatch: 
     commands = parsing._OcrCommands("", "", "", runtime, queue=queue)
     parsing._run_reviews(commands, queue)
     assert first and not first.model and next_one and next_one.result.text == "第二张图"
-    assert commands.fallback == {"vision"} and not runtime.auth_warning
+    assert commands.fallback == {"vision"} and runtime.auth_warning == "超时"
 
 def test_markdown_table_reading_retains_every_cell_and_caption(tmp_path: Path) -> None:
     """模型仅提供 Markdown 时，完整列能排版，缺列时必须保留原串供核查。"""

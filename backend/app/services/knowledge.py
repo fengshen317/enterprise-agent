@@ -2131,7 +2131,8 @@ class KnowledgeService:
                 if kb.control_kind and queued.error_code == "KNOWLEDGE_OBJECT_WRITE_FAILED":
                     raise ApplicationError("DOCUMENT_CONTROL_UPLOAD_RETRY", "原件保存失败，请重试上传", 409)
                 if queued.status not in {"uploaded", "parsing"}:
-                    if queued.status != "failed" or not queued.native_config_snapshot:
+                    # 人工重新解析采用最新库策略；仅本次基础解析保留原分块参数。
+                    if not basic_once or queued.status != "failed" or not queued.native_config_snapshot:
                         queued.native_config_snapshot = await self._native_config_snapshot(kb)
                     if basic_once:
                         queued.native_config_snapshot = DocumentParseInput.basic_snapshot(queued.native_config_snapshot)

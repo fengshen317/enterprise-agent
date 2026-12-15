@@ -74,6 +74,10 @@ PROFILE_PREFIX = "llm-profile:"
 PROVIDER_PREFIX = "provider-key:"
 MEDIA_PREFIX = "media-model:"
 IMAGE_GRANT_PREFIX = "worker-image:"
+MEDIA_ROLES = {
+    "OCR": ["ocr"], "视觉": ["vision"], "多模态": ["vision", "multimodal"],
+    "视频": ["video"], "语音识别": ["asr"], "语音合成": ["tts"],
+}
 IMAGE_DEFAULTS = ("task-default:ocr", "task-default:vision", "task-default:multimodal")
 ENTERPRISE_POOL_PREFIX = "llm-pool:"
 ACTIVE_PROFILE_KEY = "llm-active-profile"
@@ -498,13 +502,11 @@ class ConfigService:
     async def capabilities(self, *, admin: bool = False) -> CapabilityOptions:
         """解析管理员接入的媒体连接及明确开放给成员的企业档案。"""
         options: list[ModelOption] = []
-        roles = {"OCR": ["ocr"], "视觉": ["vision"], "多模态": ["vision", "multimodal"], "视频": ["video"],
-                 "语音识别": ["asr"], "语音合成": ["tts"]}
         for media in await self.media_models():
             if image_generator(media.model):
                 continue
             identifier = uuid5(NAMESPACE_URL, json.dumps([media.url, media.kind, media.model])).hex
-            options.append(ModelOption(id=identifier, name=media.model, roles=roles[media.kind],
+            options.append(ModelOption(id=identifier, name=media.model, roles=MEDIA_ROLES[media.kind],
                                        address=media.url if admin else None,
                                        credential_ref="media:" + identifier if admin and media.has_key else None))
         allowed: set[str] = set()
@@ -561,12 +563,15 @@ class ConfigService:
                     cipher = await self._cipher(create=False)
                     payload = cipher.decrypt(row.value.removeprefix(ENCRYPTED_PREFIX).encode())
                     media = MediaDraft.model_validate_json(payload)
-                allowed = await session.get(IntegrationConfig, "task-default:" + role)
-                if allowed and allowed.value == identifier and (
-                    (media.kind == "多模态" and role in ("vision", "multimodal"))
-                    or (media.kind == "视觉" and role == "vision") or (media.kind == "OCR" and role == "ocr")
-                ):
-                    return media
+                # 多模态档案可同时承担视觉任务，但撤销最后一个兼容默认用途后必须立即失效。
+                roles = MEDIA_ROLES[media.kind]
+                if role in roles and not image_generator(media.model):
+                    allowed = await session.scalar(select(IntegrationConfig.key).where(
+                        IntegrationConfig.key.in_([key for key in IMAGE_DEFAULTS if key.split(":")[1] in roles]),
+                        IntegrationConfig.value == identifier,
+                    ))
+                    if allowed:
+                        return media
             else:
                 row = await session.scalar(self._open_enterprise_profiles().where(
                     IntegrationConfig.key == PROFILE_PREFIX + str(uid)))
@@ -577,7 +582,9 @@ class ConfigService:
                     if draft.vision_model_id and draft.base_url:
                         return MediaDraft(url=draft.base_url, model=draft.vision_model_id,
                                           kind="多模态", api_key=draft.api_key)
-        raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "图片模型已不可用，请检查企业授权", 409)
+        raise ApplicationError(
+            "IMAGE_MODEL_UNAVAILABLE", f"图片模型未获企业授权或不支持用途（{role}），请检查企业默认模型和库设置", 409,
+        )
 
     @staticmethod
     def _provider(row: IntegrationConfig, cipher: Fernet) -> CatalogConnection:

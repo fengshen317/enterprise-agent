@@ -260,6 +260,8 @@ def _review_image(
             if strict:
                 raise
             if exc.code == "MODEL_TIMEOUT":
+                if runtime.policy.mode == "smart":
+                    runtime.auth_warning = str(exc)
                 if remaining - (monotonic() - started) < _MIN_REVIEW_SECONDS:
                     commands.fallback.add("budget")
                 else:

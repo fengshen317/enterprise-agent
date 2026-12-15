@@ -734,13 +734,19 @@ class NativeKnowledge:
         runtime = None
         if policy and policy.mode != "basic":
             config = ConfigService(self.factory, self.settings)
-            runtime = ImageRuntime(
-                policy=policy,
-                ocr=await config.image_connection(policy.ocr, "ocr") if policy.ocr else None,
-                vision=await config.image_connection(policy.vision, "vision") if policy.vision else None,
-                multimodal=await config.image_connection(policy.multimodal, "multimodal")
-                if policy.multimodal else None,
-            )
+            runtime = ImageRuntime(policy=policy)
+            for role, label in (("ocr", "文档识别"), ("vision", "视觉"), ("multimodal", "多模态")):
+                identifier = getattr(policy, role)
+                if not identifier:
+                    continue
+                try:
+                    setattr(runtime, role, await config.image_connection(identifier, role))
+                except ApplicationError as exc:
+                    if policy.mode != "smart":
+                        raise
+                    # 只跳过无授权的连接，保留正文、本地 OCR 和其他已授权的增强能力。
+                    runtime.auth_warning += f"{label}已跳过（{exc.code}）{exc}。"
+
             if filename.lower().endswith((".pdf", ".docx")):
                 for role in ("multimodal", "vision", "ocr"):
                     media = getattr(runtime, role)
@@ -751,7 +757,7 @@ class NativeKnowledge:
                     except ApplicationError as exc:
                         if policy.mode == "deep" and media is runtime.choose("", True):
                             raise
-                        runtime.auth_warning = str(exc)
+                        runtime.auth_warning += f"{media.kind}已跳过（{exc.code}）{exc}。"
                         setattr(runtime, role, None)
         try:
             return await asyncio.to_thread(

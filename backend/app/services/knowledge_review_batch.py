@@ -196,9 +196,9 @@ class ReviewSession:
                         continue
                     self.failed += 1
                     if outcome.error:
+                        runtime.auth_warning = str(outcome.error)
                         if outcome.error.code not in _RETRYABLE:
                             failures[service] = _MAX_FAILURES
-                            runtime.auth_warning = str(outcome.error)
                         else:
                             failures[service] = failures.get(service, 0) + 1
                 if jobs:

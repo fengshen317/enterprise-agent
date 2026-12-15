@@ -159,3 +159,28 @@ def test_invalid_parser_settings_are_rejected(settings: dict[str, object]) -> No
     """越界配置必须在应用层拒绝，不直接透传给 RAGFlow。"""
     with pytest.raises(ValueError):
         ParserSettings(**settings)
+
+
+@pytest.mark.parametrize("basic_once", [True, False])
+async def test_manual_retry_snapshot(basic_once: bool) -> None:
+    """普通重试读取新设置，单次基础解析保留原分块参数且不调用模型配置。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, Mock
+    from uuid import uuid4
+
+    from app.services.knowledge import KnowledgeService
+
+    factory = MagicMock()
+    doc = SimpleNamespace(kb_id=uuid4(), object_key="original", status="failed", preview_status=None,
+                          error_code="IMAGE_MODEL_UNAVAILABLE",
+                          native_config_snapshot={"max_chunk_characters": 512, "image_policy": {"mode": "smart"}})
+    factory.begin.return_value.__aenter__.return_value.get = AsyncMock(return_value=doc)
+    service = Mock(spec=KnowledgeService, factory=factory)
+    service._document.return_value = doc
+    service._kb.return_value = SimpleNamespace(backend="native", control_kind=True)
+    service._native_config_snapshot.return_value = {"max_chunk_characters": 768}
+    await KnowledgeService.parse(service, Mock(), uuid4(), None, basic_once=basic_once)
+    assert doc.status == "uploaded"
+    assert doc.native_config_snapshot["max_chunk_characters"] == (512 if basic_once else 768)
+    assert doc.native_config_snapshot.get("image_policy") is None
+    assert service._native_config_snapshot.await_count == int(not basic_once)

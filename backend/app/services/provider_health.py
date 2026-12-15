@@ -6,6 +6,7 @@ import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import httpx
 from pydantic import BaseModel, SecretStr
 
 from app.core.errors import ApplicationError
@@ -22,16 +23,36 @@ _PREFLIGHT_TIMEOUT = 4
 logger = logging.getLogger(__name__)
 
 
+def _quota_exhausted(response: "httpx.Response") -> bool:
+    """只读取有限的服务商错误标识，避免把上游原文写入解析记录。"""
+    import json
+
+    body = bytearray()
+    try:
+        for part in response.iter_bytes():
+            if len(body) + len(part) > 8192:
+                return False
+            body.extend(part)
+        data = json.loads(body)
+    except (ValueError, httpx.HTTPError, httpx.StreamError, RecursionError):
+        return False
+    error = data.get("error", data) if isinstance(data, dict) else None
+    return isinstance(error, dict) and any(
+        str(error.get(field, "")).lower() in {"insufficient_quota", "insufficient_balance", "quota_exceeded"}
+        for field in ("code", "type")
+    )
+
+
 def model_failure(exc: Exception) -> ApplicationError:
     """模型端的认证失败不得作为应用登录过期返回给浏览器。"""
-    import httpx
-
     if isinstance(exc, httpx.TimeoutException):
         return ApplicationError("MODEL_TIMEOUT", "模型请求超时，请检查网络或稍后重试", 504)
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         if status == 401:
             return ApplicationError("MODEL_AUTH_DENIED", "模型认证失败（401），请管理员核对服务地址和 API Key", 422)
+        if status == 402 or (status in {403, 429} and _quota_exhausted(exc.response)):
+            return ApplicationError("MODEL_QUOTA_EXHAUSTED", f"模型余额或额度不足（{status}），请检查账户和配额", 422)
         if status == 403:
             return ApplicationError("MODEL_FORBIDDEN", "模型访问被拒绝（403），请检查模型权限和区域限制", 422)
         if status == 429:

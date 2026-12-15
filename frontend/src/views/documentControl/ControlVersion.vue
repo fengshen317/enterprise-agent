@@ -475,7 +475,7 @@ async function retryParse(basicOnce = false): Promise<void> {
     const updated = basicOnce ? await parseKnowledgeDocument(doc.id, undefined, true) : await parseKnowledgeDocument(doc.id)
     if (alive) {
       updateDocument(updated)
-      parseNotice.value = basicOnce ? '已提交单次基础解析，库配置保持不变。' : '已提交重新解析。'
+      parseNotice.value = basicOnce ? '已提交单次基础解析，库配置保持不变。' : '已按知识库最新配置提交重新解析。'
       emit('parseRetried')
     }
   } catch (value) {
@@ -870,6 +870,7 @@ onBeforeUnmount(() => { alive = false })
               v-if="canRetryParse"
               type="button"
               :disabled="busy"
+              title="使用知识库最新解析策略和模型配置"
               @click="retryParse()"
             >
               重新解析

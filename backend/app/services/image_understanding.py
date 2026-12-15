@@ -248,7 +248,11 @@ def request_image_text(
                 json=payload,
             ) as response,
         ):
-            response.raise_for_status()
+            # 退出流上下文后无法区分普通限流和服务商明确返回的额度不足。
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise model_failure(exc) from exc
             raw = bytearray()
             for part in response.iter_bytes():
                 if len(raw) + len(part) > 1024 * 1024 or monotonic() >= deadline:

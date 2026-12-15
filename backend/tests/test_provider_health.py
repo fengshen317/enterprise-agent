@@ -121,3 +121,33 @@ async def test_admin_probe_uses_saved_source(monkeypatch: pytest.MonkeyPatch) ->
         assert report.json()["provider-key:test"] == result.json()
         assert report.headers["cache-control"] == "no-store" and "test-credential" not in report.text
     catalog.assert_awaited_once_with("https://example.org/v1/models", "test-credential")
+
+
+@pytest.mark.parametrize("status", [402, 429])
+def test_quota_diagnosis(status: int) -> None:
+    """额度用尽不应被误认为短期限流或凭据错误。"""
+    response = httpx.Response(status, request=httpx.Request("POST", "https://example.org"),
+                              json={"error": {"code": "insufficient_quota", "message": "sensitive"}})
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        response.raise_for_status()
+    result = provider_health.model_failure(error.value)
+    assert result.code == "MODEL_QUOTA_EXHAUSTED"
+    assert "sensitive" not in str(result)
+
+
+def test_quota_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    """真实流式响应关闭前识别额度错误。"""
+    from time import monotonic
+
+    from app.services.image_understanding import request_image_text
+    from app.services.model_discovery import MediaDraft
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(
+        429, stream=httpx.ByteStream(b'{"error":{"code":"insufficient_quota"}}'),
+    ))
+    client = httpx.Client(transport=transport)
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
+    model = MediaDraft(kind="多模态", model="vl", url="https://example.org/v1")
+    with pytest.raises(ApplicationError) as failure:
+        request_image_text(b"test", "test", model, monotonic() + 10)
+    assert failure.value.code == "MODEL_QUOTA_EXHAUSTED"

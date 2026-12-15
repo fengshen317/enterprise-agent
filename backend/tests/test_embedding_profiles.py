@@ -399,3 +399,49 @@ async def test_worker_image_grants(
     await api.set_model_availability(profile.id, False, user)
     with pytest.raises(ApplicationError):
         await worker.image_connection(profile.id.hex, "vision")
+
+
+async def test_shared_image_roles(
+    embedding_factory: async_sessionmaker[AsyncSession], embedding_settings: Settings, tmp_path: Path,
+) -> None:
+    """仅开放多模态默认时也能作为视觉使用，撤销后智能模式保留正文。"""
+    from io import BytesIO
+    from unittest.mock import Mock
+    from zipfile import ZipFile
+
+    from app.services.image_understanding import ImagePolicy
+    from app.services.knowledge_native import NativeKnowledge
+
+    user = uuid4()
+    embedding_settings.integration_config_key_file = tmp_path / "api.key"
+    cipher_for(embedding_settings.integration_config_key_file, create=True)
+    embedding_settings.knowledge_native_enabled = True
+    api = ConfigService(embedding_factory, embedding_settings)
+    media = MediaDraft(url="https://vision.test/v1", model="demo", kind="多模态", api_key=SecretStr("old-secret"))
+    await api.save_media(media, user)
+    identifier = (await api.capabilities(admin=True)).options[0].id
+    await api.change_capability(CapabilityChange(role="multimodal", profile=identifier), user)
+    assert (await api.image_connection(identifier, "vision")).model == "demo"
+    with pytest.raises(ApplicationError):
+        await api.image_connection(identifier, "ocr")
+    await api.change_capability(CapabilityChange(role="multimodal", profile=None), user)
+    with pytest.raises(ApplicationError):
+        await api.image_connection(identifier, "vision")
+    native = NativeKnowledge(embedding_factory, embedding_settings, Mock(), Mock())
+    policy = ImagePolicy(mode="smart", vision=identifier)
+    data = BytesIO()
+    with ZipFile(data, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("word/document.xml", (
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:body><w:p><w:r><w:t>sample text</w:t></w:r></w:p></w:body></w:document>'
+        ))
+    embedding_settings.knowledge_tesseract_command = "tesseract"
+    chunks = await native.parse_content(data.getvalue(), "sample.docx", 512, 64, True, 1500, None, policy)
+    assert "sample text" in chunks[0].text
+    position = chunks[0].positions[0]
+    assert isinstance(position, dict) and "授权" in position["visual_warning"]
+    with pytest.raises(ApplicationError):
+        await native.parse_content(data.getvalue(), "sample.docx", 512, 64, True, 1500, None, ImagePolicy(
+            mode="deep", vision=identifier,
+        ))
