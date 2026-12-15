@@ -360,14 +360,27 @@
 
 .document-control .parse-config {
   display: grid;
-  grid-template-columns: minmax(0, 1.8fr) minmax(270px, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
   align-items: start;
-  max-width: 1280px;
+  max-width: none;
   container-type: inline-size;
   font-size: 14px;
 
-  &__main, &__side { display: grid; min-width: 0; gap: 16px; }
+  &__main, &__side, &__settings { display: grid; min-width: 0; gap: 16px; align-items: start; }
+  &__main { grid-template-columns: minmax(300px, 29%) minmax(0, 1fr); }
+  &__save, &__main > p { grid-column: 1 / -1; }
+  &__nav { display: flex; align-items: center; background: $surface; border-bottom: 1px solid $line; flex-wrap: wrap; }
+  &__nav select { max-width: 260px; margin: 8px; }
+  &__nav button { flex: 1; border: 0; padding: 16px 8px; border-radius: 0; }
+  &__nav button[aria-pressed=true] { color: $green; font-weight: 700; box-shadow: inset 0 -3px $green; }
+  &__settings .parse-config__card { padding: 15px; max-height: 70dvh; overflow: auto; }
+  &__settings .parse-config__presets { grid-template-columns: 1fr; }
+  &__settings .parse-config__presets button { display: flex; justify-content: flex-start; gap: 8px; }
+  &__sample input[type=file] { max-width: 100%; min-width: 0; }
+  &__empty { display: grid; min-height: 36dvh; align-content: center; justify-items: center; gap: 10px; text-align: center; border: 1px dashed $line; border-radius: 9px; padding: 20px; }
+  @container (max-width: 900px) { &__main { grid-template-columns: minmax(0, 1fr); } }
+
   &__options { display: flex; flex-wrap: wrap; gap: 12px; margin-block: 10px; }
   &__options label { display: flex; gap: 6px; align-items: center; }
   &__options input[type=checkbox] { width: 16px; height: 16px; accent-color: $green; }

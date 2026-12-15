@@ -79,10 +79,15 @@ def index_text(raw: str, positions: Sequence[object], *, limit: int = _DEFAULT_I
     """仅在图像证据前补充相邻的章节和图注，避免检索线索影响原文和引用。"""
     text = reading_text(raw, positions)
     pos = positions[0] if positions else None
-    if not isinstance(pos, dict) or not (pos.get("image") or pos.get("ocr") or pos.get("generated")):
+    if not isinstance(pos, dict) or not (pos.get("image") or pos.get("ocr") or pos.get("generated")
+                                         or pos.get("search_hints")):
         return text
     context: list[str] = []
     remaining = limit - len(text)
+    for hint in pos.get("search_hints", []):
+        if isinstance(hint, str) and len(hint) + 1 <= remaining and hint not in text and hint not in context:
+            context.append(hint)
+            remaining -= len(hint) + 1
     for key in ("section", "image_context"):
         value = pos.get(key)
         if isinstance(value, str) and (label := " ".join(value.split())[:_CONTEXT_LIMIT]):

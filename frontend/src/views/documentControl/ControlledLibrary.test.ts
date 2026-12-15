@@ -629,3 +629,36 @@ it('精细解析说明计费和断点续跑，明确试解析与入库处理范�
     view.unmount()
   }
 })
+
+it('应用简历模板并提取标题问题，试解析原文按段号与分块双向关联', async () => {
+  const source = [{ paragraph: 1, text: '原始项目甲' }, { paragraph: 2, text: '原始项目乙' }]
+  vi.mocked(knowledge.previewDocument).mockResolvedValue(source.map((_, i) => ({
+    available: true, content: '内容' + i, ordinal: i, positions: [{
+      word_source: i === 0 ? source : undefined, paragraph_start: i + 1, paragraph_end: i + 1,
+    }],
+  })))
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
+    await view.get('[aria-label="应用策略模板"]').setValue('简历与项目')
+    await view.findAll('button').find(button => button.text() === '信息提取')!.trigger('click')
+    await view.findAll('label').find(label => label.text().includes('生成标题检索问题'))!.get('input').setValue(true)
+    const input = view.get('[aria-label="试解析文件"]')
+    const file = new File(['demo'], '项目.docx')
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    await view.findAll('button').find(button => button.text() === '开始试解析')!.trigger('click')
+    await flushPromises()
+    expect(knowledge.previewDocument).toHaveBeenCalledWith('quality', file, expect.objectContaining({
+      max_chunk_characters: 384, long_span_overlap_characters: 0,
+      chunk_options: expect.objectContaining({ boundary: 'project', questions: true }),
+    }))
+    const buttons = view.findAll('.strategy-preview__panes button')
+    expect(buttons).toHaveLength(4)
+    await buttons[3].trigger('click')
+    expect(buttons[1].attributes('aria-pressed')).toBe('true')
+    await buttons[0].trigger('click')
+    expect(buttons[2].attributes('aria-pressed')).toBe('true')
+  } finally { view.unmount() }
+})

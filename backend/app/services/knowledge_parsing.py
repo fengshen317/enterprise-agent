@@ -41,8 +41,10 @@ from app.services.knowledge_figures import FigureStore, figure_notes, flow_scope
 from app.services.knowledge_layout import PageLayout, read_layout
 from app.services.knowledge_panels import panel_count, read_panel
 from app.services.knowledge_regions import PdfBounds, RelativeBox, parallel_images, screen_rows, screen_scale
+from app.services.knowledge_resume import ResumeSection, resume_sections
 from app.services.knowledge_review import ReviewQueue, Ticket, markdown_tables, regional_review
 from app.services.knowledge_review_batch import ReviewSession
+from app.services.knowledge_strategy import ChunkOptions, new_unit
 from app.services.knowledge_text import screen_evidence
 from app.services.knowledge_visual import VisualPage, VisualParsingError, recognize_visual_page
 from app.services.model_discovery import MediaDraft, image_generator
@@ -79,6 +81,7 @@ _OVERLAP_CHARS = 64
 _MAX_CONTEXT_CHARS = 128
 _CHUNK_STRATEGY_ID = "native-structure-v1"
 _chunk_characters: ContextVar[int] = ContextVar("knowledge_chunk_characters", default=_CHUNK_CHARS)
+_options: ContextVar[ChunkOptions | None] = ContextVar("chunk_options", default=None)
 _overlap_characters: ContextVar[int] = ContextVar("knowledge_overlap_characters", default=_OVERLAP_CHARS)
 _CHUNK_RULES = {
     "pdf": "按原件物理页切分。扫描页和带图页面的补充 OCR 单独记录，保留原件页码。",
@@ -107,7 +110,9 @@ _MD_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+|$)(.*)$")
 _MD_UNDERLINE = re.compile(r"^ {0,3}(=+|-+)\s*$")
 _MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _WORD_HEADING = re.compile(r"(?:heading\s*|标题\s*)([1-9])", re.IGNORECASE)
-_BREAK_CHARS = frozenset("\n\t 。！？；，.!?;")
+_SENTENCE_END = re.compile(r'(?:[。！？；]+|[.!?;](?=\s|[”’"]|$))[”’"」』）】]*')
+_SOFT_BREAK = re.compile(r"[，、]|,(?!\d)|\s")
+_PAGE_FOOTER = re.compile(r"(.{1,128}?)\s+(\d{1,4})\s*/\s*(\d{1,4})")
 _OCR_CJK_SPACES = re.compile(r"(?<=[\u3400-\u9fff\uf900-\ufaff])[ \t]+(?=[\u3400-\u9fff\uf900-\ufaff])")
 _PDF_PAGE_LABEL = re.compile(r"(?:(?:page|第)\s*)?\d+(?:\s*(?:页|/\s*\d+|of\s*\d+))?", re.IGNORECASE)
 _GRAPHIC_OPERATORS = {b"Do", b"INLINE IMAGE"}
@@ -158,6 +163,44 @@ def _image_groups(chunks: list[ParsedKnowledgeChunk], limit: int) -> tuple[dict[
                 reserve[group_start] = group_size
         previous = pos
     return reserve, labels
+
+
+def apply_strategy(chunks: list[ParsedKnowledgeChunk], options: ChunkOptions) -> None:
+    """仅借相邻同节正文，检索线索不改变引用正文与坐标。"""
+    positions = [c.positions[0] if c.positions and isinstance(c.positions[0], dict) else {} for c in chunks]
+    for i, pos in enumerate(positions):
+        table = pos.get("table") or pos.get("layout_type") == "image_table" or "row_start" in pos
+        image = pos.get("image") or pos.get("figure_id") or pos.get("ocr") or pos.get("generated")
+        count = options.table_sentences if table else options.image_sentences if image else 0
+        hints: list[str] = []
+        section = str(pos.get("section") or "").strip()
+        if count:
+            for j, field in ((i - 1, "before"), (i + 1, "after")):
+                if not 0 <= j < len(chunks):
+                    continue
+                other = positions[j]
+                if any(other.get(k) != pos.get(k) for k in ("page", "section", "panel")):
+                    continue
+                if any(k in other for k in ("table", "row_start", "image", "figure_id", "ocr", "generated")):
+                    continue
+                text = chunks[j].text.removeprefix(f"章节：{section}\n").strip()
+                sentences = re.split(r"(?<=[。！？；!?])|\n+", text)
+                lines = [s.strip() for s in sentences if s.strip()]
+                label = "".join(lines[-count:] if j < i else lines[:count])
+                if label and len(label) <= _MAX_CONTEXT_CHARS:
+                    pos[field] = label
+                    hints.append(label)
+        title = section.split(" / ")[-1] or chunks[i].text.split("\n")[0].strip()
+        if options.keywords:
+            words = re.findall(r"[A-Za-z][A-Za-z0-9_.-]{1,30}|[\u4e00-\u9fff]{2,12}", title)
+            pos["keywords"] = list(dict.fromkeys(words))[:5]
+            hints.extend(pos["keywords"])
+        if options.questions and 1 < len(title) <= 40:
+            question = f"{title}有哪些要点？"
+            pos["suggested_question"] = question
+            hints.append(question)
+        if hints:
+            pos["search_hints"] = hints
 
 
 def structure_chunks(chunks: list[ParsedKnowledgeChunk], parent_limit: int = 1500) -> list[ParsedKnowledgeChunk]:
@@ -431,18 +474,28 @@ def _decode_text(content: bytes) -> str:
 
 
 def _split_long_text(text: str, limit: int) -> Iterator[str]:
-    """仅切分超长单元，优先换行或标点，避免丢失边界上下文。"""
+    """先合并完整句，长句才按行或分句拆分；重叠预算不能制造半句开头。"""
     offset = 0
+    overlap = min(_overlap_characters.get(), limit // 2)
     while len(text) - offset > limit:
-        end = offset + limit
-        window = range(end - 1, offset + limit // 2, -1)
-        for separators in ("。！？\n", _BREAK_CHARS):
-            boundary = next((i for i in window if text[i] in separators), None)
-            if boundary is not None:
-                end = boundary + 1
-                break
+        cap = offset + limit
+        floor = offset + limit // 2
+        # 多看一个字符，避免把刚好落在上限的域名或小数点误判成句末。
+        ends = [m.end() for m in _SENTENCE_END.finditer(text, offset, cap + 1) if m.end() <= cap]
+        if ends and (ends[-1] > floor or len(text) - ends[-1] <= limit):
+            end = ends[-1]
+            start = next(i for i in ends if i >= end - overlap)
+            # 下一句过长时不让重复内容挤占新正文。
+            if start < end and not _SENTENCE_END.search(text, end, start + limit):
+                start = end
+        else:
+            line = text.rfind("\n", floor, cap)
+            soft = [m.end() for m in _SOFT_BREAK.finditer(text, floor, cap)]
+            end = line + 1 if line >= 0 else soft[-1] if soft else cap
+            # 无自然边界的连续长串仍按字符兜底，保留原有跨块检索能力。
+            start = end if line >= 0 or soft else end - overlap
         yield text[offset:end].strip()
-        offset = end - min(_overlap_characters.get(), limit // 2)
+        offset = start
     if remainder := text[offset:].strip():
         yield remainder
 
@@ -482,7 +535,9 @@ def _pack_spans(
         body = span.text.strip()
         if not body:
             continue
-        if pieces and (size + len(body) + 1 > limit or (range_key == "row" and span.first > last + 1)):
+        keep_title = first == heading_paragraph and len(pieces) == 1
+        boundary = range_key != "row" and not keep_title and new_unit(_options.get(), body)
+        if pieces and (boundary or size + len(body) + 1 > limit or (range_key == "row" and span.first > last + 1)):
             yield chunk("\n".join(pieces), first, last, last_column)
             pieces.clear()
             size = last_column = 0
@@ -517,6 +572,10 @@ def _prose_spans(lines: Sequence[str]) -> Iterator[_Span]:
     start = 0
     for index, line in enumerate(lines, 1):
         if line.strip():
+            options = _options.get()
+            if start and options and options.boundary in {"step", "project"} and new_unit(options, line.strip()):
+                yield _Span(start, index - 1, "\n".join(lines[start - 1 : index - 1]))
+                start = 0
             start = start or index
         elif start:
             yield _Span(start, index - 1, "\n".join(lines[start - 1 : index - 1]))
@@ -606,6 +665,8 @@ def _pdf_lines(text: str) -> Iterator[str]:
     group: list[str] = []
     for raw in text.splitlines():
         line = re.sub(r"^[\uf06c\uf0fc]\s+", "• ", raw.strip())
+        # 行尾连词后的英文通常是并列宾语，保留中英文之间的空格。
+        mixed = previous.endswith(("和", "与", "及", "或")) and re.match(r"[A-Za-z]", line)
         wraps = (
             len(previous) >= _PDF_WRAP_MIN_CHARS
             and not _numbered_heading(previous)
@@ -613,12 +674,12 @@ def _pdf_lines(text: str) -> Iterator[str]:
             and not _PDF_ITEM.match(line)
             and not re.search(r"[|\t]| {2,}|\.{4}", previous + line)
             and re.search(r'[\u3400-\u9fff，、“"（]$', previous)
-            and re.match(r"[\u3400-\u9fff，。；、）”]", line)
+            and (mixed or re.match(r"[\u3400-\u9fff，。；、）”]", line))
         )
         if group and not wraps:
             yield "".join(group)
             group.clear()
-        group.append(line)
+        group.append(" " + line if wraps and mixed else line)
         previous = line
     if group:
         yield "".join(group)
@@ -684,8 +745,19 @@ def _located(chunks: Iterable[ParsedKnowledgeChunk], layout: PageLayout | None) 
         yield chunk
 
 
-def _pdf_sections(text: str, location: dict[str, object]) -> Iterator[ParsedKnowledgeChunk]:
+def _pdf_sections(
+    text: str, location: dict[str, object], sections: Sequence[ResumeSection] = (),
+) -> Iterator[ParsedKnowledgeChunk]:
     """在物理页内保留编号小节边界，原件仍可按页定位。"""
+    if sections:
+        for part in sections:
+            origin = {**location, "section": part.title or "基本信息"}
+            if not part.items:
+                yield ParsedKnowledgeChunk(part.title, [origin])
+                continue
+            spans = (_Span(i, i, line) for i, line in enumerate(part.items))
+            yield from _pack_spans(spans, origin, context=part.title)
+        return
     stack: list[tuple[int, str]] = []
     section = ""
     pending: list[str] = []
@@ -700,7 +772,14 @@ def _pdf_sections(text: str, location: dict[str, object]) -> Iterator[ParsedKnow
             title = group[0].text.split("\t")[0]
             yield from _pack_spans(group, {**location, "layout_type": "toc", "section": title})
         return
-    for line in text.splitlines() if location.get("ocr") else _pdf_lines(text):
+    lines: Iterable[str] = text.splitlines()
+    if not location.get("ocr"):
+        if location.get("running_footer") and first == location.get("running_header"):
+            # 首页标题有检索价值，不能和下一行短标签拼成一个词。
+            lines = [first, *_pdf_lines(rest)]
+        else:
+            lines = _pdf_lines(text)
+    for line in lines:
         level = _numbered_heading(line.strip())
         if level:
             if pending:
@@ -949,6 +1028,25 @@ def _ocr_new_lines(recognized: str, original: str, *, preserve_rows: bool = Fals
     return lines
 
 
+def _pdf_margins(text: str, number: int, total: int, location: dict[str, object], titles: set[str]) -> str:
+    """页码、总页数和首尾标题三者同时匹配才隐藏页边信息，原值保留供核对。"""
+    if total < 2:
+        return text
+    first, _, rest = text.partition("\n")
+    body, _, last = rest.rpartition("\n")
+    footer = _PAGE_FOOTER.fullmatch(last.strip())
+    if not body.strip() or not footer or (int(footer[2]), int(footer[3])) != (number, total):
+        return text
+    title = re.sub(r"[\s/]+", "", first)
+    if not title or title != re.sub(r"[\s/]+", "", footer[1]):
+        return text
+    location.update(running_header=first.strip(), running_footer=last.strip())
+    if title in titles:
+        return body.strip()
+    titles.add(title)
+    return first.strip() + "\n" + body.strip()
+
+
 def _pdf_chunks(
     content: bytes, ocr: _OcrCommands | None, visual_service_url: str | None,
 ) -> Iterator[_Part]:
@@ -979,6 +1077,7 @@ def _pdf_chunks(
         mixed_count = 0
         deadline = 0.0
         layout_remaining = float(_LAYOUT_DOCUMENT_SECONDS)
+        titles: set[str] = set()
         for number, page in enumerate(reader.pages, 1):
             regions = None
             if ocr and (ocr.queue or ocr.layout_enabled) and not page.rotation:
@@ -987,6 +1086,8 @@ def _pdf_chunks(
             raw = page.extract_text(visitor_operand_before=regions.visit if regions else None)
             text = raw.replace("\x00", "").strip()
             location: dict[str, object] = {"kind": "pdf", "page": number}
+            text = _pdf_margins(text, number, len(reader.pages), location, titles)
+            sections = resume_sections(page, text)
             layout = None
             if ocr and ocr.layout_enabled and text and not page.rotation and layout_remaining > 0:
                 if source is None:
@@ -1000,7 +1101,7 @@ def _pdf_chunks(
                 layout_remaining -= elapsed
                 if deadline:
                     deadline += elapsed
-                if layout and not _PDF_MARGIN.fullmatch(text.splitlines()[0].strip()):
+                if layout and not sections and not _PDF_MARGIN.fullmatch(text.splitlines()[0].strip()):
                     text = layout.order(text)
             scan = not text or _PDF_PAGE_LABEL.fullmatch(text) is not None
             needs_ocr = False
@@ -1015,7 +1116,7 @@ def _pdf_chunks(
             elif ocr is not None:
                 needs_ocr = bool(page.images)
             if not needs_ocr or ocr is None:
-                yield from _located(_pdf_sections(text, location), layout)
+                yield from _located(_pdf_sections(text, location, sections), layout)
                 continue
             if scan:
                 ocr_count += 1
@@ -1108,7 +1209,7 @@ def _pdf_chunks(
                         continue
             if visual_chunks:
                 if not scan:
-                    yield from _located(_pdf_sections(text, location), layout)
+                    yield from _located(_pdf_sections(text, location, sections), layout)
                 yield from visual_chunks
                 continue
             local: Iterator[ParsedKnowledgeChunk]
@@ -1136,7 +1237,7 @@ def _pdf_chunks(
                 if recognized.strip() and _PDF_MARGIN.fullmatch(text):
                     supplement["running_header"] = text
                 else:
-                    yield from _located(_pdf_sections(text, location), layout)
+                    yield from _located(_pdf_sections(text, location, sections), layout)
                 local = _located(_pack_spans(
                     _prose_spans(_ocr_new_lines(recognized, text)), {"ocr_source": "image", **supplement, "ocr": True},
                 ), ocr.layout)
@@ -1482,6 +1583,27 @@ def _docx_body_chunks(
             yield first_image
             yield from recognized
     yield from paragraphs()
+
+
+def preview_word_blocks(content: bytes) -> list[dict[str, object]]:
+    """只为已通过格式与容量校验的试解析文件生成原文段落，沿用入库序号。"""
+    source: list[dict[str, object]] = []
+    paragraph = table = 0
+    with ZipFile(BytesIO(content)) as archive:
+        body = _read_xml(archive, "word/document.xml").find(_WORD_NS + "body")
+        if body is None:
+            return []
+        for block in _word_blocks(body):
+            if block.tag == _WORD_NS + "tbl":
+                table += 1
+                rows = ["\t".join(" ".join(map(_word_text, cell.iter(_WORD_NS + "p")))
+                                  for cell in row.findall(_WORD_NS + "tc"))
+                        for row in block.findall(_WORD_NS + "tr")]
+                source.append({"table": table, "text": "\n".join(rows)})
+            else:
+                paragraph += 1
+                source.append({"paragraph": paragraph, "text": _word_text(block)})
+    return source
 
 
 def docx_comparison_lines(content: bytes) -> Iterator[str]:
@@ -1995,6 +2117,7 @@ def parse_knowledge_document(
     structured: bool = False,
     parent_limit: int = 1500,
     reviews: ReviewSession | None = None,
+    chunk_options: ChunkOptions | None = None,
 ) -> list[ParsedKnowledgeChunk]:
     """从知识库原件生成文本及真实位置，遇到解析缺口时终止本次构建。
 
@@ -2031,6 +2154,7 @@ def parse_knowledge_document(
         raise KnowledgeParsingError("无效的原生分块配置")
     # 解析在线程中运行；ContextVar 使不同知识库的分块配置不会相互串用。
     chunk_token = _chunk_characters.set(max_chunk_characters)
+    options_token = _options.set(chunk_options)
     overlap_token = _overlap_characters.set(long_span_overlap_characters)
     chunks: list[ParsedKnowledgeChunk] = []
     if structured and ocr:
@@ -2064,6 +2188,7 @@ def parse_knowledge_document(
         resources.close()
         source.close()
         _chunk_characters.reset(chunk_token)
+        _options.reset(options_token)
         _overlap_characters.reset(overlap_token)
     if not chunks:
         raise KnowledgeParsingError("文件没有可用于建立索引的正文")
@@ -2083,4 +2208,6 @@ def parse_knowledge_document(
             }
     if ocr and ocr.fallback and chunks[0].positions and isinstance(chunks[0].positions[0], dict):
         chunks[0].positions[0]["visual_fallback"] = True
+    if chunk_options:
+        apply_strategy(chunks, chunk_options)
     return structure_chunks(chunks, parent_limit) if structured and extension in {".pdf", ".docx"} else chunks

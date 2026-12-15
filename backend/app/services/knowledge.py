@@ -241,6 +241,7 @@ class KnowledgeService:
                 long_span_overlap_characters=kb.native_overlap_characters,
                 visual_parse_enabled=kb.native_visual_enabled,
                 visual_profile_id=kb.native_visual_profile_id,
+                chunk_options=(kb.parser_config or {}).get("chunk_options"),
                 image_policy=(kb.parser_config or {}).get("image_policy"),
                 structure_enabled=(kb.parser_config or {}).get("structure_enabled", True),
                 parent_characters=(kb.parser_config or {}).get("parent_characters", 1500),
@@ -625,6 +626,7 @@ class KnowledgeService:
             "max_chunk_characters": kb.native_chunk_characters,
             "long_span_overlap_characters": kb.native_overlap_characters,
             "visual_parse_enabled": kb.native_visual_enabled,
+            "chunk_options": (kb.parser_config or {}).get("chunk_options"),
             "structure_enabled": (kb.parser_config or {}).get("structure_enabled", True),
             "parent_characters": (kb.parser_config or {}).get("parent_characters", 1500),
             "visual_profile_id": visual_profile_id,
@@ -816,6 +818,8 @@ class KnowledgeService:
                 kb.parser_config = {**(kb.parser_config or {}), "image_policy": policy.model_dump()}
             kb.parser_config = {**(kb.parser_config or {}), "structure_enabled": body.structure_enabled,
                                 "parent_characters": body.parent_characters}
+            if body.chunk_options is not None:
+                kb.parser_config = {**kb.parser_config, "chunk_options": body.chunk_options.model_dump()}
             kb.native_chunk_characters = body.max_chunk_characters
             kb.native_overlap_characters = body.long_span_overlap_characters
             kb.native_visual_enabled = body.visual_parse_enabled

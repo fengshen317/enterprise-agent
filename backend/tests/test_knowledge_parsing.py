@@ -433,3 +433,74 @@ def test_word_merged_grid() -> None:
     assert chunk.positions[0]["cells"] == [
         [1, 1, 2, 2, "模块"], [1, 3, 1, 1, "一"], [2, 3, 1, 1, "二"],
     ]
+
+
+def test_overlap_uses_complete_sentences() -> None:
+    """重叠上限落在数字或英文中间时，复用完整句，并避开排版折行。"""
+    text = "甲" * 170 + "。服务 50+ 名员工。" + "SOP " + "乙" * 36 + "。按工作空间权限和\nAgent " + "丙" * 92 + "。"
+    chunks = parse_knowledge_document("report.txt", text.encode(), max_chunk_characters=256,
+                                      long_span_overlap_characters=47)
+    assert len(chunks) == 2
+    assert chunks[0].text.endswith("乙。")
+    assert chunks[1].text == text[text.index("SOP"):]
+    assert chunks[0].text + chunks[1].text.split("。", 1)[1] == text
+
+
+def test_skip_partial_overlap() -> None:
+    """最后一句超出重叠预算时，宁可不重复也不从句中开始。"""
+    text = "甲" * 202 + "。安全要求" + "乙" * 100 + "。"
+    chunks = parse_knowledge_document("report.txt", text.encode(), max_chunk_characters=256)
+    assert [c.text for c in chunks] == [text[:203], text[203:]]
+
+
+def test_pdf_confirmed_running_margins() -> None:
+    """仅标题与带真实页码的页脚互证才去除，保留同页正文及来源。"""
+    content = _pdf(b"BT /F1 12 Tf 50 250 Td (Annual Plan) Tj 0 -20 Td (Body one) Tj "
+                   b"0 -20 Td (Annual / Plan 01 / 03) Tj ET",
+                   b"BT /F1 12 Tf 50 250 Td (Annual Plan) Tj 0 -20 Td (Body two) Tj "
+                   b"0 -20 Td (Annual / Plan 02 / 03) Tj ET",
+                   b"BT /F1 12 Tf 50 250 Td (Annual Plan) Tj 0 -20 Td (Body three) Tj "
+                   b"0 -20 Td (Other Plan 03 / 03) Tj ET")
+    first, second, third = parse_knowledge_document("report.pdf", content)
+    assert first.text == "Annual Plan\nBody one"
+    assert second.text == "Body two"
+    assert "Other Plan 03 / 03" in third.text
+    assert first.positions == [{"kind": "pdf", "page": 1, "running_header": "Annual Plan",
+                                "running_footer": "Annual / Plan 01 / 03"}]
+
+
+def test_resume_projects_follow_page_coordinates() -> None:
+    """标题先写入 PDF 时，正文不能全部落入最后一个项目。"""
+    pdf = _pdf(b"BT /F1 12 Tf 20 275 Td (Projects) Tj 0 -25 Td (Alpha 2021-2022) Tj "
+               b"0 -75 Td (Beta 2022-2023) Tj 0 -75 Td (Education) Tj "
+               b"0 -20 Td (University 2017-2021) Tj ET "
+               b"BT /F1 12 Tf 20 225 Td (First work.) Tj 0 -75 Td (Second work.) Tj ET")
+    chunks = parse_knowledge_document("resume.pdf", pdf, structured=True)
+    assert len(chunks) == 3
+    assert "First work." in chunks[0].text and "Second work." not in chunks[0].text
+    assert "Second work." in chunks[1].text and "Alpha" not in chunks[1].text
+    assert "University" in chunks[2].text
+    assert [c.positions[0]["parent_id"] for c in chunks] == [1, 2, 3]  # type: ignore[index]
+
+
+def test_resume_fallback_for_parallel_columns() -> None:
+    """左右栏同一基线上的正文不能按纵坐标误挂到同一个项目下。"""
+    pdf = _pdf(b"BT /F1 12 Tf 20 275 Td (Projects) Tj 0 -25 Td (Alpha 2021-2022) Tj "
+               b"0 -75 Td (Education) Tj 0 -25 Td (University 2017-2021) Tj ET "
+               b"BT /F1 12 Tf 175 225 Td (Side column.) Tj ET")
+    chunks = parse_knowledge_document("resume.pdf", pdf, structured=True)
+    assert len(chunks) == 1
+    assert "Side column." in chunks[0].text
+    position = chunks[0].positions[0]
+    assert isinstance(position, dict) and "section" not in position
+
+
+def test_resume_continuation_keeps_project_title() -> None:
+    """长项目按条目切分后，每个子块仍能单独识别所属项目。"""
+    pdf = _pdf(b"BT /F1 12 Tf 20 275 Td (Projects) Tj 0 -25 Td (Alpha 2021-2022) Tj "
+               b"0 -25 Td (" + b"A" * 150 + b".) Tj 0 -25 Td (" + b"B" * 150 + b".) Tj "
+               b"0 -25 Td (Education) Tj 0 -25 Td (University 2017-2021) Tj ET")
+    chunks = parse_knowledge_document("resume.pdf", pdf, structured=True, max_chunk_characters=256)
+    assert len(chunks) == 3
+    assert all(c.text.startswith("Projects / Alpha") and len(c.text) <= 256 for c in chunks[:2])
+    assert chunks[0].positions == chunks[1].positions

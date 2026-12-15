@@ -54,7 +54,7 @@ from app.services.image_understanding import ImagePolicy, Transcription, preview
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_figures import retrieval_positions
 from app.services.knowledge_objects import KnowledgeObjectRangeError, KnowledgeObjectRead
-from app.services.knowledge_parsing import KnowledgeParsingError
+from app.services.knowledge_parsing import KnowledgeParsingError, preview_word_blocks
 from app.services.knowledge_text import reading_override
 from app.services.ragflow_models import RagflowModelService
 
@@ -303,7 +303,7 @@ async def update_retrieval_settings(
 @router.post("/knowledge-bases/{kb_id}/document-preview")
 async def document_preview(
     kb_id: UUID, request: Request, response: Response, scope: ScopeDependency,
-    file: UploadFile, policy: Annotated[str, Form()],
+    file: UploadFile, policy: Annotated[str, Form()], include_source: Annotated[bool, Form()] = False,
 ) -> list[KnowledgeChunkItem]:
     """管理者按表单设置试读整份文件，不写入对象存储、版本或索引。"""
     response.headers["Cache-Control"] = "no-store"
@@ -351,10 +351,20 @@ async def document_preview(
     try:
         chunks = await native.parse_content(
             data, filename, settings.max_chunk_characters, settings.long_span_overlap_characters,
-            settings.structure_enabled, settings.parent_characters, url, image,
+            settings.structure_enabled, settings.parent_characters, url, image, chunk_options=settings.chunk_options,
         )
     except KnowledgeParsingError as exc:
         raise ApplicationError("KNOWLEDGE_PARSE_FAILED", str(exc)[:500], 422) from exc
+    if include_source:
+        # 仅响应主动要求原文对照的管理员，缩略图已在提取时限制单图与总量。
+        for chunk in chunks:
+            for pos in chunk.positions:
+                if isinstance(pos, dict) and pos.get("figure_jpeg"):
+                    pos["preview_jpeg"] = pos["figure_jpeg"]
+    if include_source and filename.lower().endswith(".docx") and chunks and chunks[0].positions:
+        first = chunks[0].positions[0]
+        if isinstance(first, dict):
+            first["word_source"] = await asyncio.to_thread(preview_word_blocks, data)
     return [KnowledgeChunkItem(content=c.text, ordinal=i, char_count=len(c.text),
                                reading_content=reading_override(c.text, c.positions),
                                positions=retrieval_positions(c.positions))

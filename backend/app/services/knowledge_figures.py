@@ -99,7 +99,7 @@ def retrieval_positions(positions: list[object], *, evidence: bool = False) -> l
     """图片和检索文本仅限索引内部，图标原始识别值不应随引用传给问答模型。"""
     private = {"figure_jpeg", "index_text"}
     if evidence:
-        private.update({"screen_icons", "screen_fields", "heading_anchor"})
+        private.update({"search_hints", "suggested_question", "screen_icons", "screen_fields", "heading_anchor"})
     return [{k: v for k, v in p.items() if k not in private} if isinstance(p, dict) else p for p in positions]
 
 

@@ -43,6 +43,7 @@ from app.services.knowledge_parsing import KnowledgeParsingError, ParsedKnowledg
 from app.services.knowledge_permissions import library_visible
 from app.services.knowledge_previews import KnowledgePreviews, convert_legacy_office
 from app.services.knowledge_review_batch import ReviewSession
+from app.services.knowledge_strategy import ChunkOptions
 from app.services.knowledge_text import chinese_anchors, evidence_weight, index_positions, index_text, reading_text
 from app.services.knowledge_vectors import KnowledgeVectors
 from app.services.knowledge_visual_profiles import KnowledgeVisualProfiles
@@ -157,6 +158,7 @@ class KnowledgeBuild:
     image_policy: ImagePolicy | None = None
     structure_enabled: bool = True
     parent_characters: int = 1500
+    chunk_options: ChunkOptions | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -489,6 +491,7 @@ class NativeKnowledge:
                 "long_span_overlap_characters": kb.native_overlap_characters,
                 "visual_parse_enabled": kb.native_visual_enabled,
                 "visual_profile_id": fallback_visual_profile_id,
+                "chunk_options": (kb.parser_config or {}).get("chunk_options"),
                 "structure_enabled": (kb.parser_config or {}).get("structure_enabled", True),
                 "parent_characters": (kb.parser_config or {}).get("parent_characters", 1500),
             }
@@ -558,7 +561,8 @@ class NativeKnowledge:
                     document_id=doc.id,
                     attempt=doc.index_attempt,
                     status="running",
-                    details={"structure_enabled": snapshot.get("structure_enabled", True),
+                    details={"chunk_options": snapshot.get("chunk_options"),
+                             "structure_enabled": snapshot.get("structure_enabled", True),
                              "parent_characters": snapshot.get("parent_characters", 1500),
                              "image_policy": snapshot.get("image_policy")},
                     max_chunk_characters=max_chunk_characters,
@@ -586,6 +590,8 @@ class NativeKnowledge:
                 visual_service_url=visual_service_url,
                 image_policy=ImagePolicy.model_validate(snapshot["image_policy"])
                 if visual_enabled and snapshot.get("image_policy") else None,
+                chunk_options=ChunkOptions.model_validate(snapshot["chunk_options"])
+                if snapshot.get("chunk_options") else None,
                 structure_enabled=bool(snapshot.get("structure_enabled", True)),
                 parent_characters=int(snapshot.get("parent_characters", 1500)),
             )
@@ -714,6 +720,7 @@ class NativeKnowledge:
         chunks = await self.parse_content(
             data, work.filename, work.max_chunk_characters, work.overlap_characters, work.structure_enabled,
             work.parent_characters, work.visual_service_url, work.image_policy, reviews=reviews,
+            chunk_options=work.chunk_options,
         )
         parse_seconds = perf_counter() - started
         if not chunks:
@@ -725,6 +732,7 @@ class NativeKnowledge:
     async def parse_content(
         self, data: bytes, filename: str, size: int, overlap: int, structured: bool,
         parent_limit: int, visual_url: str | None, policy: ImagePolicy | None, *, reviews: ReviewSession | None = None,
+        chunk_options: ChunkOptions | None = None,
     ) -> list[ParsedKnowledgeChunk]:
         """试解析和正式任务共用同一个解析器。"""
         try:
@@ -773,7 +781,7 @@ class NativeKnowledge:
                 image_runtime=runtime,
                 max_chunk_characters=size,
                 long_span_overlap_characters=overlap,
-                reviews=reviews,
+                reviews=reviews, chunk_options=chunk_options,
             )
         finally:
             # asyncio 取消等待并不会终止工作线程，显式阻止超时任务继续外发下一批。

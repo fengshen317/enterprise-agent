@@ -70,7 +70,15 @@ export async function previewImage(kb: string, image: File, role: string, policy
     text: string; description: string
   }
 }
+export interface ChunkOptions {
+  boundary: 'section' | 'step' | 'project' | 'paragraph'
+  image_sentences: number
+  table_sentences: number
+  keywords: boolean
+  questions: boolean
+}
 export interface NativeParseSettings {
+  chunk_options?: ChunkOptions | null
   structure_enabled?: boolean
   parent_characters?: number
   image_policy?: ImagePolicy | null
@@ -80,11 +88,14 @@ export interface NativeParseSettings {
   visual_profile_id?: string | null
 }
 
+// 试解析同步等待 OCR 与图表复核完成，普通上传仍使用原来的超时。
+const PREVIEW_TIMEOUT_MS = 480_000
 export async function previewDocument(kb: string, file: File, policy: NativeParseSettings): Promise<KnowledgeChunkItem[]> {
   const form = new FormData()
   form.append('file', file)
+  form.append('include_source', 'true')
   form.append('policy', JSON.stringify(policy))
-  const result = await requestForm('/api/knowledge-bases/' + encodeURIComponent(kb) + '/document-preview', form)
+  const result = await requestForm('/api/knowledge-bases/' + encodeURIComponent(kb) + '/document-preview', form, { timeoutMs: PREVIEW_TIMEOUT_MS })
   if (!Array.isArray(result)) return invalid()
   return result as KnowledgeChunkItem[]
 }

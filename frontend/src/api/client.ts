@@ -125,6 +125,7 @@ const FORM_TIMEOUT_MS = 60_000
 const MAX_UPLOAD_MS = 10 * FORM_TIMEOUT_MS
 
 interface FormRequestOptions {
+  timeoutMs?: number
   headers?: Record<string, string>
   onProgress?: (fraction: number) => void
 }
@@ -182,7 +183,7 @@ export async function requestForm(path: string, form: FormData, options?: FormRe
     }
   }
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), FORM_TIMEOUT_MS)
+  const timeout = setTimeout(() => controller.abort(), options?.timeoutMs ?? FORM_TIMEOUT_MS)
   try {
     const response = await fetch(API_BASE_URL + path, {
       method: 'POST',

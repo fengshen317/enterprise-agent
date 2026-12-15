@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.services.image_understanding import ImagePolicy
+from app.services.knowledge_strategy import ChunkOptions
 from app.services.model_discovery import CapabilityOptions
 
 CHUNKER_COMPONENT = "GeneralChunker:SixApplesFall"
@@ -329,6 +330,7 @@ class NativeParseSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     max_chunk_characters: int = Field(ge=256, le=2048)
     long_span_overlap_characters: int = Field(ge=0, le=128)
+    chunk_options: ChunkOptions | None = None
     image_policy: ImagePolicy | None = None
     structure_enabled: bool = True
     parent_characters: int = Field(default=1500, ge=512, le=6000)
