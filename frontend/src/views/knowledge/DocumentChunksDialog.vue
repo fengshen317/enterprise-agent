@@ -1,25 +1,18 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import type { KnowledgeChunkItem, KnowledgeDocument } from '../../api/knowledge'
+import { watch } from 'vue'
+import type { KnowledgeDocument } from '../../api/knowledge'
 import ControlChunks from '../documentControl/ControlChunks.vue'
 import DocumentPreview from './DocumentPreview.vue'
+import { useChunkComparison } from './useChunkComparison'
 
-defineProps<{ document: KnowledgeDocument }>()
+const props = defineProps<{ document: KnowledgeDocument }>()
 const emit = defineEmits<{ close: [] }>()
-const selectedChunk = ref<KnowledgeChunkItem>()
-const selectedNumber = ref<number | null>(null)
-const mobilePane = ref<'original' | 'chunks'>('chunks')
+const {
+  sourcePage, pageText, selectedChunk, selectedChunkNumber, mobilePane,
+  selectChunk, clearSelectedChunk, resetComparison, syncSource,
+} = useChunkComparison('chunks')
 
-function selectChunk(chunk: KnowledgeChunkItem, number: number): void {
-  selectedChunk.value = chunk
-  selectedNumber.value = number
-  mobilePane.value = 'original'
-}
-
-function clearSelectedChunk(): void {
-  selectedChunk.value = undefined
-  selectedNumber.value = null
-}
+watch(() => props.document.id, resetComparison)
 </script>
 
 <template>
@@ -69,16 +62,22 @@ function clearSelectedChunk(): void {
         :data-mobile-pane="mobilePane"
       >
         <DocumentPreview
+          :key="'original-' + document.id"
           :document="document"
           :selected-chunk="selectedChunk"
+          :selected-number="selectedChunkNumber"
           interactive-pdf
+          comparing
           embedded
+          @source-page="syncSource"
         />
         <ControlChunks
           :key="document.id"
           :document-id="document.id"
           :version-number="document.version_number ?? 1"
-          :selected-number="selectedNumber"
+          :selected-number="selectedChunkNumber"
+          :source-page="sourcePage"
+          :page-text="pageText"
           @select="selectChunk"
           @clear="clearSelectedChunk"
         />
@@ -89,28 +88,16 @@ function clearSelectedChunk(): void {
 
 <style scoped lang="scss">
 @use '../../styles/variables' as *;
+@use '../../styles/chunk-comparison';
 .chunks-dialog {
   position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center;
-  padding: 16px; background: rgba($ink, .5);
-  &__panel { width: min(1260px, 100%); max-height: 94dvh; display: flex; flex-direction: column; overflow: hidden; border-radius: $panel-radius; background: $surface; }
-  &__header { display: flex; justify-content: space-between; gap: 12px; padding: 16px 20px; border-bottom: 1px solid $line; }
+  padding: 8px; background: rgba($ink, .5);
+  &__panel { width: 100%; height: calc(100dvh - 16px); display: flex; flex-direction: column; overflow: hidden; border-radius: $panel-radius; background: $surface; }
+  &__header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 9px 16px; border-bottom: 1px solid $line; }
   &__header h2 { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
   &__header p { margin: 5px 0 0; color: $muted; font-size: 12px; }
   &__header button { width: 40px; height: 40px; border: 0; background: transparent; font-size: 23px; color: $muted; }
-  &__body { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(310px, 1fr); gap: 16px; min-height: 0; padding: 16px 20px; overflow: auto; }
-  &__body :deep(.document-preview__reader) { height: min(68dvh, 820px); }
-  &__body :deep(.control-chunks) { min-width: 0; padding: 0; border: 0; }
-  &__body :deep(.control-chunks__list) { max-height: min(54dvh, 690px); }
-  &__switch { display: none; }
-}
-@media (max-width: 900px) {
-  .chunks-dialog__switch {
-    display: flex; gap: 6px; padding: 10px 16px 0;
-    button { min-height: 42px; padding: 7px 14px; border: 1px solid $line; border-radius: 6px; background: $surface; color: $ink; }
-    button[aria-pressed='true'] { background: $selection; border-color: $green; color: $green; }
-  }
-  .chunks-dialog__body { display: block; padding: 10px 16px 16px; }
-  .chunks-dialog__body[data-mobile-pane='original'] :deep(.control-chunks),
-  .chunks-dialog__body[data-mobile-pane='chunks'] :deep(.document-preview) { display: none; }
+  &__body { @include chunk-comparison.panes; padding: 10px 14px 14px; }
+  &__switch { @include chunk-comparison.switcher; padding: 10px 14px 0; margin-bottom: 0; }
 }
 </style>

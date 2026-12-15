@@ -52,7 +52,7 @@ export interface KnowledgeBase {
   updated_at: string
 }
 export interface ImagePolicy {
-  mode: 'basic' | 'smart' | 'deep' | 'custom'
+  mode: 'basic' | 'smart' | 'precise' | 'deep' | 'custom'
   ocr?: string | null
   vision: string | null
   multimodal: string | null
@@ -247,6 +247,7 @@ export interface KnowledgeFolder {
 }
 export interface KnowledgeChunkItem {
   content: string
+  reading_content?: string | null
   available: boolean
   ordinal?: number | null
   char_count?: number | null
@@ -617,6 +618,13 @@ export async function readDocumentText(id: string, signal: AbortSignal): Promise
   } finally {
     await reader.cancel().catch(() => {})
   }
+}
+
+export function chunkFigureUrl(id: string, runId: string, ordinal: number): string {
+  return scopedApiUrl(
+    '/api/knowledge-documents/' + encodeURIComponent(id) + '/chunks/' + ordinal + '/figure',
+    new URLSearchParams({ index_run_id: runId }),
+  )
 }
 
 export async function listDocumentChunks(id: string, offset = 0, limit = 20, indexRunId?: string, signal?: AbortSignal): Promise<KnowledgeChunkPage> {

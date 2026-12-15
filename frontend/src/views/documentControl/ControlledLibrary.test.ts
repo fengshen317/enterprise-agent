@@ -611,3 +611,21 @@ it('资料员可创建在线文档，候选快照的送审按钮遵循服务端�
   expect(view.get('dialog').text()).not.toContain('暂无其他可用审批人')
   view.unmount()
 })
+
+it('精细解析说明计费和断点续跑，明确试解析与入库处理范围', async () => {
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
+    const mode = view.get('#image-mode')
+    expect(mode.text()).toContain('精细解析')
+    await mode.setValue('precise')
+    expect(view.text()).toContain('断点续跑')
+    expect(view.text()).toContain('用量')
+    expect(view.text()).toContain('按智能模式试解析')
+    await mode.setValue('basic')
+    expect(view.text()).not.toContain('本次按智能模式试解析')
+  } finally {
+    view.unmount()
+  }
+})

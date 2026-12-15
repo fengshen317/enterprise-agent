@@ -2,8 +2,9 @@
 import { computed } from 'vue'
 import type { KnowledgeChunkItem } from '../../api/knowledge'
 import { knowledgeLocation } from '../../utils/knowledgeLocation'
+import ChunkReading from './ChunkReading.vue'
 
-const props = defineProps<{ chunks: KnowledgeChunkItem[]; selectedNumber?: number | null }>()
+const props = defineProps<{ raw?: boolean; chunks: KnowledgeChunkItem[]; selectedNumber?: number | null }>()
 const emit = defineEmits<{ select: [item: KnowledgeChunkItem, number: number] }>()
 const parents = computed(() => {
   const groups = new Map<number, {
@@ -17,7 +18,8 @@ const parents = computed(() => {
     const source = pos.page ? knowledgeLocation(item.positions).label : ''
     const title = typeof pos.section === 'string' ? pos.section : source || '正文'
     const parent = groups.get(pos.parent_id) ?? { title, source: source === title ? '' : source, children: [] }
-    const kind = pos.generated ? '模型描述' : pos.image ? '图片' : pos.table ? '表格' : pos.ocr ? 'OCR' : '正文'
+    const kind = pos.layout_type === 'flow_edges' ? '连线解读' : pos.layout_type === 'image_table' ? '图片表格'
+      : pos.generated ? '模型描述' : pos.image ? '图片' : pos.table ? '表格' : pos.ocr ? 'OCR' : '正文'
     parent.children.push({ item, number: (item.ordinal ?? index) + 1, kind })
     groups.set(pos.parent_id, parent)
   })
@@ -48,7 +50,10 @@ const parents = computed(() => {
         @click="emit('select', child.item, child.number)"
       >
         <small>#{{ child.number }} {{ child.kind }}</small>
-        <span>{{ child.item.content }}</span>
+        <ChunkReading
+          :item="child.item"
+          :raw="raw"
+        />
       </button>
     </details>
   </section>
@@ -75,7 +80,8 @@ const parents = computed(() => {
   }
   button {
     display: grid;
-    grid-template-columns: 5.3em 1fr;
+    grid-template-columns: 5.3em minmax(0, 1fr);
+    > :not(small) { grid-column: 2; min-width: 0; }
     margin-left: 14px;
     width: calc(100% - 14px);
     padding: 9px;

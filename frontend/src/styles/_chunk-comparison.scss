@@ -1,0 +1,42 @@
+@use './variables' as *;
+
+// 两个入口保持相同的阅读宽度和滚动边界，宽表只在表格内部横向滚动。
+@mixin panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1.04fr) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  :deep(.document-preview) { min-width: 0; min-height: 0; overflow: auto; }
+  :deep(.document-preview__reader) { height: auto; flex: 1; min-height: 160px; }
+  :deep(.control-chunks) {
+    display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: auto;
+    gap: 0; padding: 0; border: 1px solid $line; border-radius: $panel-radius; background: $surface;
+  }
+  :deep(.control-chunks__header), :deep(.document-preview__toolbar) {
+    min-height: 52px; padding: 7px 12px; border-top: 0;
+  }
+  :deep(.control-chunks__list) { border: 0; padding: 0; border-radius: 0; }
+  :deep(.control-chunks__item), :deep(.control-structure) { padding: 12px; }
+  :deep(.control-chunks__list), :deep(.control-structure) {
+    flex: 1; min-height: 148px; max-height: none;
+  }
+  :deep(.control-chunks__status) { background: $paper; border-bottom: 1px solid $line; }
+  @media (max-width: $knowledge-stack-width) {
+    display: flex; flex-direction: column; gap: 0;
+    :deep(.document-preview), :deep(.control-chunks) { flex: 1; }
+    &[data-mobile-pane='original'] :deep(.control-chunks),
+    &[data-mobile-pane='chunks'] :deep(.document-preview) { display: none; }
+  }
+}
+
+@mixin switcher {
+  display: none;
+  @media (max-width: $knowledge-stack-width) {
+    display: flex; gap: 6px; margin-bottom: 10px;
+    button { min-height: 42px; padding: 7px 14px; border: 1px solid $line; border-radius: 6px; background: $surface; color: $ink; }
+    button[aria-pressed='true'] { background: $selection; border-color: $green; color: $green; }
+  }
+}

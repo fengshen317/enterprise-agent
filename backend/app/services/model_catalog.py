@@ -107,10 +107,15 @@ def list_model_providers() -> list[ModelProviderPreset]:
 
 def _check_response(status: int) -> None:
     """把上游失败转成固定提示，避免返回上游正文或凭据。"""
-    if status in {401, 403}:
-        raise ApplicationError("MODEL_CATALOG_AUTH_DENIED", "厂商拒绝了请求，请检查 API Key、区域和权限", 422)
+    if status == 401:
+        raise ApplicationError("MODEL_CATALOG_AUTH_DENIED",
+                               "认证失败（401），请核对 API Key 是否正确、已失效或与服务地址不匹配", 422)
+    if status == 403:
+        raise ApplicationError("MODEL_CATALOG_FORBIDDEN", "目录访问被拒绝（403），请检查权限、区域和访问限制", 422)
+    if 500 <= status < 600:
+        raise ApplicationError("MODEL_CATALOG_SERVER", f"服务商异常（{status}），请稍后重试", 502)
     if status == 429:
-        raise ApplicationError("MODEL_CATALOG_RATE_LIMITED", "厂商限制了请求频率，请稍后重试", 429)
+        raise ApplicationError("MODEL_CATALOG_RATE_LIMITED", "服务商限流（429），请检查调用频率和额度", 429)
     if status != 200:
         raise ApplicationError(
             "MODEL_CATALOG_UNAVAILABLE", "厂商暂时无法返回模型列表，可稍后重试或手动填写模型 ID", 502

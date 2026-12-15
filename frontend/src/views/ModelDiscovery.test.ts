@@ -1,11 +1,11 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { expect, it, vi } from 'vitest'
 import ModelDiscovery from './ModelDiscovery.vue'
-import { measureVector, readModels, rotateProviderKey, saveMedia } from '../api/modelDiscovery'
+import { checkProvider, measureVector, readModels, rotateProviderKey, saveMedia } from '../api/modelDiscovery'
 
 vi.mock('../api/modelDiscovery', async importOriginal => ({
   ...await importOriginal<typeof import('../api/modelDiscovery')>(),
-  keyPreview: vi.fn().mockResolvedValue('abcd••••••••1234'),
+  checkProvider: vi.fn(), keyPreview: vi.fn().mockResolvedValue('abcd••••••••1234'),
   rotateProviderKey: vi.fn(), saveMedia: vi.fn(), mediaModels: vi.fn().mockResolvedValue([]), readModels: vi.fn(), measureVector: vi.fn(),
 }))
 
@@ -107,5 +107,23 @@ it('跨筛选只保存勾选的模型，部分失败只保留失败项', async (
   expect(view.text()).toContain('已选 1 个')
   expect(view.get<HTMLInputElement>('[aria-label="视觉"]').element.checked).toBe(true)
   expect(view.text()).toContain('1 个未确认保存')
+  view.unmount()
+})
+
+it('手动检测沿用已保存的密钥，失败时保留当前模型勾选', async () => {
+  const url = 'https://example.test/v1'
+  vi.mocked(readModels).mockResolvedValue([{ id: 'text-one', kind: '语言', inferred: false,
+    context: null, max_input: null, max_output: null, dimensions: null }])
+  vi.mocked(checkProvider).mockResolvedValue({ code: 'MODEL_CATALOG_AUTH_DENIED', checked_at: '2026-12-15T00:00:00Z',
+    message: '认证失败（401）', count: 0 })
+  const view = mount(ModelDiscovery, { props: { sources: [{ id: 'provider-key:test', name: '测试' }] } })
+  view.vm.connect(url)
+  await flushPromises()
+  await view.get('[aria-label="text-one"]').setValue(true)
+  await view.get('[aria-label="检测连接"]').trigger('click')
+  await flushPromises()
+  expect(checkProvider).toHaveBeenCalledWith(url, 'provider-key:test')
+  expect(view.text()).toContain('认证失败（401）')
+  expect(view.text()).toContain('已选 1 个')
   view.unmount()
 })

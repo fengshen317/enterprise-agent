@@ -6,10 +6,11 @@ import {
 } from '../../api/documentControl'
 import {
   getDocumentPreviewPageCount, getDocumentVersionDiff, getKnowledgeDocument, listDocumentVersions, parseKnowledgeDocument,
-  type DocumentVersionDiff, type KnowledgeChunkItem, type KnowledgeDocument,
+  type DocumentVersionDiff, type KnowledgeDocument,
 } from '../../api/knowledge'
 import { getOfficeComparison, type OfficeComparison } from '../../api/knowledgeEditing'
 import DocumentPreview from '../knowledge/DocumentPreview.vue'
+import { useChunkComparison } from '../knowledge/useChunkComparison'
 import { progressLabel, timeLabel } from '../knowledge/knowledgeUi'
 import ControlChunks from './ControlChunks.vue'
 import ControlDialog from './ControlDialog.vue'
@@ -134,9 +135,15 @@ const baseline = computed(() => {
 const baselineVersion = computed(() => versions.value.find(item => item.id === baseline.value))
 const tab = ref<'original' | 'diff'>(props.review?.expected_current_id ? 'diff' : 'original')
 const showChunks = ref(false)
-const selectedChunk = ref<KnowledgeChunkItem>()
-const selectedChunkNumber = ref<number | null>(null)
-const mobilePane = ref<'original' | 'chunks'>('original')
+const reading = computed(() => showChunks.value && tab.value === 'original')
+const {
+  sourcePage, pageText, selectedChunk, selectedChunkNumber, mobilePane,
+  selectChunk, clearSelectedChunk, resetComparison, syncSource,
+} = useChunkComparison('original')
+
+watch(reading, enabled => {
+  if (!enabled) resetComparison()
+})
 const chunksPanelId = useId()
 const content = ref<DocumentVersionDiff>()
 const contentLoading = ref(false)
@@ -255,18 +262,8 @@ function selectVersion(event: Event): void {
   waiverReason.value = ''
 }
 
-function clearSelectedChunk(): void {
-  selectedChunk.value = undefined
-  selectedChunkNumber.value = null
-}
-
-function selectChunk(chunk: KnowledgeChunkItem, number: number): void {
-  selectedChunk.value = chunk
-  selectedChunkNumber.value = number
-  mobilePane.value = 'original'
-}
-
 function toggleChunks(): void {
+  tab.value = 'original'
   showChunks.value = !showChunks.value
   mobilePane.value = showChunks.value ? 'chunks' : 'original'
   if (!showChunks.value) clearSelectedChunk()
@@ -562,11 +559,22 @@ onBeforeUnmount(() => { alive = false })
 
 <template>
   <ControlDialog
-    :title="review ? '审批工作单' : receipt ? '收文详情' : '文件详情'"
+    :class="{ 'control-dialog--reader': reading }"
+    :title="reading ? '原文与分块 · ' + selected?.name : review ? '审批工作单' : receipt ? '收文详情' : '文件详情'"
     :busy="busy"
     wide
     @close="emit('close')"
   >
+    <template #actions>
+      <button
+        v-if="reading"
+        type="button"
+        class="document-control__leave-reader"
+        @click="toggleChunks"
+      >
+        收起分块明细
+      </button>
+    </template>
     <p
       v-if="loadError"
       class="document-control__error"
@@ -587,7 +595,10 @@ onBeforeUnmount(() => { alive = false })
       正在读取文件…
     </p>
     <template v-if="selected">
-      <div class="document-control__version-head">
+      <div
+        v-show="!reading"
+        class="document-control__version-head"
+      >
         <div>
           <h3>{{ selected.name }}</h3>
           <div class="document-control__meta">
@@ -621,6 +632,7 @@ onBeforeUnmount(() => { alive = false })
         </div>
       </div>
       <section
+        v-show="!reading"
         class="document-control__flow"
         aria-label="文件发布流程"
       >
@@ -820,19 +832,20 @@ onBeforeUnmount(() => { alive = false })
         {{ historyError }}
       </p>
       <p
-        v-if="revision?.comment"
+        v-if="!reading && revision?.comment"
         class="document-control__comment"
       >
         {{ activeStatus === 'returned' ? '退回理由' : '审批意见' }} · {{ revision.comment }}
       </p>
       <p
-        v-if="selected.change_summary"
+        v-if="!reading && selected.change_summary"
         class="document-control__comment"
       >
         变更说明 · {{ selected.change_summary }}
       </p>
       <details
         v-if="canManage"
+        v-show="!reading"
         :open="selected.status === 'failed'"
         class="document-control__parsing"
         aria-label="解析诊断"
@@ -915,10 +928,14 @@ onBeforeUnmount(() => { alive = false })
       </details>
       <div
         class="document-control__workspace"
+        :data-reading="reading"
         :class="{ 'document-control__workspace--action': !showChunks && (canReview || canSubmit || receipt || (canPublish && activeStatus === 'approved')) }"
       >
         <div class="document-control__reading">
-          <div class="document-control__toolbar document-control__toolbar--version">
+          <div
+            v-show="!reading"
+            class="document-control__toolbar document-control__toolbar--version"
+          >
             <div
               class="document-control__segments"
               aria-label="文件详情视图"
@@ -937,7 +954,7 @@ onBeforeUnmount(() => { alive = false })
                 :aria-controls="showChunks ? chunksPanelId : undefined"
                 @click="toggleChunks"
               >
-                {{ showChunks ? '收起分块明细' : '查看分块明细' }}
+                查看分块明细
               </button>
               <button
                 v-if="canCompare"
@@ -998,8 +1015,11 @@ onBeforeUnmount(() => { alive = false })
               :document="selected"
               :initial-page="selected.id === documentId ? initialPage : undefined"
               :selected-chunk="selectedChunk"
+              :selected-number="selectedChunkNumber"
+              :comparing="reading"
               interactive-pdf
               embedded
+              @source-page="syncSource"
             />
             <ControlChunks
               v-if="showChunks"
@@ -1008,6 +1028,8 @@ onBeforeUnmount(() => { alive = false })
               :document-id="selected.id"
               :version-number="selected.version_number ?? 1"
               :selected-number="selectedChunkNumber"
+              :source-page="sourcePage"
+              :page-text="pageText"
               @select="selectChunk"
               @clear="clearSelectedChunk"
             />
@@ -1203,7 +1225,10 @@ onBeforeUnmount(() => { alive = false })
             文件正在解析，完成后自动更新此页。
           </p>
         </div>
-        <div class="document-control__decision">
+        <div
+          v-show="!reading"
+          class="document-control__decision"
+        >
           <h3 v-if="canReview || canSubmit || receipt || (canPublish && activeStatus === 'approved')">
             {{ receipt ? '收文确认' : canReview ? '处理审批' : canSubmit ? '提交版本' : '发布与发放' }}
           </h3>
@@ -1346,21 +1371,27 @@ onBeforeUnmount(() => { alive = false })
 
 <style scoped lang="scss">
 @use '../../styles/variables' as *;
+@use '../../styles/chunk-comparison';
 
+.document-control__leave-reader {
+  flex: none; border: 1px solid $line; color: $green; background: $surface;
+  border-radius: $control-radius; padding: 7px 12px; cursor: pointer;
+}
 .document-control__source-review {
   min-width: 0;
   margin-top: 12px;
 
   &--split {
-    display: grid;
-    grid-template-columns: minmax(0, 1.7fr) minmax(310px, 1fr);
-    gap: 16px;
-    align-items: start;
+    @include chunk-comparison.panes;
+    margin-top: 0;
+    min-height: 320px;
   }
-  &--split :deep(.document-preview__reader) { height: min(68dvh, 820px); }
-  &--split :deep(.control-chunks) { min-width: 0; padding: 0; border: 0; }
-  &--split :deep(.control-chunks__list) { max-height: min(54dvh, 690px); }
-  &-switch { display: none; }
+  &-switch { @include chunk-comparison.switcher; }
+}
+
+.document-control__workspace[data-reading='true'] {
+  &, .document-control__reading { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .document-control__toolbar--version { margin: 0 0 8px; }
 }
 
 .document-control__workspace {
@@ -1431,14 +1462,4 @@ onBeforeUnmount(() => { alive = false })
   li { display: grid; gap: 2px; color: $ink; font-size: 11px; }
 }
 
-@media (max-width: 900px) {
-  .document-control__source-review--split { display: block; }
-  .document-control__source-review-switch {
-    display: flex; gap: 6px; margin-bottom: 10px;
-    button { min-height: 42px; padding: 7px 14px; border: 1px solid $line; border-radius: 6px; background: $surface; color: $ink; }
-    button[aria-pressed='true'] { background: $selection; border-color: $green; color: $green; }
-  }
-  .document-control__source-review--split[data-mobile-pane='original'] :deep(.control-chunks),
-  .document-control__source-review--split[data-mobile-pane='chunks'] :deep(.document-preview) { display: none; }
-}
 </style>

@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { addModelProfile } from '../api/config'
 import { saveKnowledgeVisualSettings, saveNativeEmbeddingSettings } from '../api/knowledgeModel'
-import { keyPreview, measureVector, modelLimits, rotateProviderKey, readModels, saveMedia, type CatalogItem } from '../api/modelDiscovery'
+import { checkProvider, type ProviderReport, keyPreview, measureVector, modelLimits, rotateProviderKey, readModels, saveMedia, type CatalogItem } from '../api/modelDiscovery'
 
 const props = defineProps<{ linked?: string[]; sources?: { id: string; name: string }[] }>()
 const changing = ref(false)
@@ -29,6 +29,7 @@ async function rotate() {
   error.value = message.value = ''
   try {
     const count = await rotateProviderKey(base.value, replacement.value.trim())
+    publish({ checked_at: new Date().toISOString(), count: 0, code: 'OK', message: '新密钥已通过目录验证' })
     cancelChange()
     catalog.value = []
     checked.value = []
@@ -41,7 +42,7 @@ async function rotate() {
   } finally { busy.value = '' }
 }
 const source = ref('')
-const emit = defineEmits<{ assign: [item: CatalogItem, kind: string]; connected: [address: string]; saved: [target: 'enterprise' | 'embedding' | 'visual'] }>()
+const emit = defineEmits<{ health: [source: string, report: ProviderReport]; assign: [item: CatalogItem, kind: string]; connected: [address: string]; saved: [target: 'enterprise' | 'embedding' | 'visual'] }>()
 const connected = ref('')
 const url = ref('')
 function connect(address: string) {
@@ -85,6 +86,24 @@ const search = ref('')
 const matches = computed(() => catalog.value.filter(item => (!onlyChecked.value || checked.value.includes(item.id)) && (!filter.value || item.kind === filter.value)
   && item.id.toLowerCase().includes(search.value.trim().toLowerCase())))
 const busy = ref('')
+const health = ref<ProviderReport>()
+function publish(report: ProviderReport) {
+  if (!source.value) return
+  health.value = report
+  emit('health', source.value, report)
+}
+async function diagnose() {
+  const refId = source.value
+  if (!refId || busy.value || changing.value) return
+  busy.value = 'health'
+  error.value = message.value = ''
+  try {
+    const report = await checkProvider(base.value, refId)
+    if (refId === source.value) publish(report)
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '连接检测未完成'
+  } finally { busy.value = '' }
+}
 defineExpose({ connect, busy })
 const error = ref('')
 const message = ref('')
@@ -100,7 +119,7 @@ watch([url, key, source], () => {
   filter.value = search.value = error.value = message.value = ''
 })
 watch(url, () => { cancelChange(); key.value = source.value = '' })
-watch(source, () => { key.value = ''; void refreshMask() })
+watch(source, () => { health.value = undefined; key.value = ''; void refreshMask() })
 watch(selected, () => {
   const item = current.value
   revision.value = new Date().toISOString().replace(/\D/g, '')
@@ -158,6 +177,8 @@ async function run(action: 'load' | 'measure' | 'save') {
       catalog.value = source.value
         ? await readModels(connection.url, '', false, source.value)
         : await readModels(connection.url, connection.api_key)
+      publish({ checked_at: new Date().toISOString(), count: catalog.value.length,
+        code: catalog.value.length ? 'OK' : 'EMPTY', message: catalog.value.length ? '目录可读' : '目录为空，请核对模型权限' })
       purposes.value = new Map(catalog.value.map(item => [
         item.id, item.kind === '版面识别' || kinds.includes(item.kind) ? item.kind : '',
       ]))
@@ -189,6 +210,10 @@ async function run(action: 'load' | 'measure' | 'save') {
     }
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '请求失败，请重试'
+    if (action === 'load' && source.value) {
+      publish({ checked_at: new Date().toISOString(), count: 0, code: 'FAILED', message: error.value })
+      error.value = ''
+    }
   } finally { busy.value = '' }
 }
 </script>
@@ -223,6 +248,29 @@ async function run(action: 'load' | 'measure' | 'save') {
             </button>
           </div>
           <small>复用 · {{ sources?.find(item => item.id === source)?.name }} · 同址企业模型共用</small>
+          <div
+            class="discovery__health"
+            :class="{ 'discovery__health--warning': health && health.code !== 'OK' }"
+          >
+            <div
+              role="status"
+              aria-live="polite"
+            >
+              <strong>{{ health?.message || (busy === 'load' ? '正在读取目录…' : '尚未检测') }}</strong>
+              <span v-if="health?.count"> · {{ health.count }} 个模型</span>
+              <small v-if="health">上次检测 {{ new Date(health.checked_at).toLocaleString('zh-CN', { hour12: false }) }}</small>
+              <small>每日自动检查目录，不调用推理。具体模型权限以实际调用为准。</small>
+            </div>
+            <button
+              v-if="!changing"
+              type="button"
+              aria-label="检测连接"
+              :disabled="!!busy"
+              @click="diagnose"
+            >
+              {{ busy === 'health' ? '检测中…' : '检测连接' }}
+            </button>
+          </div>
           <template v-if="changing">
             <label>新 API Key<input
               v-model="replacement"
@@ -435,6 +483,12 @@ async function run(action: 'load' | 'measure' | 'save') {
   fieldset, section { min-width: 0; display: grid; gap: 16px; padding: 22px; margin: 0; background: $surface; border: 1px solid $line; border-radius: $panel-radius; }
   label { display: grid; gap: 7px; font-size: 14px; color: $ink; }
   input, select, button { min-width: 0; padding: 11px; border-radius: $control-radius; border: 1px solid $line; font: inherit; color: $ink; background: $paper; }
+  &__health {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 14px 16px; background: $selection; color: $green; border-radius: $control-radius;
+    small { display: block; margin-top: 4px; }
+    &--warning { background: $log-error-bg; color: $log-error; }
+  }
   &__list { max-height: 380px; overflow: auto; overscroll-behavior: contain; }
   &__row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-bottom: 1px solid $line; }
   &__row:has(:checked[type=checkbox]) { background: $hero-glow; }

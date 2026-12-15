@@ -31,6 +31,7 @@ from app.services.model_discovery import (
     MediaView,
     discover,
 )
+from app.services.provider_health import ProviderHealth, Report
 
 router = APIRouter(prefix="/api/admin", tags=["空间成员管理"])
 
@@ -239,7 +240,37 @@ async def inspect_catalog(
     response.headers["Cache-Control"] = "no-store"
     if credential_ref:
         body.api_key = await provider_key(request, credential_ref, body.url, body.api_key)
-    return await discover(body)
+    health: ProviderHealth | None = getattr(request.app.state, "provider_health", None)
+    try:
+        items = await discover(body)
+    except ApplicationError as exc:
+        if health and credential_ref:
+            health.record(credential_ref, body.url, body.api_key, 0, exc)
+        raise
+    if health and credential_ref:
+        health.record(credential_ref, body.url, body.api_key, len(items))
+    return items
+
+
+@router.get("/provider-key/health")
+async def provider_health_snapshot(
+    request: Request, response: Response, identity: SystemAdminDependency,
+) -> dict[str, Report]:
+    """仅管理员可读最近的企业连接巡检结果。"""
+    response.headers["Cache-Control"] = "no-store"
+    health: ProviderHealth = request.app.state.provider_health
+    return health.snapshot()
+
+
+@router.post("/provider-key/health")
+async def check_provider_health(
+    body: CatalogConnection, request: Request, response: Response, identity: SystemAdminDependency, credential_ref: str,
+) -> Report:
+    """用已保存的同址企业凭据检测目录，不触发推理和配置变更。"""
+    response.headers["Cache-Control"] = "no-store"
+    secret = await provider_key(request, credential_ref, body.url, body.api_key)
+    health: ProviderHealth = request.app.state.provider_health
+    return await health.check(body.url, secret, source=credential_ref, age=0)
 
 
 @router.post("/provider-key/preview")
@@ -261,12 +292,16 @@ async def rotate_provider_key(
 ) -> dict[str, int]:
     """目录验证成功后再替换企业连接，失败保留原凭据。"""
     response.headers["Cache-Control"] = "no-store"
-    if not body.api_key.get_secret_value() or not await discover(body):
+    items = await discover(body) if body.api_key.get_secret_value() else []
+    if not items:
         raise ApplicationError("INVALID_PROVIDER", "请提供可读取模型目录的新密钥", 422)
     config: ConfigService = request.app.state.config_service
     updated = await config.rotate_provider_key(
         request.app.state.embedding_profiles, body.url, body.api_key, identity.user_id, create=create,
     )
+    health: ProviderHealth | None = getattr(request.app.state, "provider_health", None)
+    if health:
+        health.record(config.provider_id(body.url), body.url, body.api_key, len(items))
     return {"updated": updated}
 
 

@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { getDocument, GlobalWorkerOptions, type PDFDocumentProxy } from 'pdfjs-dist'
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import PdfSheet from './PdfSheet.vue'
+import { WordPreviewText } from './wordPreviewText'
 import type { KnowledgeChunkItem } from '../../api/knowledge'
 
-const props = defineProps<{ url: string; page: number; selectedChunk?: KnowledgeChunkItem }>()
-const emit = defineEmits<{ pageCount: [count: number]; visiblePage: [page: number]; highlightState: [state: 'area' | 'text' | 'partial' | 'none'] }>()
+const props = defineProps<{ url: string; page: number; selectedChunk?: KnowledgeChunkItem; readPageText?: boolean }>()
+const emit = defineEmits<{ pageText: [page: number, text: string]; pageCount: [count: number]; visiblePage: [page: number]; locatedPage: [page: number, chunk: KnowledgeChunkItem]; highlightState: [state: 'area' | 'text' | 'partial' | 'caption' | 'none'] }>()
 const root = ref<HTMLElement>()
 // PDF.js 实例包含私有字段，深层响应式代理会破坏其方法和 getter 的 this。
 const pdf = shallowRef<PDFDocumentProxy>()
@@ -20,12 +21,58 @@ const heights = ref<Record<number, number>>({})
 const revealPage = ref(props.page)
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl
 
+// 只有打开 Office 对照时才读文字层。更换文件或关闭对照即丢弃本次缓存。
+const officeText = computed(() => props.readPageText && pdf.value ? new WordPreviewText(pdf.value) : undefined)
+const locating = ref(false)
+let scrollRevision = 0
+
+watch([officeText, () => props.page], async ([index, number], _, cleanup) => {
+  if (!index) return
+  let current = true
+  cleanup(() => { current = false })
+  try {
+    const text = await index.read(number)
+    if (current) emit('pageText', number, text)
+  } catch {
+    if (current) emit('pageText', number, '')
+  }
+})
+
+watch([officeText, () => props.selectedChunk], async ([index, chunk], _, cleanup) => {
+  locating.value = false
+  if (!index || !chunk) return
+  const origin = props.page
+  const revision = scrollRevision
+  let pending = true
+  const active = () => pending && origin === props.page && revision === scrollRevision
+  cleanup(() => { pending = false })
+  locating.value = true
+  try {
+    const target = await index.locate(chunk, origin, active)
+    if (target && active()) emit('locatedPage', target, chunk)
+  } catch {
+    // 任一页读取失败时无法证明全篇唯一。保留已显示页，仍可手动翻阅。
+  } finally {
+    if (pending) locating.value = false
+  }
+})
+
 // 页容器保留高度，只有视口前后几页持有画布，避免长文档占满内存。
 const BUFFER = 2
 const FOCUS_RATIO = 0.35
+let autoScrollTop: number | undefined
+
+function rememberScroll(): void {
+  // 记住浏览器实际落点，页尾可能被裁到最大滚动距离。用户一旦移动即恢复跟随。
+  autoScrollTop = reader?.scrollTop
+}
+
 function trackPage(): void {
   const host = root.value
   if (!host || !reader || !pdf.value) return
+  if (reader.scrollTop === autoScrollTop) return
+  autoScrollTop = undefined
+  scrollRevision++
   const focus = reader.scrollTop + reader.clientHeight * FOCUS_RATIO
   let low = 1
   let high = pdf.value.numPages
@@ -54,11 +101,18 @@ watch([pdf, () => props.page, () => props.selectedChunk], ([doc, page, chunk], [
   const sheet = root.value.children[page - 1] as HTMLElement | undefined
   if (!sheet) return
   // 无页码的 Office 分块只尝试文字匹配，不把当前阅读位置强制拉回页首。
-  if (doc !== previous || page !== activePage.value) reader.scrollTop = page === 1 ? 0 : sheet.offsetTop
+  if (doc !== previous || page !== activePage.value) {
+    reader.scrollTop = page === 1 ? 0 : hostOffset(sheet)
+    rememberScroll()
+  }
   activePage.value = page
   revealPage.value = page
   emit('highlightState', 'none')
 }, { flush: 'post' })
+
+function hostOffset(sheet: HTMLElement): number {
+  return (root.value?.offsetTop ?? 0) + sheet.offsetTop
+}
 
 watch(() => props.url, async (url, _previous, onCleanup) => {
   const task = getDocument({ url, withCredentials: true, disableStream: true, disableAutoFetch: true })
@@ -89,12 +143,13 @@ onMounted(() => {
     if (!size || size === width.value) return
     // 展开或收起分块时，按同页内的阅读比例还原位置。
     const sheet = root.value?.children[activePage.value - 1] as HTMLElement | undefined
-    const offset = reader && sheet?.offsetHeight ? (reader.scrollTop - sheet.offsetTop) / sheet.offsetHeight : 0
+    const offset = reader && sheet?.offsetHeight ? (reader.scrollTop - hostOffset(sheet)) / sheet.offsetHeight : 0
     width.value = size
     heights.value = {}
     await nextTick()
     if (reader && sheet?.isConnected && sheet.dataset.pdfPage === String(activePage.value)) {
-      reader.scrollTop = sheet.offsetTop + offset * sheet.offsetHeight
+      reader.scrollTop = hostOffset(sheet) + offset * sheet.offsetHeight
+      rememberScroll()
     }
   })
   if (root.value) observer.observe(root.value)
@@ -109,7 +164,7 @@ onBeforeUnmount(() => {
   <div
     ref="root"
     class="pdf-source-preview"
-    :aria-busy="loading"
+    :aria-busy="loading || locating"
   >
     <p
       v-if="error"
@@ -137,13 +192,19 @@ onBeforeUnmount(() => {
           :pdf="pdf"
           :width="width"
           :page="number"
-          :selected-chunk="number === revealPage ? selectedChunk : undefined"
+          :selected-chunk="number === revealPage && number === page ? selectedChunk : undefined"
           :reveal="number === revealPage"
+          @revealed="rememberScroll"
           @height="heights[number] = $event"
           @highlight-state="number === activePage && emit('highlightState', $event)"
         />
       </div>
     </template>
+    <span
+      v-if="locating"
+      class="pdf-source-preview__search"
+      role="status"
+    >正在查找关联原文…</span>
   </div>
 </template>
 
@@ -153,6 +214,18 @@ onBeforeUnmount(() => {
   position: relative;
   padding: 12px;
   background: $paper;
+  &__search {
+    position: sticky;
+    bottom: 8px;
+    display: block;
+    width: fit-content;
+    margin: -30px auto 0;
+    padding: 4px 12px;
+    background: $paper;
+    border-radius: 6px;
+    font-size: 12px;
+    pointer-events: none;
+  }
   &__slot { position: relative; margin-bottom: 16px; }
 }
 </style>

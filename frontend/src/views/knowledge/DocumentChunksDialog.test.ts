@@ -30,7 +30,14 @@ it('普通知识库分块入口也显示原文对照并在点击后切回原文'
     expect(view.text()).toContain('最低识别置信度 87%')
     await view.get('[aria-label="定位第 1 块原文"]').trigger('click')
     expect(view.get('.chunks-dialog__body').attributes('data-mobile-pane')).toBe('original')
-    expect(view.getComponent(DocumentPreview).props('selectedChunk')).toMatchObject({ content: '第一页操作' })
+    const preview = view.getComponent(DocumentPreview)
+    expect(preview.props('selectedChunk')).toMatchObject({ content: '第一页操作' })
+    expect(preview.props('comparing')).toBe(true)
+    expect(preview.props('selectedNumber')).toBe(1)
+    preview.vm.$emit('sourcePage', 2)
+    await flushPromises()
+    expect(preview.props('selectedChunk')).toBeUndefined()
+    expect(view.find('[aria-label="全部分块"]').exists()).toBe(true)
   } finally {
     view.unmount()
   }

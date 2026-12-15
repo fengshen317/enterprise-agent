@@ -1,6 +1,7 @@
 """知识库权限、文档状态与 RAGFlow 调用编排。"""
 
 import asyncio
+import base64
 import hashlib
 import logging
 from dataclasses import dataclass
@@ -76,6 +77,7 @@ from app.schemas.knowledge import (
 from app.services.auth import require_membership
 from app.services.config_service import ConfigService
 from app.services.image_understanding import ImagePolicy
+from app.services.knowledge_figures import retrieval_positions
 from app.services.knowledge_migration import (
     READ_ONLY_MIGRATION_PHASES,
     REPLAY_LEGACY_PHASE,
@@ -102,6 +104,7 @@ from app.services.knowledge_permissions import (
 )
 from app.services.knowledge_previews import rendered_pdf_page_count
 from app.services.knowledge_reranker import rerank_chunks
+from app.services.knowledge_text import reading_override
 from app.services.knowledge_version_diff import compare_document_versions
 from app.services.model_discovery import CapabilityOptions
 from app.services.ragflow import (
@@ -2304,6 +2307,27 @@ class KnowledgeService:
             await file.close()
         return await asyncio.to_thread(rendered_pdf_page_count, bytes(data))
 
+    async def chunk_figure(self, scope: ResourceScope, document_id: UUID, run_id: UUID, ordinal: int) -> bytes:
+        """每次展开图片都复核文档权限和索引批次，避免换版后展示旧图。"""
+        async with self.factory() as session:
+            await self._role(session, scope)
+            doc = await self._document(session, scope, document_id)
+            kb = await self._kb(session, scope, doc.kb_id)
+            await self._require_document_read(session, scope, kb, doc)
+            if kb.backend != "native" or doc.active_run_id != run_id or "deleting" in (doc.status, kb.status):
+                raise ApplicationError("KNOWLEDGE_FIGURE_NOT_FOUND", "图片已失效", 404)
+            encoded = await session.scalar(
+                select(KnowledgeIndexedChunk.positions[0]["figure_jpeg"].as_string()).where(
+                    KnowledgeIndexedChunk.document_id == document_id,
+                    KnowledgeIndexedChunk.workspace_id == scope.workspace_id,
+                    KnowledgeIndexedChunk.run_id == run_id,
+                    KnowledgeIndexedChunk.ordinal == ordinal,
+                )
+            )
+            if not encoded:
+                raise ApplicationError("KNOWLEDGE_FIGURE_NOT_FOUND", "该块没有图片", 404)
+            return base64.b64decode(encoded, validate=True)
+
     async def list_document_chunks(
         self,
         scope: ResourceScope,
@@ -2362,9 +2386,10 @@ class KnowledgeService:
                     chunks=[
                         KnowledgeChunkItem(
                             content=chunk.content,
+                            reading_content=reading_override(chunk.content, chunk.positions),
                             ordinal=chunk.ordinal,
                             char_count=len(chunk.content),
-                            positions=chunk.positions,
+                            positions=retrieval_positions(chunk.positions),
                         )
                         for chunk in chunks
                     ],

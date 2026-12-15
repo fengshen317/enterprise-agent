@@ -22,6 +22,7 @@ onBeforeUnmount(() => dialog.value?.close?.())
       <h2 :id="headingId">
         {{ title }}
       </h2>
+      <slot name="actions" />
       <button
         type="button"
         class="control-dialog__close"
@@ -54,6 +55,17 @@ onBeforeUnmount(() => dialog.value?.close?.())
 
   &--compact { width: min(calc(100% - 28px), 460px); }
   &--wide { width: min(calc(100% - 28px), 1260px); }
+  &--reader {
+    width: calc(100% - 16px);
+    max-width: none;
+    height: calc(100dvh - 16px);
+    max-height: none;
+    &[open] { display: flex; flex-direction: column; }
+    .control-dialog__header { padding: 6px 16px; }
+    h2 { flex: 1; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .control-dialog__close { flex: none; }
+    .control-dialog__body { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 8px 14px 12px; overflow: auto; }
+  }
 
   &::backdrop { background: rgb(21 37 29 / 55%); }
   &__header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px clamp(15px, 3vw, 26px); border-bottom: 1px solid $line; background: $surface; }

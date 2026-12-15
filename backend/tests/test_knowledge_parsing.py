@@ -270,6 +270,22 @@ def test_toc_not_a_heading() -> None:
     assert "管理" in body.text
 
 
+def test_pdf_readable_wrapping() -> None:
+    """版心折行可恢复，标题、条目和截图原始换行要保留。"""
+    text = (
+        "©示例 版权所有 3\n3. 提醒\n系统将证书纳入台账管理，可按证书类型设置\n"
+        "提前预警天数，降低因人工记忆偏差造成的漏提\n醒风险。\n（一）对象\n• 负责人"
+    )
+    chunks = list(knowledge_parsing._pdf_sections(text, {"kind": "pdf", "page": 4}))
+    assert len(chunks) == 1
+    assert "设置提前" in chunks[0].text and "漏提醒风险。\n（一）对象\n• 负责人" in chunks[0].text
+    assert {"page": 4, "kind": "pdf", "running_header": "©示例 版权所有 3", "section": "3. 提醒"} in chunks[0].positions
+    raw = "这是表格左侧字段的文字 | 这是右侧字段的文字\n下一行\n\n这是一个独立的段落即使它没有句末标点\n\n下一段"
+    assert "文字\n下一行" in next(knowledge_parsing._pdf_sections(raw, {"kind": "pdf"})).text
+    assert "标点下一段" not in next(knowledge_parsing._pdf_sections(raw, {"kind": "pdf"})).text
+    assert "漏提\n醒" in list(knowledge_parsing._pdf_sections(text, {"kind": "pdf", "ocr": True}))[-1].text
+
+
 def test_docx_numbered_structure() -> None:
     """无样式编号也应保留父级路径与段落号。"""
     xml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
@@ -278,6 +294,7 @@ def test_docx_numbered_structure() -> None:
     content = _package({"word/document.xml": xml + "</w:body></w:document>"})
     chunks = parse_knowledge_document("规范.docx", content, structured=True)
     assert len(chunks) == 3
+    assert chunks[1].text == "章节：第一章 规范 / 1.1 检验\n检查记录"
     assert chunks[1].positions == [{"kind": "docx", "section": "第一章 规范 / 1.1 检验",
                                     "paragraph_start": 2, "paragraph_end": 3, "parent_id": 2}]
 
@@ -292,7 +309,7 @@ def test_docx_preserves_body_order_styles_and_table_rows() -> None:
         '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>检查项</w:t></w:r></w:p></w:tc>'
         '<w:tc><w:p><w:r><w:t>阈值</w:t></w:r></w:p></w:tc></w:tr>'
         '<w:tr><w:tc><w:p><w:r><w:t>温度</w:t></w:r></w:p></w:tc>'
-        '<w:tc><w:p><w:r><w:t>40 °C</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        '<w:tc><w:p><w:r><w:t>40 °C</w:t></w:r></w:p><w:p><w:r><w:t>需复核</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
         '<w:p><w:r><w:t>签字确认</w:t></w:r></w:p></w:body></w:document>',
         "word/styles.xml": f'<w:styles xmlns:w="{ns}">'
         '<w:style w:styleId="Base"><w:name w:val="标题 1"/></w:style>'
@@ -301,7 +318,7 @@ def test_docx_preserves_body_order_styles_and_table_rows() -> None:
     first, table, last = parse_knowledge_document("巡检.docx", content)
     assert "设备停机\n确认安全" in first.text
     assert first.positions == [{"kind": "docx", "section": "巡检规定", "paragraph_start": 1, "paragraph_end": 2}]
-    assert "温度 | 40 °C" in table.text
+    assert "温度 | 40 °C；需复核" in table.text
     assert table.positions == [{"kind": "docx", "section": "巡检规定", "table": 1, "row_start": 1, "row_end": 2}]
     assert last.positions == [{"kind": "docx", "section": "巡检规定", "paragraph_start": 3, "paragraph_end": 3}]
 
@@ -400,3 +417,19 @@ def test_exceeding_chunk_limit_cannot_publish_partial_output(monkeypatch: pytest
     monkeypatch.setattr(knowledge_parsing, "_MAX_CHUNKS", 1)
     with pytest.raises(KnowledgeParsingError, match="超过 1 个片段"):
         parse_knowledge_document("过长.txt", ("长" * 2000).encode())
+
+
+def test_word_merged_grid() -> None:
+    """原始分块保留，阅读版可恢复横跨两列及纵跨两行的单元格。"""
+    ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    content = _package({
+        "word/document.xml": f'<w:document xmlns:w="{ns}"><w:body><w:tbl>'
+        '<w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/><w:vMerge w:val="restart"/></w:tcPr>'
+        '<w:p><w:r><w:t>模块</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>一</w:t></w:r></w:p></w:tc></w:tr>'
+        '<w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/><w:vMerge/></w:tcPr><w:p/></w:tc>'
+        '<w:tc><w:p><w:r><w:t>二</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>',
+    })
+    chunk, = parse_knowledge_document("模块.docx", content, structured=True)
+    assert chunk.positions[0]["cells"] == [
+        [1, 1, 2, 2, "模块"], [1, 3, 1, 1, "一"], [2, 3, 1, 1, "二"],
+    ]

@@ -11,6 +11,7 @@ import httpx
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.services.embedding_profiles import EmbeddingConnection
+from app.services.provider_health import model_failure
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +64,8 @@ class KnowledgeVectors:
             response.raise_for_status()
             return response
         except (httpx.HTTPError, ValueError) as exc:
+            if embedding and isinstance(exc, httpx.HTTPError):
+                raise model_failure(exc) from exc
             raise ApplicationError(code, f"{label}暂时不可用", 502) from exc
 
     async def embed(self, connection: EmbeddingConnection | str, texts: list[str]) -> list[list[float]]:

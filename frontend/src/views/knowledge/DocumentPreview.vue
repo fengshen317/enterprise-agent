@@ -16,9 +16,11 @@ const props = defineProps<{
   initialPage?: number
   embedded?: boolean
   selectedChunk?: KnowledgeChunkItem
+  selectedNumber?: number | null
   interactivePdf?: boolean
+  comparing?: boolean
 }>()
-const emit = defineEmits<{ close: []; published: [message: string] }>()
+const emit = defineEmits<{ close: []; published: [message: string]; sourcePage: [number: number, text?: string, located?: KnowledgeChunkItem] }>()
 const section = ref(props.initialSection ?? 'original')
 const activeVersion = ref<KnowledgeDocument>()
 const shown = computed(() => activeVersion.value ?? props.document)
@@ -36,7 +38,7 @@ const retry = ref(0)
 const page = ref(props.initialPage ?? 1)
 const pageInput = ref(page.value)
 const pdfPageCount = ref<number>()
-const pdfHighlightState = ref<'area' | 'text' | 'partial' | 'none'>('none')
+const pdfHighlightState = ref<'area' | 'text' | 'partial' | 'caption' | 'none'>('none')
 const reader = ref<HTMLElement>()
 const textLines = computed(() => text.value.split('\n'))
 const selectedLocation = computed(() => knowledgeLocation(props.selectedChunk?.positions ?? []))
@@ -55,6 +57,7 @@ const selectionHint = computed(() => {
   if (!props.selectedChunk) return ''
   if (isText.value && selectedTextRange.value) return `已定位到${selectedLocation.value.label || '原文行号'}`
   if (isPdf.value && pdfHighlightState.value === 'area') return '已高亮分块对应的原文区域。'
+  if (isPdf.value && pdfHighlightState.value === 'caption') return '已高亮插图关联正文，请对照附近的原图。'
   if (isPdf.value && pdfHighlightState.value === 'text') return '已高亮 PDF 中匹配的分块文字。'
   if (isPdf.value && pdfHighlightState.value === 'partial') return '已高亮 PDF 中匹配的文字片段，请核对原文。'
   if (isPdf.value && selectedLocation.value.page && page.value !== selectedLocation.value.page) {
@@ -95,6 +98,13 @@ function onVisiblePage(number: number): void {
   pdfHighlightState.value = 'none'
 }
 
+let locatedWord: { page: number; chunk: KnowledgeChunkItem } | undefined
+function onLocatedPage(number: number, chunk: KnowledgeChunkItem): void {
+  if (!props.comparing || !officePreview.value || chunk !== props.selectedChunk || number === page.value) return
+  locatedWord = { page: number, chunk }
+  onVisiblePage(number)
+}
+
 function movePage(direction: -1 | 1): void {
   const target = page.value + direction
   if (target < 1 || (pdfPageCount.value && target > pdfPageCount.value)) return
@@ -116,6 +126,16 @@ function viewVersion(version: KnowledgeDocument): void {
 }
 
 watch(modal, focusPanel)
+watch([page, pdfPageCount, () => props.comparing], ([number, count, comparing]) => {
+  const match = locatedWord
+  locatedWord = undefined
+  if (!comparing || !count) return
+  if (match?.page === number && match.chunk === props.selectedChunk) emit('sourcePage', number, '', match.chunk)
+  else emit('sourcePage', number, officePreview.value ? '' : undefined)
+})
+function reportText(number: number, content: string): void {
+  if (props.comparing && page.value === number) emit('sourcePage', number, content)
+}
 watch(() => props.document.id, () => {
   activeVersion.value = undefined
 })
@@ -205,6 +225,7 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
       v-if="!embedded || (isPdf && !unavailable && (!compact || interactivePdf))"
       class="document-preview__toolbar"
     >
+      <strong v-if="comparing">文件原文</strong>
       <nav
         v-if="kb?.engine === 'native'"
         class="document-preview__sections"
@@ -280,7 +301,7 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
         class="document-preview__selection-hint"
         role="status"
       >
-        {{ selectionHint }}
+        <strong v-if="selectedNumber">第 {{ selectedNumber }} 块 · </strong>{{ selectionHint }}
       </p>
       <p
         v-if="unavailable"
@@ -313,9 +334,12 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
         v-else-if="isPdf && interactivePdf"
         :url="documentFileUrl(shown.id, false, officePreview)"
         :page="page"
+        :read-page-text="comparing && officePreview"
         :selected-chunk="selectedChunk"
+        @page-text="reportText"
         @page-count="pdfPageCount = $event"
         @visible-page="onVisiblePage"
+        @located-page="onLocatedPage"
         @highlight-state="pdfHighlightState = $event"
       />
       <iframe

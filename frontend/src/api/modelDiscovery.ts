@@ -68,3 +68,21 @@ export async function rotateProviderKey(url: string, apiKey: string, create = fa
   }, 30000) as { updated: number }
   return result.updated
 }
+
+export interface ProviderReport {
+  checked_at: string
+  code: string
+  message: string
+  count: number
+}
+const healthPath = '/api/admin/provider-key/health'
+
+export async function providerReports(): Promise<Record<string, ProviderReport>> {
+  return await requestJson(healthPath) as Record<string, ProviderReport>
+}
+
+export async function checkProvider(url: string, source: string): Promise<ProviderReport> {
+  return await requestJson(healthPath + credentialQuery(source), {
+    method: 'POST', body: JSON.stringify({ url }),
+  }, 10000) as ProviderReport
+}

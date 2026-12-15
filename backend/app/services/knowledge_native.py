@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from time import perf_counter
 from uuid import UUID, uuid4, uuid5
 
-from sqlalchemy import ColumnElement, case, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
@@ -30,6 +30,7 @@ from app.schemas.knowledge import KnowledgeChunk
 from app.services.config_service import ConfigService
 from app.services.embedding_profiles import EmbeddingProfiles
 from app.services.image_understanding import ImagePolicy, ImageRuntime
+from app.services.knowledge_figures import flow_scope, retrieval_positions
 from app.services.knowledge_migration import (
     READ_ONLY_MIGRATION_PHASES,
     REPLAY_LEGACY_PHASE,
@@ -41,18 +42,26 @@ from app.services.knowledge_objects import KnowledgeObjectError, KnowledgeObject
 from app.services.knowledge_parsing import KnowledgeParsingError, ParsedKnowledgeChunk, parse_knowledge_document
 from app.services.knowledge_permissions import library_visible
 from app.services.knowledge_previews import KnowledgePreviews, convert_legacy_office
+from app.services.knowledge_review_batch import ReviewSession
+from app.services.knowledge_text import chinese_anchors, evidence_weight, index_positions, index_text, reading_text
 from app.services.knowledge_vectors import KnowledgeVectors
 from app.services.knowledge_visual_profiles import KnowledgeVisualProfiles
+from app.services.provider_health import ProviderHealth
 
 logger = logging.getLogger(__name__)
 POLL_SECONDS = 2
 BUILD_TIMEOUT_SECONDS = 480
+_PRECISE_TIMEOUT_SECONDS = 1800
+_CHECKPOINT_SECONDS = 30
 LEASE_SECONDS = 600
 MAX_ATTEMPTS = 3
 NATIVE_CONFIG_VERSION = 1
 RUN_QUERY_BATCH_SIZE = 500
 UPLOAD_RECONCILIATION_SECONDS = 120
 RRF_OFFSET = 60
+_MAX_INDEX_PAIRS = 320
+_MIN_QUESTION_PAIRS = 4
+_MIN_SHARED_PAIRS = 3
 MIGRATION_CHECK_CONCURRENCY = 8
 CLAIMED_PROGRESS = 0.03
 ORIGINAL_READ_PROGRESS = 0.10
@@ -74,7 +83,7 @@ def outline(chunks: list[ParsedKnowledgeChunk]) -> list[dict[str, object]]:
         if key not in seen:
             seen.add(key)
             entries.append({"ordinal": ordinal, "title": str(pos.get("section", ""))[:128],
-                            "excerpt": chunk.text[:200]})
+                            "excerpt": reading_text(chunk.text, chunk.positions)[:200]})
         if len(entries) >= 128:
             break
     return entries
@@ -120,6 +129,11 @@ def identifier_terms(value: str) -> list[str]:
             and (any(c.isalpha() for c in token) or any(c in "-_./" for c in token))
         )
     )
+
+
+def index_terms(value: str) -> list[str]:
+    """共用现有 GIN 索引，中文邻接词和原有英文编号字符集不重叠。"""
+    return [*identifier_terms(value), *chinese_anchors(value, _MAX_INDEX_PAIRS)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +204,7 @@ class NativeKnowledge:
         self.vectors = vectors
         self.embedding_profiles = EmbeddingProfiles(factory, settings)
         self.visual_profiles = KnowledgeVisualProfiles(factory, settings)
+        self.provider_health = ProviderHealth()
 
     @classmethod
     def configured(cls, factory: async_sessionmaker[AsyncSession], settings: Settings) -> "NativeKnowledge":
@@ -622,10 +637,67 @@ class NativeKnowledge:
                     KnowledgeDocument.status == "parsing",
                     KnowledgeDocument.index_lease_until > now,
                 )
-                .values(progress=progress)
+                .values(progress=progress, index_lease_until=now + timedelta(seconds=LEASE_SECONDS))
                 .returning(KnowledgeDocument.id)
             )
         return updated is not None
+
+    async def _review_session(self, work: KnowledgeBuild) -> ReviewSession:
+        """同一文档只保留一份可恢复转录，不复用别的库、版本或原件。"""
+        async with self.factory() as session:
+            previous = await session.scalar(
+                select(KnowledgeIndexRun).where(
+                    KnowledgeIndexRun.document_id == work.document_id,
+                    KnowledgeIndexRun.kb_id == work.kb_id,
+                    KnowledgeIndexRun.workspace_id == work.workspace_id,
+                    KnowledgeIndexRun.id != work.id,
+                    KnowledgeIndexRun.details["visual_resume"]["digest"].as_string() == work.digest,
+                ).order_by(KnowledgeIndexRun.started_at.desc()).limit(1)
+            )
+            previous_id = previous.id if previous else None
+            record = (previous.details or {}).get("visual_resume") if previous else None
+            cache = record.get("items") if isinstance(record, dict) else None
+        loop = asyncio.get_running_loop()
+
+        def checkpoint(done: int, total: int, items: dict[str, object]) -> None:
+            """解析线程只等待本批提交，不跨线程或跨批次复用数据库会话。"""
+            nonlocal previous_id
+            saved = asyncio.run_coroutine_threadsafe(
+                self._save_review(work, previous_id, done, total, dict(items)), loop,
+            )
+            try:
+                saved.result(timeout=_CHECKPOINT_SECONDS)
+            except TimeoutError as exc:
+                saved.cancel()
+                raise ApplicationError("REVIEW_WRITE_TIMEOUT", "视觉复核进度写入超时", 503) from exc
+            previous_id = None
+
+        return ReviewSession(cache if isinstance(cache, dict) else {}, checkpoint)
+
+    async def _save_review(
+        self, work: KnowledgeBuild, previous_id: UUID | None, done: int, total: int, items: dict[str, object],
+    ) -> None:
+        """只有租约仍有效的工作进程才能续期和提交，原有活动索引保持不变。"""
+        async with self.factory.begin() as session:
+            doc = await session.get(KnowledgeDocument, work.document_id, with_for_update=True)
+            run = await session.get(KnowledgeIndexRun, work.id, with_for_update=True)
+            now = datetime.now(UTC)
+            if (
+                not doc or doc.status != "parsing" or doc.pending_run_id != work.id or doc.sha256 != work.digest
+                or doc.index_lease_until is None or doc.index_lease_until <= now
+                or not run or run.status != "running" or run.document_id != doc.id
+            ):
+                raise ApplicationError("REVIEW_LEASE_LOST", "已停止过期的视觉复核任务", 409)
+            doc.index_lease_until = now + timedelta(seconds=LEASE_SECONDS)
+            doc.progress = ORIGINAL_READ_PROGRESS + (TEXT_EXTRACTED_PROGRESS - ORIGINAL_READ_PROGRESS) * done / total
+            doc.updated_at = now
+            run.details = {**(run.details or {}), "visual_resume": {
+                "digest": work.digest, "items": items, "done": done, "total": total,
+            }}
+            if previous_id:
+                previous = await session.get(KnowledgeIndexRun, previous_id, with_for_update=True)
+                if previous and previous.document_id == doc.id and previous.details:
+                    previous.details = {k: v for k, v in previous.details.items() if k != "visual_resume"}
 
     async def _build(self, work: KnowledgeBuild) -> bool:
         """预备本次片段和向量，通过条件更新激活完整运行。"""
@@ -634,10 +706,14 @@ class NativeKnowledge:
             raise ApplicationError("KNOWLEDGE_FILE_CORRUPT", "文件校验失败", 502)
         if not await self._record_progress(work, ORIGINAL_READ_PROGRESS):
             return False
+        embedding = await self.embedding_profiles.resolve(work.model, work.revision)
+        await self.provider_health.preflight(embedding.url, embedding.api_key, "向量模型")
         started = perf_counter()
+        precise = work.image_policy and work.image_policy.mode == "precise" and not work.shadow
+        reviews = await self._review_session(work) if precise else None
         chunks = await self.parse_content(
             data, work.filename, work.max_chunk_characters, work.overlap_characters, work.structure_enabled,
-            work.parent_characters, work.visual_service_url, work.image_policy,
+            work.parent_characters, work.visual_service_url, work.image_policy, reviews=reviews,
         )
         parse_seconds = perf_counter() - started
         if not chunks:
@@ -648,7 +724,7 @@ class NativeKnowledge:
 
     async def parse_content(
         self, data: bytes, filename: str, size: int, overlap: int, structured: bool,
-        parent_limit: int, visual_url: str | None, policy: ImagePolicy | None,
+        parent_limit: int, visual_url: str | None, policy: ImagePolicy | None, *, reviews: ReviewSession | None = None,
     ) -> list[ParsedKnowledgeChunk]:
         """试解析和正式任务共用同一个解析器。"""
         try:
@@ -665,20 +741,38 @@ class NativeKnowledge:
                 multimodal=await config.image_connection(policy.multimodal, "multimodal")
                 if policy.multimodal else None,
             )
-        return await asyncio.to_thread(
-            parse_knowledge_document,
-            filename,
-            data,
-            structured=structured,
-            parent_limit=parent_limit,
-            tesseract_command=self.settings.knowledge_tesseract_command or None,
-            pdftoppm_command=self.settings.knowledge_pdftoppm_command or None,
-            ocr_language=self.settings.knowledge_ocr_language,
-            visual_service_url=visual_url,
-            image_runtime=runtime,
-            max_chunk_characters=size,
-            long_span_overlap_characters=overlap,
-        )
+            if filename.lower().endswith((".pdf", ".docx")):
+                for role in ("multimodal", "vision", "ocr"):
+                    media = getattr(runtime, role)
+                    if not media:
+                        continue
+                    try:
+                        await self.provider_health.preflight(media.url, media.api_key, media.kind + "模型")
+                    except ApplicationError as exc:
+                        if policy.mode == "deep" and media is runtime.choose("", True):
+                            raise
+                        runtime.auth_warning = str(exc)
+                        setattr(runtime, role, None)
+        try:
+            return await asyncio.to_thread(
+                parse_knowledge_document,
+                filename,
+                data,
+                structured=structured,
+                parent_limit=parent_limit,
+                tesseract_command=self.settings.knowledge_tesseract_command or None,
+                pdftoppm_command=self.settings.knowledge_pdftoppm_command or None,
+                ocr_language=self.settings.knowledge_ocr_language,
+                visual_service_url=visual_url,
+                image_runtime=runtime,
+                max_chunk_characters=size,
+                long_span_overlap_characters=overlap,
+                reviews=reviews,
+            )
+        finally:
+            # asyncio 取消等待并不会终止工作线程，显式阻止超时任务继续外发下一批。
+            if reviews:
+                reviews.cancelled.set()
 
     async def _index(self, work: KnowledgeBuild, chunks: list[ParsedKnowledgeChunk], parse_seconds: float) -> bool:
         """验证候选批次完整后才能切换活动索引。"""
@@ -689,7 +783,10 @@ class NativeKnowledge:
         batch_size = self.settings.knowledge_embedding_batch_size
         for start in range(0, len(chunks), batch_size):
             batch = chunks[start : start + batch_size]
-            vectors = await self.vectors.embed(embedding, [chunk.text for chunk in batch])
+            derived = [
+                index_text(chunk.text, chunk.positions, limit=work.max_chunk_characters) for chunk in batch
+            ]
+            vectors = await self.vectors.embed(embedding, derived)
             ids = [uuid5(work.id, str(i)) for i in range(start, start + len(batch))]
             async with self.factory.begin() as session:
                 doc = await session.get(KnowledgeDocument, work.document_id, with_for_update=True)
@@ -706,10 +803,12 @@ class NativeKnowledge:
                             run_id=work.id,
                             ordinal=ordinal,
                             content=chunk.text,
-                            positions=chunk.positions,
-                            identifier_terms=identifier_terms(chunk.text),
+                            positions=index_positions(chunk.positions, chunk.text, search),
+                            identifier_terms=index_terms(search),
                         )
-                        for ordinal, (chunk_id, chunk) in enumerate(zip(ids, batch, strict=True), start=start)
+                        for ordinal, (chunk_id, chunk, search) in enumerate(
+                            zip(ids, batch, derived, strict=True), start
+                        )
                     ]
                 )
             await self.vectors.upsert(
@@ -820,7 +919,8 @@ class NativeKnowledge:
                 return True
             return await self._reconcile_upload()
         try:
-            async with asyncio.timeout(BUILD_TIMEOUT_SECONDS):
+            precise = work.image_policy and work.image_policy.mode == "precise"
+            async with asyncio.timeout(_PRECISE_TIMEOUT_SECONDS if precise else BUILD_TIMEOUT_SECONDS):
                 await self._build(work)
         except KnowledgeParsingError as exc:
             await self._mark_failure(work, "KNOWLEDGE_PARSE_FAILED", str(exc)[:500], False)
@@ -900,7 +1000,8 @@ class NativeKnowledge:
                 id=run_id, workspace_id=work.workspace_id, kb_id=work.kb_id, document_id=work.document_id,
                 attempt=1, status="building", max_chunk_characters=source_run.max_chunk_characters,
                 overlap_characters=source_run.overlap_characters,
-                details={**(source_run.details or {}), "rebuild": True},
+                details={**{k: v for k, v in (source_run.details or {}).items() if k != "visual_resume"},
+                         "rebuild": True},
                 visual_service_url=source_run.visual_service_url, visual_model=source_run.visual_model,
                 visual_revision=source_run.visual_revision,
                 embedding_model=work.model, embedding_revision=work.revision,
@@ -910,10 +1011,12 @@ class NativeKnowledge:
             if item is None or item.status != "building":
                 return
             item.target_run_id = run_id
+            source_limit = source_run.max_chunk_characters
         batch_size = self.settings.knowledge_embedding_batch_size
         for start in range(0, len(chunks), batch_size):
             batch = chunks[start : start + batch_size]
-            vectors = await self.vectors.embed(embedding, [chunk.content for chunk in batch])
+            derived = [index_text(chunk.content, chunk.positions, limit=source_limit) for chunk in batch]
+            vectors = await self.vectors.embed(embedding, derived)
             ids = [uuid5(run_id, str(chunk.ordinal)) for chunk in batch]
             async with self.factory.begin() as session:
                 doc = await session.get(KnowledgeDocument, work.document_id, with_for_update=True)
@@ -926,9 +1029,10 @@ class NativeKnowledge:
                     KnowledgeIndexedChunk(
                         id=chunk_id, document_id=work.document_id, workspace_id=work.workspace_id,
                         run_id=run_id, ordinal=source.ordinal, content=source.content,
-                        positions=source.positions, identifier_terms=source.identifier_terms,
+                        positions=index_positions(source.positions, source.content, search),
+                        identifier_terms=index_terms(search),
                     )
-                    for chunk_id, source in zip(ids, batch, strict=True)
+                    for chunk_id, source, search in zip(ids, batch, derived, strict=True)
                 ])
             await self.vectors.upsert(collection, [
                 {
@@ -1180,9 +1284,13 @@ class NativeKnowledge:
             )
             words = query_terms(query)
             topic = overview_topic(query)
+            anchors = [] if topic else chinese_anchors(query)
+            partial_ids: set[UUID] = set()
             if words:
                 # 参数绑定及转义保证文件名中的下划线只匹配其本身。
-                content = func.lower(KnowledgeIndexedChunk.content)
+                content = func.lower(func.coalesce(
+                    KnowledgeIndexedChunk.positions[0]["index_text"].as_string(), KnowledgeIndexedChunk.content,
+                ))
                 name = func.lower(KnowledgeDocument.name)
                 if topic:
                     # OCR 常将年份和中文标题分开，题名查询两端必须采用一致的空格规则。
@@ -1191,6 +1299,10 @@ class NativeKnowledge:
                     words = [topic.lower().replace(" ", "")]
                 matches = [content.contains(word, autoescape=True) for word in words]
                 names = [name.contains(word, autoescape=True) for word in words]
+                if len(anchors) >= _MIN_QUESTION_PAIRS and len(words) > 1:
+                    # 长问句提到文件名，并不意味着其封面或目录能回答问题。仅题名检索仍保留原逻辑。
+                    matches = [and_(match, ~title) for match, title in zip(matches, names, strict=True)]
+                    names = []
                 strength: ColumnElement[int] = case((matches[0], 1), else_=0)
                 for term in matches[1:] + names:
                     strength = strength + case((term, 1), else_=0)
@@ -1207,6 +1319,27 @@ class NativeKnowledge:
                 for rank, item_id in enumerate(lexical):
                     weight, similarity = candidates.get(item_id, (0.0, None))
                     candidates[item_id] = (weight + 1 / (RRF_OFFSET + rank + 1), similarity)
+            if len(anchors) >= _MIN_QUESTION_PAIRS:
+                # 中文长问句很少逐字出现在资料里。先按可读范围筛选，再让多处连续匹配补足向量召回。
+                signals = [KnowledgeIndexedChunk.identifier_terms.contains([pair]) for pair in anchors]
+                strength = case((signals[0], 1), else_=0)
+                for hit_term in signals[1:]:
+                    strength = strength + case((hit_term, 1), else_=0)
+                matched = await session.execute(
+                    scoped_chunks.with_only_columns(KnowledgeIndexedChunk.id, strength.label("shared_pairs"))
+                    .where(or_(*signals))
+                    .order_by(strength.desc(), KnowledgeIndexedChunk.ordinal, KnowledgeIndexedChunk.id)
+                    .limit(top_k * 4)
+                )
+                for rank, (exact_id, shared) in enumerate(matched):
+                    if shared < _MIN_SHARED_PAIRS:
+                        break
+                    weight, similarity = candidates.get(exact_id, (0.0, None))
+                    # 足够多的不同短语提供一项独立信号；问句覆盖度只用于该信号内部的加权。
+                    if exact_id not in candidates:
+                        partial_ids.add(exact_id)
+                    votes = 1 + shared / len(anchors)
+                    candidates[exact_id] = (weight + votes / (RRF_OFFSET + rank + 1), similarity)
             terms = identifier_terms(query)[:8]
             if terms:
                 exact_ids = await session.scalars(
@@ -1216,19 +1349,24 @@ class NativeKnowledge:
                     .limit(top_k * 4)
                 )
                 for rank, exact_id in enumerate(exact_ids):
+                    partial_ids.discard(exact_id)
                     weight, similarity = candidates.get(exact_id, (0.0, None))
                     candidates[exact_id] = (weight + 1 / (RRF_OFFSET + rank + 1), similarity)
             if not candidates:
                 return []
             sources = (await session.execute(scoped_chunks.where(KnowledgeIndexedChunk.id.in_(candidates)))).all()
-            ranked = sorted(sources, key=lambda row: (-candidates[row[0].id][0], row[0].id))
+            ranked = sorted(sources, key=lambda row: (
+                -candidates[row[0].id][0] * evidence_weight(query, row[0].positions, row[0].content),
+                row[0].ordinal, row[0].id,
+            ))
             overview = bool(topic or re.search(r"总结|摘要|概括|讲了|说了|主要内容|全文|综述", query))
             results: list[KnowledgeChunk] = []
-            seen: set[tuple[UUID, str]] = set()
+            seen: set[tuple[UUID, str, tuple[str, int] | None]] = set()
             for chunk, doc in ranked:
                 first = chunk.positions[0] if chunk.positions else {}
                 parent = first.get("parent_id") if isinstance(first, dict) else None
-                key = (chunk.run_id, "summary" if overview else str(parent or chunk.id))
+                diagram = None if overview else flow_scope(first)
+                key = (chunk.run_id, "summary" if overview else str(parent or chunk.id), diagram)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -1262,17 +1400,32 @@ class NativeKnowledge:
                         KnowledgeIndexedChunk.ordinal.between(chunk.ordinal-1, chunk.ordinal+1),
                         KnowledgeIndexedChunk.positions[0]["section"].as_string() == first["section"],
                     ).order_by(KnowledgeIndexedChunk.ordinal)))
+                if not overview:
+                    # 已上线的旧父块可能串入整页流程图。去重和补回上下文必须使用相同边界。
+                    related = [
+                        item for item in related if flow_scope(item.positions[0] if item.positions else {}) == diagram
+                    ]
                 if not related:
                     continue
-                contents = [item.content[:220] if overview else item.content for item in related]
+                contents = [reading_text(item.content, item.positions) for item in related]
+                if overview:
+                    contents = [text[:220] for text in contents]
                 positions = [*chunk.positions, *(p for item in related if item.id != chunk.id for p in item.positions)]
+                if chunk.id in partial_ids and positions and isinstance(positions[0], dict):
+                    positions[0] = {**positions[0], "partial_match": True}
                 if positions and isinstance(positions[0], dict) and len(related) > 1:
                     positions[0] = {**positions[0], "context_kind": "outline" if overview else
                                     "parent" if parent else "adjacent", "context_count": len(related),
                                     "matched_ordinal": chunk.ordinal}
+                    # 首个位置为检索命中，正文仍按原件排列。历史引用需要知道它在父块中的真实偏移。
+                    if not overview:
+                        match = next(i for i, item in enumerate(related) if item.id == chunk.id)
+                        offset = sum(len(text) + 1 for text in contents[:match])
+                        positions[0]["matched_span"] = [offset, offset + len(contents[match])]
                 results.append(KnowledgeChunk(
                     content="\n".join(contents), kb_id=doc.kb_id, document_id=doc.id, document_name=doc.name,
-                    similarity=candidates[chunk.id][1], positions=positions, version_number=doc.version_number,
+                    similarity=candidates[chunk.id][1], positions=retrieval_positions(positions, evidence=True),
+                    version_number=doc.version_number,
                     chunk_id=chunk.id, index_run_id=chunk.run_id,
                 ))
                 if len(results) >= top_k:

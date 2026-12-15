@@ -56,7 +56,8 @@ async def test_default_assistant_routes_only_relevant_controlled_hits(monkeypatc
                           document_name="制度.txt", similarity=0.9)
     exact = KnowledgeChunk(content="检验报告", kb_id=kb_id, document_id=document_id,
                            document_name="报告.txt", similarity=None)
-    retrieve = AsyncMock(return_value=KnowledgeSearchResult(chunks=[low, high, exact]))
+    partial = exact.model_copy(update={"positions": [{"partial_match": True}]})
+    retrieve = AsyncMock(return_value=KnowledgeSearchResult(chunks=[low, high, exact, partial]))
     call = AsyncMock(return_value=ControlledAnswer(answer="[1] 批次应记录", sources=[high], mode="generated"))
     monkeypatch.setattr("app.services.chat_runtime.answer_controlled", call)
     runtime = object.__new__(ChatRuntime)
@@ -132,3 +133,60 @@ async def test_controlled_history_rechecks_current_document(can_read: bool) -> N
     await store.redact_controlled(scope, [message], session=session)
 
     assert message.content == ("受控文件原文" if can_read else "此回答引用的受控文件已更新或当前无权查看。")
+
+
+@pytest.mark.asyncio
+async def test_answer_keeps_only_used_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """文档名与明确的表格选中状态交给模型，历史证据只保留回答实际使用的编号。"""
+    from app.services.controlled_answer import _generate_answer
+
+    table = "标题\n| 岗位 | 回执 |\n|---|---|\n| 技术 | ☐是 |\n| 管理 | ☑是 |\n| 项目 | × |\n| 二组 | ☐甲 ☑乙 |"
+    row = KnowledgeChunk(
+        content=table, kb_id=uuid4(), document_id=uuid4(), document_name="岗位配置.docx",
+        positions=[{"layout_type": "image_table"}],
+    )
+    other = row.model_copy(update={"document_name": "无关文件.docx", "content": "其他材料"})
+    sources = [other, row, other.model_copy(update={"document_name": "制度.txt"})]
+    model = SimpleNamespace(ainvoke=AsyncMock(return_value=SimpleNamespace(content="技术未勾选[2]，参照[3][2]。")))
+    monkeypatch.setattr("app.services.controlled_answer.create_llm", lambda *_a, **_kw: model)
+    service = SimpleNamespace(
+        settings=Settings(_env_file=None, environment="test", document_control_model_url="https://models.example/v1",
+                          document_control_model="model"),
+    )
+    answer = await _generate_answer(service, "哪些岗位需要回执？", sources, None)
+    prompt = model.ainvoke.await_args.args[0][1][1]
+    assert "岗位配置.docx" in prompt and "技术 · 回执：未勾选" in prompt and "管理 · 回执：已勾选" in prompt
+    assert "项目 · 回执" not in prompt and "二组 · 回执" not in prompt
+    assert answer.answer == "技术未勾选[1]，参照[2][1]。" and answer.sources == sources[1:]
+    assert answer.sources[0].content == table
+    model.ainvoke.return_value = SimpleNamespace(content="资料不足。[1]")
+    insufficient = await _generate_answer(service, "岗位补贴是多少？", sources, None)
+    assert insufficient.mode == "no_evidence" and not insufficient.sources
+    model.ainvoke.return_value = SimpleNamespace(content="未见说明[4]")
+    invalid = await _generate_answer(service, "岗位补贴是多少？", sources, None)
+    assert invalid.mode == "extractive" and invalid.sources == sources
+    for empty in ("[1]", "☑[1]", "[2] [3]", "[1]。"):
+        model.ainvoke.return_value = SimpleNamespace(content=empty)
+        bare = await _generate_answer(service, "第一步选了什么？", sources, None)
+        assert bare.mode == "extractive" and bare.sources == sources
+
+    from app.services.controlled_answer import _cited_answer, _model_excerpt
+
+    text = "相邻段落\n目标条文\n补充说明"
+    focused = other.model_copy(update={"content": text, "positions": [{"matched_span": [5, 9]}]})
+    assert "【命中段落】\n目标条文" in _model_excerpt(focused, 1)
+    assert focused.content == text
+    broad = other.model_copy(update={"content": "培训服务，完成后平台发送提醒。"})
+    details = other.model_copy(update={"content": "内部通知：通过平台。\n邮件通知：发送至用户邮箱。"})
+    assert _cited_answer("支持内部通知、邮件通知 [1]", "有哪些方式", [broad, details]) is None
+    assert _cited_answer("支持内部通知、邮件通知 [2]", "有哪些方式", [broad, details])
+    # 只有其他片段包含回答特有的连续原文时，需要让模型复查，禁止服务端猜测编号。
+    for invalid_content in ("[1]", "审批需要复核", "技术人员需三级复核并签字 [1]"):
+        model.ainvoke.reset_mock()
+        model.ainvoke.side_effect = [
+            SimpleNamespace(content=invalid_content), SimpleNamespace(content="技术人员需三级复核并签字 [2]"),
+        ]
+        guide = row.model_copy(update={"content": "流程规定，技术人员需三级复核并签字。"})
+        fixed = await _generate_answer(service, "技术人员需要怎样签字？", [other, guide], None)
+        assert model.ainvoke.await_count == 2
+        assert fixed.answer == "技术人员需三级复核并签字 [1]" and fixed.sources == [guide]

@@ -31,3 +31,35 @@ it('点击文本分块后只标注其原文行，清除选中后恢复普通预�
     view.unmount()
   }
 })
+
+it('只有当前 Word 分块触发的自动翻页携带匹配依据，手动翻页不会沿用', async () => {
+  const chunk = { content: '截图中的表格', available: true, positions: [
+    { kind: 'docx', image: 1, image_context: '完成文档审批后自动创建培训任务。' },
+  ] }
+  const view = mount(DocumentPreview, {
+    props: {
+      document: { ...document, name: '审批.docx', mime: 'application/msword', preview_status: 'ready' },
+      embedded: true, comparing: true, interactivePdf: true, selectedChunk: chunk,
+    },
+    global: { stubs: { PdfSourcePreview: { name: 'PdfSourcePreview', template: '<div />' } } },
+  })
+  try {
+    await flushPromises()
+    const pdf = view.getComponent({ name: 'PdfSourcePreview' })
+    pdf.vm.$emit('pageCount', 65)
+    await flushPromises()
+    const selected = view.props('selectedChunk')
+    pdf.vm.$emit('locatedPage', 9, { ...chunk })
+    await flushPromises()
+    expect(view.emitted('sourcePage')?.at(-1)).toEqual([1, ''])
+    pdf.vm.$emit('locatedPage', 9, selected)
+    await flushPromises()
+    expect(view.emitted('sourcePage')?.at(-1)).toEqual([9, '', selected])
+    expect(view.get('input').element.value).toBe('9')
+    pdf.vm.$emit('visiblePage', 10)
+    await flushPromises()
+    expect(view.emitted('sourcePage')?.at(-1)).toEqual([10, ''])
+  } finally {
+    view.unmount()
+  }
+})

@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -422,6 +423,29 @@ async def knowledge_app() -> AsyncIterator[tuple[FastAPI, AsyncClient, FakeRagfl
     await cleanup_identities(app)
 
 
+async def verify_review_takeover(native: NativeKnowledge, document_id: UUID) -> None:
+    """在真实数据库模拟进程中断，接手者继承进度，旧工作进程不能再写或切换索引。"""
+    work = await native._claim()
+    assert work and work.document_id == document_id
+    initial = await native._review_session(work)
+    assert initial.cache == {} and initial.on_batch
+    await asyncio.to_thread(initial.on_batch, 1, 3, {"partial": {"result": {"text": "已转录"}}})
+    async with native.factory.begin() as session:
+        doc = await session.get(KnowledgeDocument, document_id, with_for_update=True)
+        assert doc and doc.active_run_id is None and 0.1 < doc.progress < 0.3
+        doc.index_lease_until = datetime.now(UTC) - timedelta(seconds=1)
+    replacement = await native._claim()
+    assert replacement and replacement.document_id == document_id and replacement.id != work.id
+    resumed = await native._review_session(replacement)
+    assert resumed.cache == {"partial": {"result": {"text": "已转录"}}} and resumed.on_batch
+    await asyncio.to_thread(resumed.on_batch, 3, 3, resumed.cache)
+    with pytest.raises(ApplicationError) as lost:
+        await asyncio.to_thread(initial.on_batch, 2, 3, {})
+    assert lost.value.code == "REVIEW_LEASE_LOST"
+    assert not await native._record_progress(work, 0.30)
+    assert await native._build(replacement)
+
+
 async def test_native_document_lifecycle(knowledge_app: tuple[FastAPI, AsyncClient, FakeRagflow]) -> None:
     """验证 PostgreSQL、MinIO、Qdrant 和正常 HTTP 入口的版本切换。"""
     s3_url = os.getenv("KNOWLEDGE_TEST_S3_URL")
@@ -492,7 +516,7 @@ async def test_native_document_lifecycle(knowledge_app: tuple[FastAPI, AsyncClie
         ranged = await client.get(f"{first_url}/file", headers={"Range": "bytes=0-7"})
         assert ranged.status_code == 206 and ranged.content == b"LOT-7316"
         assert (await client.get(f"{first_url}/file", headers={"Range": "bytes=999-"})).status_code == 416
-        assert await native.process_next()
+        await verify_review_takeover(native, UUID(first["id"]))
         draft = await client.post(
             f"{first_url}/versions", data={"change_summary": "更换说明"},
             files={"file": ("guide.txt", b"LOT-7316 second version", "text/plain")},

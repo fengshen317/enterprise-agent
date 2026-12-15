@@ -125,8 +125,10 @@ it('分块用选中版本读取，并在切换版本时忽略仍在加载的旧�
   expect(knowledge.listDocumentChunks).not.toHaveBeenCalled()
   const openChunks = () => view.findAll('button').find(button => button.text() === '查看分块明细')!.trigger('click')
   await openChunks()
+  expect(view.get('dialog').classes()).toContain('control-dialog--reader')
   expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(1, 'v3', 0, 20, undefined, expect.any(AbortSignal))
   await view.get('select').setValue('v2')
+  expect(view.get('dialog').classes()).not.toContain('control-dialog--reader')
   expect(view.find('[aria-label="分块明细"]').exists()).toBe(false)
   await openChunks()
   resolveOldPage({ total: 1, offset: 0, limit: 20, chunks: [{ content: '旧版块正文', available: true }] })
@@ -267,6 +269,15 @@ it('文件详情双栏点击分块后联动同一版本原文并在换版时清�
     await view.get('[aria-label="定位第 1 块原文"]').trigger('click')
     expect(view.get('[aria-label="定位第 1 块原文"]').attributes('aria-pressed')).toBe('true')
     expect(view.getComponent(DocumentPreview).props('selectedChunk')).toMatchObject(chunk)
+    const preview = view.getComponent(DocumentPreview)
+    expect(preview.props('comparing')).toBe(true)
+    preview.vm.$emit('sourcePage', 5)
+    await flushPromises()
+    expect(preview.props('selectedChunk')).toBeUndefined()
+    await view.findAll('button').find(button => button.text() === '收起分块明细')!.trigger('click')
+    expect(view.get('dialog').classes()).not.toContain('control-dialog--reader')
+    expect(view.getComponent(DocumentPreview).vm).toBe(preview.vm)
+    await view.findAll('button').find(button => button.text() === '查看分块明细')!.trigger('click')
     await view.get('select').setValue('v2')
     expect(view.find('.document-control__source-review--split').exists()).toBe(false)
     expect(view.getComponent(DocumentPreview).props('selectedChunk')).toBeUndefined()
@@ -291,6 +302,38 @@ it('分块读取权限被撤销后清除旧内容与原文选中状态', async (
     await flushPromises()
     expect(view.find('[aria-label="定位第 1 块原文"]').exists()).toBe(false)
     expect(view.getComponent(DocumentPreview).props('selectedChunk')).toBeUndefined()
+  } finally {
+    view.unmount()
+  }
+})
+
+it('Word 预览自动定位保留所选块，手动翻到不同页才清除', async () => {
+  const chunk: knowledge.KnowledgeChunkItem = {
+    content: '流程图文字', available: true, ordinal: 0, positions: [
+      { kind: 'docx', image: 1, image_context: '系统采用多层架构设计，具体见下图。' },
+    ],
+  }
+  vi.mocked(knowledge.listDocumentChunks).mockResolvedValue({
+    total: 1, offset: 0, limit: 20, version_number: 3, index_run_id: 'batch-1', chunks: [chunk],
+  })
+  const view = mount(ControlVersion, {
+    props: { documentId: 'v3', canManage: true },
+    global: { stubs: { DocumentPreview: true } },
+  })
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text() === '查看分块明细')!.trigger('click')
+    await flushPromises()
+    const preview = view.getComponent(DocumentPreview)
+    await view.get('[aria-label="定位第 1 块原文"]').trigger('click')
+    const picked = preview.props('selectedChunk')
+    expect(picked).toMatchObject(chunk)
+    preview.vm.$emit('sourcePage', 3, '', picked)
+    await flushPromises()
+    expect(preview.props('selectedChunk')).toBe(picked)
+    preview.vm.$emit('sourcePage', 4, '')
+    await flushPromises()
+    expect(preview.props('selectedChunk')).toBeUndefined()
   } finally {
     view.unmount()
   }

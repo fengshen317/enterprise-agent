@@ -589,7 +589,7 @@ class ConfigService:
             raise ApplicationError("INVALID_PROVIDER", "企业连接无法解密", 503) from exc
 
     @staticmethod
-    def _provider_id(url: str) -> str:
+    def provider_id(url: str) -> str:
         """地址包含网关路径，避免同域不同租户共用凭据。"""
         return PROVIDER_PREFIX + hashlib.sha256(url.rstrip("/").encode()).hexdigest()[:48]
 
@@ -599,7 +599,7 @@ class ConfigService:
         """阻止旧页面或并发保存把已轮换的密钥写回单个档案。"""
         if not url:
             return
-        row = await session.get(IntegrationConfig, self._provider_id(url), with_for_update=True)
+        row = await session.get(IntegrationConfig, self.provider_id(url), with_for_update=True)
         if row:
             current = self._provider(row, await self._cipher(create=False))
             if current.url != url.rstrip("/") or current.api_key != secret:
@@ -611,7 +611,7 @@ class ConfigService:
         """以完整服务地址为边界，原子轮换企业密钥并同步活跃问答配置。"""
         async with self._lock:
             await self._ensure_loaded()
-            provider_id = self._provider_id(url)
+            provider_id = self.provider_id(url)
             active_changed = False
             async with self._factory.begin() as session:
                 active = await session.get(IntegrationConfig, ACTIVE_PROFILE_KEY, with_for_update=True)
@@ -658,7 +658,7 @@ class ConfigService:
 
     async def provider_key(self, source: str, url: str) -> SecretStr:
         """只允许同一兼容服务复用企业档案，个人档案不参与解析。"""
-        if source == self._provider_id(url):
+        if source == self.provider_id(url):
             async with self._factory() as session:
                 row = await session.get(IntegrationConfig, source)
                 if row:

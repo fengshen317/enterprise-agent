@@ -37,6 +37,7 @@ from app.services.context_builder import ContextBuilder
 from app.services.controlled_answer import ControlledAnswer, answer_controlled
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_native import overview_topic
+from app.services.knowledge_text import citation_excerpt
 from app.services.system_logs import emit_system_log, system_log_context
 
 if TYPE_CHECKING:
@@ -401,7 +402,9 @@ class ChatRuntime:
             ]
             matched = exact or [
                 source for source in hits.chunks
-                if source.similarity is None or source.similarity >= AUTO_CONTROLLED_MIN_SIMILARITY
+                if (source.similarity is None and not any(
+                    isinstance(p, dict) and p.get("partial_match") for p in source.positions
+                )) or (source.similarity is not None and source.similarity >= AUTO_CONTROLLED_MIN_SIMILARITY)
             ]
             if not matched:
                 return None
@@ -422,7 +425,7 @@ class ChatRuntime:
         sources = [
             {
                 "index": index, "document_id": str(source.document_id), "document_name": source.document_name,
-                "content": source.content[:500], "similarity": source.similarity,
+                "content": citation_excerpt(source.content, source.positions), "similarity": source.similarity,
                 "version_number": source.version_number, "chunk_id": str(source.chunk_id) if source.chunk_id else None,
                 "index_run_id": str(source.index_run_id) if source.index_run_id else None,
                 "positions": source.positions,

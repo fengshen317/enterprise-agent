@@ -26,11 +26,12 @@ from app.schemas.auth import ResourceScope
 from app.schemas.browser_task import BROWSER_TASK_TOOL
 from app.schemas.chat_agent import PROGRESS_TOOL
 from app.schemas.knowledge import KNOWLEDGE_TOOL, KnowledgeSearchArgs
-from app.schemas.tools import CITATION_PREVIEW_CHARACTERS, KnowledgeCitation, RunStatsArgs, RunStatsResult, ToolCallView
+from app.schemas.tools import KnowledgeCitation, RunStatsArgs, RunStatsResult, ToolCallView
 from app.services.agent_assembler import AgentAssembler
 from app.services.auth import require_membership
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_permissions import library_role, library_visible
+from app.services.knowledge_text import citation_excerpt
 from app.services.read_tools import query_run_stats
 from app.services.system_logs import emit_system_log
 from app.services.tool_budget import ToolBudgetSnapshot, ToolProgressGuard, effective_tool_limit
@@ -533,7 +534,7 @@ class ToolExecutor:
                 source_chunks = []
                 for chunk in result["chunks"]:
                     citation = KnowledgeCitation.model_validate(chunk)
-                    citation.content = citation.content[:CITATION_PREVIEW_CHARACTERS]
+                    citation.content = citation_excerpt(citation.content, citation.positions)
                     source_chunks.append(citation.model_dump(mode="json"))
             await self._finish(
                 identifier, "completed", json.dumps(audit, ensure_ascii=False, default=str), None, days,

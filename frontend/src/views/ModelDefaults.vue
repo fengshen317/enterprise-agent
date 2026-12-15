@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, nextTick } from 'vue'
-import { getCapabilities, setCapability, measureVector, saveMedia, type CatalogItem } from '../api/modelDiscovery'
+import { providerReports, type ProviderReport, getCapabilities, setCapability, measureVector, saveMedia, type CatalogItem } from '../api/modelDiscovery'
 import { activatePersonalModel, followSharedModel, listPersonalModels, personalProviders } from '../api/personalModels'
 import { addModelProfile, activateModelProfile, listModelProfiles, listModelProviders } from '../api/config'
 import { getKnowledgeVisualSettings, getNativeEmbeddingSettings, saveKnowledgeVisualSettings, saveNativeEmbeddingSettings } from '../api/knowledgeModel'
@@ -103,6 +103,14 @@ function serviceUrl(role: string, item: Choice) {
 const linked = computed(() => roles.flatMap(role => (choices.value[role.id] ?? [])
   .filter(item => serviceUrl(role.id, item) === provider.value && !!provider.value)
   .map(item => ({ role, item }))))
+const reports = ref<Record<string, ProviderReport>>({})
+function recordHealth(source: string, report: ProviderReport) {
+  const previous = reports.value[source]
+  if (!previous || Date.parse(previous.checked_at) <= Date.parse(report.checked_at)) reports.value[source] = report
+}
+function serviceReport(address: string) {
+  return reports.value[connection(address) || '']
+}
 const registered = ref<Record<string,string>>({})
 const reusable = computed(() => new Set([...Object.keys(registered.value), ...roles.flatMap(role =>
   (choices.value[role.id] ?? []).filter(item => item.source).map(item => serviceUrl(role.id, item)))]))
@@ -245,6 +253,9 @@ async function read(role: Role, shared: ReturnType<typeof listPersonalModels>, c
 let generation = 0
 async function refresh() {
   const run = ++generation
+  if (props.admin) void providerReports().then(items => {
+    if (generation === run) Object.entries(items).forEach(([source, report]) => recordHealth(source, report))
+  }).catch(() => { /* 巡检暂不可用时仍允许维护连接。 */ })
   opened.value = undefined
   loading.value = true
   errors.value = {}
@@ -390,10 +401,16 @@ async function save() {
             stroke-linecap="round"
             aria-hidden="true"
           ><path :d="symbol(p.name)" /></svg>
-          <span>{{ p.name }}</span><i
-            v-if="p.models.length"
+          <span>{{ p.name }}</span>
+          <small
+            v-if="serviceReport(p.address) && serviceReport(p.address)?.code !== 'OK'"
+            class="supplier-warning"
+            :title="serviceReport(p.address)?.message"
+          >需检查</small>
+          <i
+            v-else-if="p.models.length"
             aria-label="已配置"
-            title="已有档案，未检测连通性"
+            :title="serviceReport(p.address)?.message || '已有档案，未检测连通性'"
           />
         </button>
         <button
@@ -476,6 +493,7 @@ async function save() {
         ref="discovery"
         :sources="sources"
         :linked="linked.filter(row => row.role.id !== 'personal').map(row => row.item.model)"
+        @health="recordHealth"
         @connected="addedConnection"
         @assign="stageProviderModel"
         @saved="refreshSources"
@@ -749,6 +767,7 @@ async function save() {
   .custom { justify-content:center; color:$green; font-weight:600; }
   .suppliers { flex:1; overflow:auto; scrollbar-width:thin; padding:4px 0; }
   .suppliers button { margin:3px 0; }
+  .supplier-warning { margin-left: auto; flex: none; color: $log-error; }
   .suppliers span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .suppliers i { margin-left:auto; width:7px; height:7px; background:$log-success; border-radius:50%; flex:none; }
   .symbol { flex:none; width:23px; height:23px; color:$green; }

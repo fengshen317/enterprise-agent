@@ -622,6 +622,7 @@ class KnowledgeChunkItem(BaseModel):
     """只读分块条目，不暴露 RAGFlow chunk ID。"""
 
     content: str
+    reading_content: str | None = None
     available: bool = True
     ordinal: int | None = None
     char_count: int | None = None

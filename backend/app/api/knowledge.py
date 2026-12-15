@@ -52,8 +52,10 @@ from app.schemas.model_profiles import EnterpriseModelOption
 from app.services.config_service import ConfigService
 from app.services.image_understanding import ImagePolicy, Transcription, preview_image
 from app.services.knowledge import KnowledgeService
+from app.services.knowledge_figures import retrieval_positions
 from app.services.knowledge_objects import KnowledgeObjectRangeError, KnowledgeObjectRead
 from app.services.knowledge_parsing import KnowledgeParsingError
+from app.services.knowledge_text import reading_override
 from app.services.ragflow_models import RagflowModelService
 
 
@@ -332,6 +334,9 @@ async def document_preview(
             url, _, _ = await native.visual_profiles.resolve(selected)
         elif settings.visual_profile_id:
             raise ApplicationError("INVALID_VISUAL_MODEL", "视觉解析档案不可用", 422)
+    if image and image.mode == "precise":
+        # 同步预览没有任务租约或持久化断点，页面明确提示按智能模式限时预览。
+        image = image.model_copy(update={"mode": "smart"})
     if image and image.mode != "basic":
         config: ConfigService = request.app.state.config_service
         catalog = await config.capabilities()
@@ -350,7 +355,9 @@ async def document_preview(
         )
     except KnowledgeParsingError as exc:
         raise ApplicationError("KNOWLEDGE_PARSE_FAILED", str(exc)[:500], 422) from exc
-    return [KnowledgeChunkItem(content=c.text, ordinal=i, char_count=len(c.text), positions=c.positions)
+    return [KnowledgeChunkItem(content=c.text, ordinal=i, char_count=len(c.text),
+                               reading_content=reading_override(c.text, c.positions),
+                               positions=retrieval_positions(c.positions))
             for i, c in enumerate(chunks)]
 
 
@@ -652,6 +659,16 @@ async def activate_document_version(
 async def document_preview_page_count(document_id: UUID, request: Request, scope: ScopeDependency) -> int | None:
     """返回获准查看的生成预览件页数。"""
     return await service(request).preview_page_count(scope, document_id)
+
+
+@router.get("/knowledge-documents/{document_id}/chunks/{ordinal}/figure")
+async def chunk_figure(
+    document_id: UUID, ordinal: int, index_run_id: UUID, request: Request, scope: ScopeDependency,
+) -> Response:
+    """只返回本批次中用户仍能查看的分块原图缩略图。"""
+    content = await service(request).chunk_figure(scope, document_id, index_run_id, ordinal)
+    return Response(content, media_type="image/jpeg",
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/knowledge-documents/{document_id}/chunks", response_model=KnowledgeChunkPage)

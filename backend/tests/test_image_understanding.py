@@ -65,7 +65,8 @@ def test_read_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(httpx.Client, "_transport_for_url", lambda *_: httpx.MockTransport(respond))
     model = MediaDraft(url="https://example.org/v1", kind="多模态", model="vision", api_key=SecretStr("example"))
-    result = understand(image, ImagePolicy(mode="deep"), model, monotonic() + 20)
+    result = understand(image, ImagePolicy(mode="deep"), model, monotonic() + 20, "审批流程图")
+    assert "审批流程图" in calls[0].content.decode() and "edges" in calls[0].content.decode()
     assert result.text == "表格"
     assert result.description == "折线图"
     assert len(calls) == 1
@@ -86,3 +87,50 @@ def test_read_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(httpx.Client, "_transport_for_url", lambda *_: httpx.MockTransport(transcribe))
     assert understand(image, ImagePolicy(mode="smart"), ocr, monotonic() + 20).text == "扫描原文"
+
+
+def test_flow_evidence() -> None:
+    """节点和条件须来自转录，审批表行不能作为连线。"""
+    from app.services.image_understanding import Transcription
+
+    result = Transcription.model_validate({
+        "text": "提交\n审核\n通过\n归档", "figure_type": "flowchart",
+        "edges": [{"source": "审核", "target": "归档", "condition": "通过"},
+                  {"source": "归档", "target": "虚构节点"}],
+    })
+    assert result.relations() == ["审核 → 归档（通过）"]
+    result.figure_type = "steps"
+    assert not result.relations()
+
+
+@pytest.mark.asyncio
+async def test_chunk_image_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """权限拒绝和批次更换时不读取图片字段。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+    from uuid import uuid4
+
+    from app.core.errors import ApplicationError
+    from app.schemas.auth import ResourceScope
+    from app.services.knowledge import KnowledgeService
+
+    scope = ResourceScope(user_id=uuid4(), workspace_id=uuid4())
+    run_id, doc_id = uuid4(), uuid4()
+    session = AsyncMock()
+    session.scalar.return_value = "/9j/"
+    factory = MagicMock()
+    factory.return_value.__aenter__.return_value = session
+    service = KnowledgeService(factory, MagicMock(), None)
+    doc = SimpleNamespace(active_run_id=run_id, kb_id=uuid4(), status="ready")
+    monkeypatch.setattr(service, "_role", AsyncMock())
+    monkeypatch.setattr(service, "_document", AsyncMock(return_value=doc))
+    monkeypatch.setattr(service, "_kb", AsyncMock(return_value=SimpleNamespace(backend="native", status="ready")))
+    check = AsyncMock(side_effect=ApplicationError("DENIED", "拒绝", 403))
+    monkeypatch.setattr(service, "_require_document_read", check)
+    with pytest.raises(ApplicationError, match="拒绝"):
+        await service.chunk_figure(scope, doc_id, run_id, 0)
+    check.side_effect = None
+    with pytest.raises(ApplicationError, match="已失效"):
+        await service.chunk_figure(scope, doc_id, uuid4(), 0)
+    session.scalar.assert_not_awaited()
+    assert await service.chunk_figure(scope, doc_id, run_id, 0) == b"\xff\xd8\xff"

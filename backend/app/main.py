@@ -70,6 +70,7 @@ from app.services.knowledge import KnowledgeService
 from app.services.knowledge_editing import KnowledgeEditingService
 from app.services.knowledge_native import NativeKnowledge
 from app.services.knowledge_visual_profiles import KnowledgeVisualProfiles
+from app.services.provider_health import ProviderHealth
 from app.services.ragflow import RagflowClient, RagflowClientProtocol
 from app.services.ragflow_models import RagflowModelService
 from app.services.schedule_runtime import ScheduleRuntime
@@ -245,10 +246,15 @@ def create_app(
             if editing is not None and editing.office is not None
             else None
         )
+        health = ProviderHealth()
+        app.state.provider_health = health
+        health_worker = asyncio.create_task(health.monitor(config_service, app.state.embedding_profiles))
         try:
             yield
         finally:
             try:
+                health_worker.cancel()
+                await asyncio.gather(health_worker, return_exceptions=True)
                 await qq_onboarding.close()
                 await channel_runtime.close()
                 if document_control_runtime is not None:

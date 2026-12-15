@@ -1195,6 +1195,9 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             <option value="smart">
               智能解析 · 复核低质量 OCR、疑似流程图与表格
             </option>
+            <option value="precise">
+              精细解析 · 分批复核，支持断点续跑
+            </option>
             <option value="deep">
               深度多模态 · 逐张处理扫描页与插图
             </option>
@@ -1203,6 +1206,9 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             </option>
           </select>
           <template v-if="policy.mode !== 'basic'">
+            <p v-if="policy.mode === 'precise'">
+              入库时分批复核可用图片，支持断点续跑。用量和耗时可能增加，复核失败的图片保留本地 OCR。
+            </p>
             <p>扫描页、PDF 图文页和 Word 插图可能发送至以下企业服务。保留原文位置，图表描述单独分块。</p>
             <template
               v-for="role in imageRoles"
@@ -1430,7 +1436,12 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         :disabled="parseLocked || trying"
       >
         <h2>整份文档试解析</h2>
-        <p>按当前表单处理 PDF 或 DOCX（最多 20 MB），不入库。启用视觉服务时，图片会发送到所选服务。</p>
+        <p v-if="visualParseEnabled && policy.mode === 'precise'">
+          为避免长时间等待，本次按智能模式试解析。精细复核在上传或重新解析后由后台执行。
+        </p>
+        <p v-else>
+          按当前表单处理 PDF 或 DOCX（最多 20 MB），不入库。启用视觉服务时，图片会发送到所选服务。
+        </p>
         <div class="parse-config__line">
           <input
             :key="kbId"

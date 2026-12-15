@@ -24,7 +24,7 @@ vi.mock('../api/knowledgeModel', () => ({
   getNativeEmbeddingSettings: async () => ({ active: { model: 'bge', dimensions: 512, url: 'https://gateway.test/v1', source: 'saved', id: 'saved', has_key: true } }),
   getKnowledgeVisualSettings: async () => ({ profile: null }),
 }))
-vi.mock('../api/modelDiscovery', () => ({ keyPreview: vi.fn().mockResolvedValue('••••••••'), readModels: vi.fn().mockResolvedValue([{ id: 'text-ocr', kind: 'OCR' }]),
+vi.mock('../api/modelDiscovery', () => ({ providerReports: async () => ({}), keyPreview: vi.fn().mockResolvedValue('••••••••'), readModels: vi.fn().mockResolvedValue([{ id: 'text-ocr', kind: 'OCR' }]),
   getCapabilities: async () => ({ defaults: { vision: "v" }, options: [{ id: "v", name: "test-vl", roles: ["vision","multimodal"] }] }) }))
 
 it('概览展示默认模型、维度和缺失配置，可直达视觉设置并保留接入草稿', async () => {
