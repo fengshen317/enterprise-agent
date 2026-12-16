@@ -34,6 +34,19 @@ beforeEach(() => {
 })
 afterEach(() => { pdf.pages.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
+it('小 PDF 单次读取，较大文件保留按需分段加载', async () => {
+  const view = mount(PdfSourcePreview, { props: { url: '/sample.pdf', page: 1, size: 412000 } })
+  try {
+    expect(pdf.getDocument).toHaveBeenCalledWith(expect.objectContaining({
+      disableRange: true, disableStream: false, withCredentials: true,
+    }))
+    await view.setProps({ url: '/large.pdf', size: 8000000 })
+    expect(pdf.getDocument).toHaveBeenLastCalledWith(expect.objectContaining({
+      disableRange: false, disableStream: true, disableAutoFetch: true, withCredentials: true,
+    }))
+  } finally { view.unmount() }
+})
+
 it('只在 Office 对照模式回传当前页文字，翻页更新匹配依据', async () => {
   const view = mount(PdfSourcePreview, { props: { url: '/sample.pdf', page: 1 } })
   await flushPromises()

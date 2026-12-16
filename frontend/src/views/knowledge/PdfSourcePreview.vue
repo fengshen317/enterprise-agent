@@ -6,7 +6,7 @@ import PdfSheet from './PdfSheet.vue'
 import { WordPreviewText } from './wordPreviewText'
 import type { KnowledgeChunkItem } from '../../api/knowledge'
 
-const props = defineProps<{ url: string; page: number; selectedChunk?: KnowledgeChunkItem; readPageText?: boolean }>()
+const props = defineProps<{ url: string; size?: number; page: number; selectedChunk?: KnowledgeChunkItem; readPageText?: boolean }>()
 const emit = defineEmits<{ pageText: [page: number, text: string]; pageCount: [count: number]; visiblePage: [page: number]; locatedPage: [page: number, chunk: KnowledgeChunkItem]; highlightState: [state: 'area' | 'text' | 'partial' | 'caption' | 'none'] }>()
 const root = ref<HTMLElement>()
 // PDF.js 实例包含私有字段，深层响应式代理会破坏其方法和 getter 的 this。
@@ -114,9 +114,21 @@ function hostOffset(sheet: HTMLElement): number {
   return (root.value?.offsetTop ?? 0) + sheet.offsetTop
 }
 
+// 小文件逐段鉴权的往返开销较大。Office 转换件尺寸未知，不能套用原始文件大小。
+const SINGLE_REQUEST_LIMIT = 1024 * 1024
+const RANGE_BYTES = 256 * 1024
+const progress = ref(0)
 watch(() => props.url, async (url, _previous, onCleanup) => {
-  const task = getDocument({ url, withCredentials: true, disableStream: true, disableAutoFetch: true })
+  const small = !!props.size && props.size > 0 && props.size <= SINGLE_REQUEST_LIMIT
+  const task = getDocument({
+    url, withCredentials: true, disableRange: small, disableStream: !small,
+    disableAutoFetch: true, rangeChunkSize: RANGE_BYTES,
+  })
   let active = true
+  progress.value = 0
+  task.onProgress = ({ loaded, total }: { loaded: number; total: number }) => {
+    if (active && total > 0) progress.value = Math.min(100, Math.floor(loaded / total * 100))
+  }
   onCleanup(() => { active = false; void task.destroy() })
   pdf.value = undefined
   loading.value = true
@@ -130,7 +142,10 @@ watch(() => props.url, async (url, _previous, onCleanup) => {
       emit('pageCount', document.numPages)
     }
   } catch (value) {
-    if (active) error.value = value instanceof Error ? value.message : 'PDF 读取失败'
+    if (active) {
+      loading.value = false
+      error.value = value instanceof Error ? value.message : 'PDF 读取失败'
+    }
   }
 }, { immediate: true })
 
@@ -176,7 +191,7 @@ onBeforeUnmount(() => {
       v-else-if="loading"
       role="status"
     >
-      正在读取 PDF…
+      {{ progress === 100 ? '正在准备页面…' : progress ? '正在读取 PDF · ' + progress + '%' : '正在打开 PDF…' }}
     </p>
     <template v-else-if="pdf">
       <div

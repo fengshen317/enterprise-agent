@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { documentFileUrl, readDocumentText, type KnowledgeBase, type KnowledgeChunkItem, type KnowledgeDocument } from '../../api/knowledge'
 import { knowledgeLocation } from '../../utils/knowledgeLocation'
 import { contentReadOnly, formatSize, timeLabel } from './knowledgeUi'
 import DocumentVersionHistory from './DocumentVersionHistory.vue'
 
 // PDF 阅读器只在分块对照时加载，普通原文预览无需承担渲染包体积。
-const PdfSourcePreview = defineAsyncComponent(() => import('./PdfSourcePreview.vue'))
+const PdfSourcePreview = defineAsyncComponent({
+  loader: () => import('./PdfSourcePreview.vue'),
+  loadingComponent: () => h('p', { class: 'document-preview__message', role: 'status' }, '正在加载 PDF 阅读器…'),
+  errorComponent: () => h('p', { class: 'document-preview__message', role: 'alert' }, '阅读器加载失败，请打开原文或刷新后重试。'),
+})
 
 const props = defineProps<{
   document: KnowledgeDocument
@@ -72,6 +76,14 @@ const textTypes = new Set(['text/plain', 'text/markdown'])
 const mime = computed(() => shown.value.mime.split(';')[0].trim().toLowerCase())
 const officePreview = computed(() => shown.value.preview_status === 'ready' && mime.value !== 'application/pdf')
 const isPdf = computed(() => mime.value === 'application/pdf' || officePreview.value)
+// 浏览器内置阅读器不能回传阅读页码。进入对照后保留 PDF.js，避免反复下载和丢失位置。
+const readerVersion = ref<string>()
+watch([() => shown.value.id, () => props.comparing, () => props.selectedChunk], ([id, comparing, chunk]) => {
+  if (readerVersion.value !== id) readerVersion.value = undefined
+  if (comparing || chunk) readerVersion.value = id
+}, { immediate: true })
+const quickPdf = computed(() => props.embedded && props.interactivePdf && isPdf.value
+  && navigator.pdfViewerEnabled && !compact.value && readerVersion.value !== shown.value.id)
 const isImage = computed(() => imageTypes.has(mime.value))
 const isText = computed(() => textTypes.has(mime.value))
 const url = computed(() => documentFileUrl(shown.value.id))
@@ -222,7 +234,7 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
       </button>
     </header>
     <div
-      v-if="!embedded || (isPdf && !unavailable && (!compact || interactivePdf))"
+      v-if="!embedded || (!quickPdf && isPdf && !unavailable && (!compact || interactivePdf))"
       class="document-preview__toolbar"
     >
       <strong v-if="comparing">文件原文</strong>
@@ -331,7 +343,8 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
         </button>
       </p>
       <PdfSourcePreview
-        v-else-if="isPdf && interactivePdf"
+        v-else-if="isPdf && interactivePdf && !quickPdf"
+        :size="officePreview ? undefined : shown.size"
         :url="documentFileUrl(shown.id, false, officePreview)"
         :page="page"
         :read-page-text="comparing && officePreview"
@@ -398,6 +411,14 @@ onBeforeUnmount(() => narrow?.removeEventListener('change', changeViewport))
       v-if="section === 'original' && !unavailable"
       class="document-preview__footer"
     >
+      <button
+        v-if="quickPdf"
+        type="button"
+        class="document-preview__switch-reader"
+        @click="readerVersion = shown.id"
+      >
+        切换到分块阅读器
+      </button>
       <a
         v-if="(isPdf && !compact) || isImage || isText"
         :href="isPdf ? pdfUrl : url"

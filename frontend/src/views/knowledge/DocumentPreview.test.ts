@@ -14,6 +14,32 @@ const document: knowledge.KnowledgeDocument = {
   chunk_count: 1, token_count: 20, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
 }
 
+it('直接阅读时使用浏览器，进入对照后保持同一阅读器，切换文件再恢复快速预览', async () => {
+  vi.stubGlobal('navigator', { pdfViewerEnabled: true })
+  const file = { ...document, name: '原文.pdf', mime: 'application/pdf' }
+  const view = mount(DocumentPreview, {
+    props: { document: file, embedded: true, interactivePdf: true },
+    global: { stubs: { PdfSourcePreview: { name: 'PdfSourcePreview', template: '<div />' } } },
+  })
+  try {
+    expect(view.get('iframe').attributes('src')).toContain('/version-1/file')
+    expect(view.find('.document-preview__pages').exists()).toBe(false)
+    await view.setProps({ comparing: true })
+    await flushPromises()
+    const reader = view.getComponent({ name: 'PdfSourcePreview' })
+    expect(view.find('iframe').exists()).toBe(false)
+    await view.setProps({ comparing: false })
+    expect(view.getComponent({ name: 'PdfSourcePreview' }).vm).toBe(reader.vm)
+    await view.setProps({ document: { ...file, id: 'version-2' } })
+    expect(view.get('iframe').attributes('src')).toContain('/version-2/file')
+    await view.get('.document-preview__switch-reader').trigger('click')
+    expect(view.find('iframe').exists()).toBe(false)
+  } finally {
+    view.unmount()
+    vi.unstubAllGlobals()
+  }
+})
+
 it('点击文本分块后只标注其原文行，清除选中后恢复普通预览', async () => {
   vi.mocked(knowledge.readDocumentText).mockResolvedValue({ text: '第一行\n第二行\n第三行', truncated: false })
   const view = mount(DocumentPreview, {
