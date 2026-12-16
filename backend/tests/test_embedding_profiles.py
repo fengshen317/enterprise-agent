@@ -422,11 +422,13 @@ async def test_shared_image_roles(
     identifier = (await api.capabilities(admin=True)).options[0].id
     await api.change_capability(CapabilityChange(role="multimodal", profile=identifier), user)
     assert (await api.image_connection(identifier, "vision")).model == "demo"
-    with pytest.raises(ApplicationError):
-        await api.image_connection(identifier, "ocr")
+    assert (await api.image_connection(identifier, "ocr")).model == "demo"
+    assert (await api.capabilities()).defaults["vision"] == identifier
     await api.change_capability(CapabilityChange(role="multimodal", profile=None), user)
     with pytest.raises(ApplicationError):
         await api.image_connection(identifier, "vision")
+    with pytest.raises(ApplicationError):
+        await api.image_connection(identifier, "ocr")
     native = NativeKnowledge(embedding_factory, embedding_settings, Mock(), Mock())
     policy = ImagePolicy(mode="smart", vision=identifier)
     data = BytesIO()

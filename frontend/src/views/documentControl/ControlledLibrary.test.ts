@@ -788,7 +788,7 @@ it('基础解析下直接选用系统档案，不自动开启视觉服务或重�
   vi.mocked(knowledge.saveKnowledgeRetrievalSettings).mockResolvedValue({ ...library, answer_model_profile_id: id, inherit_reranker: true })
   vi.mocked(knowledge.getKnowledgeVisualProfileChoices).mockResolvedValue({
     profiles: [], active_profile_id: null, capabilities: { defaults: {}, options: [
-      { id, name: '读图', roles: ['vision', 'multimodal'] },
+      { id, name: '读图', roles: ['vision', 'multimodal', 'ocr'] },
     ] },
   })
   vi.mocked(knowledge.getKnowledgeAnswerModelOptions).mockResolvedValue([{ id, name: '企业问答', model_id: 'chat' }])
@@ -808,11 +808,15 @@ it('基础解析下直接选用系统档案，不自动开启视觉服务或重�
     await view.get('.document-control__retrieval form').trigger('submit')
     await flushPromises()
     expect(knowledge.saveKnowledgeRetrievalSettings).toHaveBeenCalledWith('quality', 5, 0.2, id, 'inherit')
-    expect(view.get('#image-ocr').text()).not.toContain('读图')
+    expect(view.find('#image-multimodal').exists()).toBe(false)
+    expect(view.get('#image-ocr').text()).toContain('读图')
+    expect(view.get('#image-ocr').text()).toContain('自动复用')
     await view.get('#image-vision').setValue(id)
+    expect(view.get('#image-ocr option').text()).toContain('读图')
+    await view.get('#image-ocr').setValue(id)
     await view.get('.parse-config__main').trigger('submit')
     expect(knowledge.saveNativeParseSettings).toHaveBeenCalledWith('quality', expect.objectContaining({
-      image_policy: expect.objectContaining({ mode: 'basic', vision: id }),
+      image_policy: expect.objectContaining({ mode: 'basic', vision: id, ocr: id, multimodal: null }),
     }))
   } finally { view.unmount() }
 })

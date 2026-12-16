@@ -74,8 +74,9 @@ PROFILE_PREFIX = "llm-profile:"
 PROVIDER_PREFIX = "provider-key:"
 MEDIA_PREFIX = "media-model:"
 IMAGE_GRANT_PREFIX = "worker-image:"
+VISION_ROLES = ["vision", "multimodal", "ocr"]
 MEDIA_ROLES = {
-    "OCR": ["ocr"], "视觉": ["vision"], "多模态": ["vision", "multimodal"],
+    "OCR": ["ocr"], "视觉": VISION_ROLES, "多模态": VISION_ROLES,
     "视频": ["video"], "语音识别": ["asr"], "语音合成": ["tts"],
 }
 IMAGE_DEFAULTS = ("task-default:ocr", "task-default:vision", "task-default:multimodal")
@@ -518,7 +519,7 @@ class ConfigService:
             options.append(ModelOption(id=profile.id.hex, name=profile.name, roles=["rerank"], address=address))
             if profile.vision_model_id and not image_generator(profile.vision_model_id):
                 options.append(ModelOption(id=profile.id.hex, name=profile.vision_model_id,
-                                           roles=["vision", "multimodal"], address=address))
+                                           roles=VISION_ROLES, address=address))
         async with self._factory() as session:
             rows = await session.scalars(
                 select(IntegrationConfig).where(IntegrationConfig.key.startswith("task-default:"))
@@ -529,6 +530,11 @@ class ConfigService:
             defaults = parsing_defaults(defaults, options)
             allowed.update(defaults.values())
             options = [item for item in options if item.id in allowed]
+        # 兼容旧版两个默认值，优先保留深度解析使用的有效档案。
+        valid = parsing_defaults(defaults, options)
+        visual = valid.get("multimodal") or valid.get("vision")
+        if visual:
+            defaults.update(vision=visual, multimodal=visual)
         providers: dict[str, str] = {}
         if admin:
             async with self._factory() as session:
@@ -549,7 +555,9 @@ class ConfigService:
         ):
             raise ApplicationError("INVALID_MODEL_ROLE", "模型不可用或不支持此用途", 422)
         async with self._lock, self._factory.begin() as session:
-            await self._write(session, {"task-default:" + change.role: change.profile or ""}, user_id)
+            # 同步清空旧入口，避免撤销后旧授权重新生效。
+            roles = ("vision", "multimodal") if change.role in ("vision", "multimodal") else (change.role,)
+            await self._write(session, {"task-default:" + role: change.profile or "" for role in roles}, user_id)
 
     async def image_connection(self, identifier: str, role: str) -> MediaDraft:
         """只为后台解析临时解密企业凭据，运行时重新检查用途和开放状态。"""
@@ -575,7 +583,7 @@ class ConfigService:
             else:
                 row = await session.scalar(self._open_enterprise_profiles().where(
                     IntegrationConfig.key == PROFILE_PREFIX + str(uid)))
-                if row and role in ("vision", "multimodal"):
+                if row and role in VISION_ROLES:
                     if self._settings.knowledge_native_enabled:
                         return await self._worker_image(session, row)
                     draft = self._decode_profile(row, await self._cipher(create=False))

@@ -51,7 +51,8 @@ async def test_capability_binding(
         result = await client.get(base)
         assert result.status_code == 200, result.text
         identifier = result.json()["options"][0]["id"]
-        assert (await client.put(base, json={"role": "multimodal", "profile": identifier})).status_code == 422
+        assert (await client.put(base, json={"role": "multimodal", "profile": identifier})).status_code == 200
+        assert "ocr" in result.json()["options"][0]["roles"]
         assert (await client.put(base, json={"role": "vision", "profile": identifier})).status_code == 200
         options = await client.get("/api/knowledge/visual-options")
         assert options.status_code == 200, options.text

@@ -28,9 +28,8 @@ async function manage(id: Role) {
 const definitions = [
   { id: 'enterprise', title: '语言模型', code: 'LLM', help: '用于企业问答和智能体。图片理解跟随所选档案。' },
   { id: 'embedding', title: '向量模型', code: 'Embedding', help: '仅用于新建知识库，已有索引保持不变。' },
-  { id: 'vision', title: '视觉模型', code: 'VLM', help: '用于知识库图片理解及低质量文字复核。' },
-  { id: 'multimodal', title: '多模态模型', code: '图文', help: '用于深度解析。可选择企业接入的多模态模型。' },
-  { id: 'ocr', title: '文档识别', code: 'OCR', help: '智能解析时优先用图文接口复核低质量文字。' },
+  { id: 'vision', title: '视觉模型', code: 'VLM', help: '理解图片、表格和流程图，兼容原多模态模型。' },
+  { id: 'ocr', title: '文档识别', code: 'OCR', help: '智能解析优先使用专用 OCR 复核文字。未指定时自动复用视觉模型。' },
   { id: 'visual', title: '版面解析', code: '/parse', help: '识别扫描页和文档插图中的文字，已入库文件需手动重解析。' },
   { id: 'rerank', title: '重排序', code: 'Rerank', help: '通过已开放的语言模型对受控检索结果重排。' },
   { id: 'asr', title: '语音识别', code: 'ASR', help: '保存语音识别偏好，尚未接入音频处理。' },
@@ -101,6 +100,8 @@ function serviceUrl(role: string, item: Choice) {
   return norm(role === 'visual' ? item.address.replace(/\/parse$/, '') : item.address)
 }
 const linked = computed(() => roles.flatMap(role => (choices.value[role.id] ?? [])
+  .filter(item => role.id !== 'ocr' || item.active || !choices.value.vision?.some(v =>
+    v.address === item.address && v.model === item.model && v.note === item.note))
   .filter(item => serviceUrl(role.id, item) === provider.value && !!provider.value)
   .map(item => ({ role, item }))))
 const reports = ref<Record<string, ProviderReport>>({})
@@ -159,7 +160,7 @@ async function applyNew(role: Role, address: string, item: CatalogItem) {
     return saveNativeEmbeddingSettings({url:address, model, dimensions:probe.actual_dimensions,
       revision:new Date().toISOString().replace(/\D/g, '')}, source)
   }
-  const kind = role === 'ocr' ? 'OCR' : role === 'multimodal' ? '多模态' : item.kind
+  const kind = role === 'ocr' ? 'OCR' : role === 'vision' ? '视觉' : item.kind
   await saveMedia(address, '', model, kind, source)
   const catalog = await getCapabilities()
   const option = catalog.options.find(o => o.address === address && o.name === model && o.roles.includes(role)
@@ -170,7 +171,7 @@ async function applyNew(role: Role, address: string, item: CatalogItem) {
 function stageProviderModel(item: CatalogItem, kind: string) {
   const address = provider.value
   if (!address) return
-  const role = ({语言:'enterprise', 向量:'embedding', 视觉:'vision', 多模态:'multimodal',
+  const role = ({语言:'enterprise', 向量:'embedding', 视觉:'vision', 多模态:'vision',
     OCR:'ocr', 视频:'video', 语音识别:'asr', 语音合成:'tts'} as Record<string,Role>)[kind]
   if (!role) return
   const existing = choices.value[role]?.find(i => norm(i.address) === address && i.model === item.id)
@@ -233,11 +234,12 @@ async function read(role: Role, shared: ReturnType<typeof listPersonalModels>, c
   }
   if (role !== 'visual') {
     const {options, defaults: active} = await catalog
+    const activeId = role === 'vision' ? active.multimodal || active.vision : active[role]
     const matches: Choice[] = options.filter(o => o.roles.includes(role)).map(o => ({
-      source: o.credential_ref ?? undefined, model: o.name, address:o.address || '', note: o.id.slice(0,8), active:active[role] === o.id,
+      source: o.credential_ref ?? undefined, model: o.name, address:o.address || '', note: o.id.slice(0,8), active:activeId === o.id,
       apply: () => setCapability(role,o.id),
     }))
-    if (active[role]) matches.push({ model:'取消默认', address:'',note:'',active:false,apply:()=>setCapability(role,null) })
+    if (activeId) matches.push({ model:role === 'ocr' ? '自动复用视觉模型' : '取消默认', address:'',note:'',active:false,apply:()=>setCapability(role,null) })
     return matches
   }
   const { profile, active_profile_id: activeId, profiles = [] } = await getKnowledgeVisualSettings()
@@ -566,7 +568,8 @@ async function save() {
                   :title="drafts[role.id]?.version"
                 >{{ shortVersion(drafts[role.id]?.version) }}</small>
               </template>
-              <span v-else>{{ loading ? '读取中…' : errors[role.id] || '未配置 · 选择模型' }}</span>
+              <span v-else>{{ loading ? '读取中…' : errors[role.id] || (role.id === 'ocr' && current('vision')?.model && current('vision')?.model !== '取消默认'
+                ? '自动复用 · ' + current('vision')?.model : '未配置 · 选择模型') }}</span>
               <span class="arrow">{{ drafts[role.id] ? '待保存 ' : '' }}<svg
                 width="16"
                 height="16"

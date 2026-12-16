@@ -74,7 +74,7 @@ async function refreshMask() {
 }
 const checked = ref<string[]>([])
 const purposes = ref(new Map<string, string>())
-const kinds = ['语言', '向量', '视觉', 'OCR', '视频', '多模态', '语音识别', '语音合成']
+const kinds = ['语言', '向量', '视觉', 'OCR', '视频', '语音识别', '语音合成']
 const selected = computed(() => checked.value.length === 1 ? checked.value[0] : '')
 const current = computed(() => catalog.value.find(item => item.id === selected.value))
 const kind = computed(() => purposes.value.get(selected.value) ?? '')
@@ -177,6 +177,7 @@ async function run(action: 'load' | 'measure' | 'save') {
       catalog.value = source.value
         ? await readModels(connection.url, '', false, source.value)
         : await readModels(connection.url, connection.api_key)
+      catalog.value = catalog.value.map(item => item.kind === '多模态' ? { ...item, kind: '视觉' } : item)
       publish({ checked_at: new Date().toISOString(), count: catalog.value.length,
         code: catalog.value.length ? 'OK' : 'EMPTY', message: catalog.value.length ? '目录可读' : '目录为空，请核对模型权限' })
       purposes.value = new Map(catalog.value.map(item => [
@@ -439,11 +440,11 @@ async function run(action: 'load' | 'measure' | 'save') {
         <p v-else-if="kind === 'OCR'">
           适用于支持图文对话的文字识别模型。独立 /parse 服务请选择版面识别。
         </p>
-        <p v-else-if="kind === '视觉' || kind === '视频'">
-          企业视觉档案可供知识库选择。请确认允许该服务接收文档图片。同名同地址同用途会更新凭据。
+        <p v-else-if="kind === '视频'">
+          视频用途仅保存偏好。
         </p>
-        <p v-else-if="kind === '多模态'">
-          添加后可在视觉和多模态两种用途下选择。用于普通问答时，请另选语言用途添加。
+        <p v-else-if="kind === '视觉'">
+          添加后可用于视觉理解和 OCR 文字复核。请确认允许该服务接收文档图片。用于普通问答时，请另选语言用途添加。
         </p>
         <button
           v-if="source && kind && kind !== '版面识别'"

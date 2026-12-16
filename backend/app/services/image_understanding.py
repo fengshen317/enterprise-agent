@@ -32,6 +32,12 @@ class ImagePolicy(BaseModel):
     clean: bool = True
     review: bool = True
 
+    def resolve_defaults(self, defaults: dict[str, str]) -> None:
+        """库内设置优先，未指定 OCR 时由运行时复用视觉连接，避免重复鉴权。"""
+        self.ocr = self.ocr or defaults.get("ocr")
+        self.vision = self.multimodal or self.vision or defaults.get("multimodal") or defaults.get("vision")
+        self.multimodal = None
+
 
 class DiagramEdge(BaseModel):
     """仅记录模型实际辨认出的有向边。"""

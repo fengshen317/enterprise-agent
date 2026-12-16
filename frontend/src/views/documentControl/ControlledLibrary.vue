@@ -100,7 +100,7 @@ const previewResult = ref('')
 const previewError = ref('')
 const invalidImages = computed(() => visualParseEnabled.value && policy.value.mode !== 'basic'
   && (!imageRoles.some(selectedImage) || imageRoles.some(r => policy.value[r] && !selectedImage(r))))
-async function tryImage(role: 'ocr' | 'vision' | 'multimodal') {
+async function tryImage(role: 'ocr' | 'vision') {
   const target = selectedImage(role)
   if (!target || previewBusy.value || !sampleImage.value) return
   previewBusy.value = true
@@ -113,7 +113,7 @@ async function tryImage(role: 'ocr' | 'vision' | 'multimodal') {
     previewError.value = error instanceof Error ? error.message : '解析预览失败'
   } finally { previewBusy.value = false }
 }
-const imageRoles = ['vision', 'multimodal', 'ocr'] as const
+const imageRoles = ['vision', 'ocr'] as const
 const capabilities = ref<import('../../api/modelDiscovery').Capabilities>({ options: [], defaults: {} })
 function basicPolicy(): import('../../api/knowledge').ImagePolicy {
   return { mode: 'basic', ocr:null, vision:null, multimodal:null, charts:true, tables:true, clean:true, review:true }
@@ -123,7 +123,12 @@ function eligible(role: string) {
   return capabilities.value.options.filter(o => o.roles.includes(role))
 }
 function selectedImage(role: typeof imageRoles[number]) {
-  return eligible(role).find(o => o.id === (policy.value[role] || capabilities.value.defaults[role]))
+  return eligible(role).find(o => o.id === (policy.value[role] || defaultImage(role)))
+}
+function defaultImage(role: typeof imageRoles[number]) {
+  const defaults = capabilities.value.defaults
+  const vision = defaults.multimodal || defaults.vision
+  return role === 'vision' ? vision : defaults.ocr || policy.value.vision || vision
 }
 function imageModeChanged() {
   // 在增强模式间切换时保留已选档案，避免悄悄换回企业默认服务。
@@ -609,6 +614,11 @@ const presets = [
 ]
 const activePreset = computed(() => presets.find(p => p.size === parseCharacters.value && p.overlap === parseOverlap.value))
 const visualChoice = computed(() => visualProfiles.value.find(item => item.id === (visualProfileId.value || visualActiveProfileId.value)))
+function savedImagePolicy() {
+  // 旧版独立的多模态绑定参与同一份基线比较，打开弹窗时不会产生未保存更改。
+  const image = kb.value?.native_parse_settings?.image_policy ?? basicPolicy()
+  return { ...image, vision: image.multimodal || image.vision, multimodal: null }
+}
 const parseDirty = computed(() => {
   const saved = kb.value?.native_parse_settings
   return JSON.stringify(options.value) !== JSON.stringify({ ...defaults(), ...saved?.chunk_options })
@@ -618,7 +628,7 @@ const parseDirty = computed(() => {
     || parseOverlap.value !== (saved?.long_span_overlap_characters ?? 64)
     || visualParseEnabled.value !== (saved?.visual_parse_enabled ?? true)
     || visualProfileId.value !== (saved?.visual_profile_id ?? '')
-    || JSON.stringify(policy.value) !== JSON.stringify(saved?.image_policy ?? basicPolicy())
+    || JSON.stringify(policy.value) !== JSON.stringify(savedImagePolicy())
 })
 const validChunks = computed(() => [options.value.image_sentences, options.value.table_sentences]
   .every(n => Number.isInteger(n) && n >= 0 && n <= 2) && Number.isInteger(parseCharacters.value) && parseCharacters.value >= 256
@@ -636,7 +646,7 @@ function resetParseSettings(): void {
   parseOverlap.value = saved?.long_span_overlap_characters ?? 64
   visualParseEnabled.value = saved?.visual_parse_enabled ?? true
   visualProfileId.value = saved?.visual_profile_id ?? ''
-  policy.value = { ...(saved?.image_policy ?? basicPolicy()) }
+  policy.value = savedImagePolicy()
   parseError.value = ''
   parseSaved.value = false
 }
@@ -1511,7 +1521,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                 />
                 <div class="parse-config__options">
                   <button
-                    v-for="role in imageRoles.filter(selectedImage)"
+                    v-for="role in imageRoles.filter(r => selectedImage(r) && (r === 'vision' || selectedImage(r)?.id !== selectedImage('vision')?.id))"
                     :key="role"
                     type="button"
                     :disabled="!sampleImage || previewBusy"
@@ -1669,13 +1679,14 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                   v-for="role in imageRoles"
                   :key="role"
                 >
-                  <label :for="'image-' + role">{{ role === 'vision' ? '视觉模型 VLM' : role === 'ocr' ? '文档识别 OCR' : '多模态模型' }}</label>
+                  <label :for="'image-' + role">{{ role === 'vision' ? '视觉模型 VLM' : '文档识别 OCR' }}</label>
                   <select
                     :id="'image-' + role"
                     v-model="policy[role]"
                   >
                     <option :value="null">
-                      跟随企业默认 · {{ eligible(role).find(o => o.id === capabilities.defaults[role])?.name || '未配置' }}
+                      {{ role === 'ocr' && !capabilities.defaults.ocr ? '自动复用视觉模型' : '跟随企业默认' }}
+                      · {{ eligible(role).find(o => o.id === defaultImage(role))?.name || '未配置' }}
                     </option>
                     <option
                       v-if="policy[role] && !selectedImage(role)"
@@ -1697,7 +1708,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                   v-if="invalidImages"
                   class="parse-config__warn"
                 >
-                  请至少选择一个可用的 OCR、视觉或多模态模型。
+                  请至少选择一个可用的 OCR 或视觉模型。
                 </p>
                 <label for="visual-profile">版面识别 OCR</label>
                 <select

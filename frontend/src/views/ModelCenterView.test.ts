@@ -25,7 +25,7 @@ vi.mock('../api/knowledgeModel', () => ({
   getKnowledgeVisualSettings: async () => ({ profile: null }),
 }))
 vi.mock('../api/modelDiscovery', () => ({ providerReports: async () => ({}), keyPreview: vi.fn().mockResolvedValue('••••••••'), readModels: vi.fn().mockResolvedValue([{ id: 'text-ocr', kind: 'OCR' }]),
-  getCapabilities: async () => ({ defaults: { vision: "v" }, options: [{ id: "v", name: "test-vl", roles: ["vision","multimodal"] }] }) }))
+  getCapabilities: async () => ({ defaults: { multimodal: "v" }, options: [{ id: "v", name: "test-vl", roles: ["vision","multimodal","ocr"] }] }) }))
 
 it('概览展示默认模型、维度和缺失配置，可直达视觉设置并保留接入草稿', async () => {
   const { view, router } = await mountModelCenter(true, 'discover')
@@ -39,7 +39,8 @@ it('概览展示默认模型、维度和缺失配置，可直达视觉设置并�
   expect(summary.text()).toContain('chat-example')
   expect(summary.text()).toContain('512 维')
   expect(summary.get('[data-picker=vision]').text()).toContain('test-vl')
-  expect(summary.get('[data-picker=multimodal]').text()).toContain('未配置')
+  expect(summary.find('[data-picker=multimodal]').exists()).toBe(false)
+  expect(summary.get('[data-picker=ocr]').text()).toContain('自动复用')
   expect(summary.text()).toContain('未配置')
   await view.get('[data-provider]').trigger('click')
   expect(view.get('[data-linked]').text()).toContain('new-chat')
@@ -99,7 +100,7 @@ it.each(['embedding','visual','enterprise','personal'])('旧入口 %s 留在同�
   await flushPromises()
   expect(view.find('.model-center__nav').exists()).toBe(false)
   expect(view.get('[data-picker="' + section + '"]').attributes('aria-expanded')).toBe('true')
-  expect(view.findAll('[data-picker]')).toHaveLength(section === 'personal' ? 1 : 10)
+  expect(view.findAll('[data-picker]')).toHaveLength(section === 'personal' ? 1 : 9)
   view.unmount()
 })
 
@@ -120,6 +121,7 @@ it('文档识别可直接从已接入的向量服务发现模型', async () => {
   await view.get('[data-picker=ocr]').trigger('click')
   await flushPromises()
   expect(view.get('.popover').text()).not.toContain('text-ocr')
+  expect(view.get('.popover').text()).toContain('test-vl')
   await view.findAll('[data-provider]').find(b => b.text().includes('gateway.test'))!.trigger('click')
   await flushPromises()
   expect(view.get('.discovery__connection').text()).toContain('复用 · 向量模型 · bge')

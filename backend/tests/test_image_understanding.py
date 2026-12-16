@@ -21,6 +21,19 @@ def test_legacy_image_defaults() -> None:
     assert defaults["ocr"] == "old"
 
 
+def test_unified_visual_roles() -> None:
+    """旧库绑定优先于企业默认，智能复核允许专用 OCR 覆盖视觉回退。"""
+    policy = ImagePolicy(mode="smart", multimodal="a" * 32)
+    policy.resolve_defaults({"vision": "b" * 32})
+    assert policy.vision == "a" * 32 and policy.multimodal is None
+    visual = MediaDraft(url="https://example.org/v1", kind="视觉", model="vl")
+    runtime = ImageRuntime(policy=policy, vision=visual)
+    assert runtime.choose("", False) == visual
+    runtime.ocr = visual.model_copy(update={"kind": "OCR", "model": "ocr"})
+    assert runtime.choose("", False) == runtime.ocr
+    assert runtime.choose("", True, table_detected=True) == visual
+
+
 def test_image_direction() -> None:
     """图像输出不能证明支持读图。"""
     assert _kind({}, "openai/gpt-image-2") == ("图像生成", True)
