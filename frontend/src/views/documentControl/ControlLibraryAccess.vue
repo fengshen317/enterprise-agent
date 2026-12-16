@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   getLibraryPermissions, setLibraryOnlineEditing, updateLibraryPermissions,
   type LibraryPolicy, type PermissionGroup, type PermissionSubjects,
@@ -7,11 +7,11 @@ import {
 import { ApiError } from '../../api/client'
 import { useAuthStore } from '../../stores/auth'
 import ControlAccessFields from './ControlAccessFields.vue'
-import ControlDialog from './ControlDialog.vue'
+
 
 const props = defineProps<{ kbId: string }>()
 const auth = useAuthStore()
-const emit = defineEmits<{ close: []; saved: []; editingChanged: [] }>()
+const emit = defineEmits<{ busy: [value: boolean]; saved: []; editingChanged: [] }>()
 const subjects = ref<PermissionSubjects>()
 const ownerId = ref<string>()
 const policy = ref<LibraryPolicy>({ visibility: 'restricted', revision: 0, grants: [] })
@@ -20,6 +20,7 @@ const saving = ref(false)
 const onlineEditingEnabled = ref(false)
 const updatingEditing = ref(false)
 const busy = computed(() => saving.value || updatingEditing.value)
+watch(busy, value => emit('busy', value), { flush: 'sync' })
 const conflict = ref(false)
 const error = ref('')
 let alive = true
@@ -86,11 +87,11 @@ onBeforeUnmount(() => { alive = false })
 </script>
 
 <template>
-  <ControlDialog
-    title="成员与权限"
-    :busy="busy"
-    @close="emit('close')"
-  >
+  <section aria-label="成员与权限">
+    <h2>成员与权限</h2>
+    <p class="document-control__muted">
+      库角色决定成员的操作范围。单个文件可在文件列表中进一步限制读者。
+    </p>
     <form
       class="document-control__form"
       @submit.prevent="save"
@@ -158,5 +159,5 @@ onBeforeUnmount(() => { alive = false })
         </button>
       </div>
     </form>
-  </ControlDialog>
+  </section>
 </template>

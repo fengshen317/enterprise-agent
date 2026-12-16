@@ -6,6 +6,8 @@ import {
 import { timeLabel } from '../knowledge/knowledgeUi'
 import ControlVersion from './ControlVersion.vue'
 
+defineProps<{ embedded?: boolean }>()
+const emit = defineEmits<{ updated: [] }>()
 const inbox = ref<ControlInbox>({ reviews: [], receipts: [], reminders: [] })
 const unread = computed(() => inbox.value.receipts.filter(item => !item.acknowledged_at).length)
 const receipts = computed(() => [...inbox.value.receipts].sort((first, second) =>
@@ -55,6 +57,7 @@ function close(): void {
 
 function updated(message: string): void {
   close()
+  emit('updated')
   notice.value = message
   void load()
 }
@@ -66,8 +69,10 @@ onBeforeUnmount(() => { alive = false })
 <template>
   <header class="document-control__heading">
     <div>
-      <h1>我的待办</h1>
-      <p>查看分配给你的审批任务和收文。</p>
+      <h1>
+        我的待办
+      </h1>
+      <p>{{ embedded ? '查看当前工作空间分配给你的审批任务和收文。' : '查看分配给你的审批任务和收文。' }}</p>
     </div>
     <button
       type="button"

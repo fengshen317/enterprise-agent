@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { ApiError } from '../../api/client'
 import { canSubmitControlRevision, getLibraryWorkflow, listControlActivity, revisionLabels, saveLibraryControlSettings, submitControlledVersion, type ControlActivity, type DocumentControlSettings, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
@@ -10,6 +10,7 @@ import { useAuthStore } from '../../stores/auth'
 import { statusLabel, timeLabel } from '../knowledge/knowledgeUi'
 import DocumentReadersDialog from '../knowledge/DocumentReadersDialog.vue'
 import { documentProcessing, parseStage } from './controlParsing'
+import ControlInboxView from './ControlInboxView.vue'
 import ControlDialog from './ControlDialog.vue'
 import StrategyPreview from './StrategyPreview.vue'
 import { previewDocument, type ChunkOptions, type KnowledgeChunkItem, type NativeParseSettings } from '../../api/knowledge'
@@ -37,7 +38,7 @@ const working = ref<KnowledgeDocument[]>([])
 const workflow = ref<LibraryWorkflow>()
 const query = ref('')
 const controlFilter = ref<'all' | 'review' | 'approved' | 'published' | 'draft'>('all')
-const workflowTab = ref<'current' | 'working' | 'issues' | 'retrieval' | 'parsing' | 'release' | 'access' | 'logs'>('current')
+const workflowTab = ref<'current' | 'working' | 'issues' | 'retrieval' | 'inbox'>('current')
 const inFileWorkspace = computed(() => ['current', 'working', 'issues'].includes(workflowTab.value))
 const events = ref<ControlActivity[]>([])
 const eventsOffset = ref(0)
@@ -53,8 +54,20 @@ const structured = ref(true)
 const parentSize = ref(1500)
 const sampleDocument = ref<File>()
 const previewChunks = ref<KnowledgeChunkItem[]>([])
-const stage = ref(0)
-const stages = ['文档解析', '通用分块', '信息提取', '检索与引用']
+const parseFormId = useId()
+const modeHints = {
+  basic: '提取原文，补充识别图片文字',
+  smart: '复核低质量 OCR、流程图和表格',
+  precise: '分批复核图片，支持断点续跑',
+  deep: '逐张分析扫描页和插图',
+  custom: '选择图表解读与清理规则',
+}
+const formatRules = [
+  ['PDF', '按物理页解析，保留原始页码'],
+  ['Word', '按章节、段落和表格行组织内容'],
+  ['Excel', '合并同一工作表中的相邻有效行'],
+  ['PowerPoint', '每张幻灯片单独处理'],
+]
 const templates = ['通用文档', '操作规程与手册', '扫描件与图表', '简历与项目']
 function defaults(): ChunkOptions {
   return { boundary: 'section', image_sentences: 0, table_sentences: 0, keywords: false, questions: false }
@@ -64,7 +77,7 @@ function useTemplate(event: Event) {
   const input = event.target as HTMLSelectElement
   const index = input.selectedIndex - 1
   if (index < 0) return
-  input.selectedIndex = 0
+  templateName.value = input.value
   const manual = index === 1
   const scan = index === 2
   structured.value = true
@@ -75,7 +88,7 @@ function useTemplate(event: Event) {
     image_sentences: manual || scan ? 1 : 0, table_sentences: scan ? 2 : manual ? 1 : 0 }
   visualParseEnabled.value = true
   policy.value = { ...basicPolicy(), mode: manual ? 'smart' : scan ? 'deep' : 'basic' }
-  stage.value = 0
+  templateKey.value = previewKey.value
 }
 const trying = ref(false)
 const previewErrorText = ref('')
@@ -113,7 +126,9 @@ function selectedImage(role: typeof imageRoles[number]) {
   return eligible(role).find(o => o.id === (policy.value[role] || capabilities.value.defaults[role]))
 }
 function imageModeChanged() {
-  if (policy.value.mode !== 'custom') policy.value = { ...basicPolicy(), mode: policy.value.mode }
+  // 在增强模式间切换时保留已选档案，避免悄悄换回企业默认服务。
+  const { mode, vision, ocr, multimodal } = policy.value
+  if (mode !== 'custom') policy.value = { ...basicPolicy(), mode, vision, ocr, multimodal }
 }
 const visualProfileId = ref('')
 const visualProfiles = ref<KnowledgeVisualProfileChoice[]>([])
@@ -134,7 +149,7 @@ const readersDocument = ref<KnowledgeDocument>()
 const reviewDocumentId = ref<string>()
 const reviewBusy = ref(false)
 const reviewError = ref('')
-const permissionsOpen = ref(false)
+
 const drafts = ref<KnowledgeDraft[]>([])
 const draftError = ref('')
 const editorAvailable = ref(false)
@@ -368,7 +383,7 @@ async function load(quiet = false): Promise<void> {
     }
     if ((workflowTab.value === 'working' && !canSeeWorking.value)
       || (workflowTab.value === 'issues' && !canPublish.value)
-      || (['retrieval', 'parsing', 'release', 'access', 'logs'].includes(workflowTab.value) && !canManage.value)) switchTab('current')
+      || (workflowTab.value === 'retrieval' && !canManage.value)) switchTab('current')
     // 正式库能力由服务端返回，避免在仅有旧版权限字段时请求新的编辑端点。
     const draftsRequest = library.capabilities?.includes('contribute')
       ? listKnowledgeDrafts(props.kbId).then(data => ({ data, error: '' })).catch((value: unknown) => ({
@@ -497,15 +512,73 @@ async function deleteSelectedFolder(): Promise<void> {
   }
 }
 
-async function moveFile(file: KnowledgeDocument, event: Event): Promise<void> {
-  const target = (event.target as HTMLSelectElement).value || null
-  folderError.value = ''
+const settingsOpen = ref(false)
+const accessBusy = ref(false)
+const retrievalBusy = ref(false)
+const settingsTabs = {
+  basic: '基础设置', models: '模型配置', parsing: '解析与分块', retrieval: '检索与问答',
+  release: '发布与审批', access: '成员与权限', logs: '运行日志', advanced: '高级设置',
+}
+type SettingsTab = keyof typeof settingsTabs
+const settingsTab = ref<SettingsTab>('basic')
+const settingsBody = ref<HTMLElement>()
+const visited = ref(new Set<SettingsTab>())
+function showSettings(tab: SettingsTab): void {
+  if (!settingsOpen.value) {
+    visited.value.clear()
+    accessBusy.value = retrievalBusy.value = false
+  }
+  settingsOpen.value = true
+  visited.value.add(tab)
+  settingsTab.value = tab
+  trialOpen.value = false
+  if (settingsBody.value) settingsBody.value.scrollTop = 0
+  if (tab === 'logs') void loadEvents(0)
+}
+function closeSettings(): void {
+  if (trialOpen.value) {
+    void returnFromTrial()
+    return
+  }
+  settingsOpen.value = false
+}
+const trialOpen = ref(false)
+let parsingOffset = 0
+function startTrial(): void {
+  parsingOffset = settingsBody.value?.scrollTop ?? 0
+  trialOpen.value = true
+  if (settingsBody.value) settingsBody.value.scrollTop = 0
+}
+async function returnFromTrial(): Promise<void> {
+  trialOpen.value = false
+  await nextTick()
+  if (settingsBody.value) settingsBody.value.scrollTop = parsingOffset
+}
+const actionFile = ref<KnowledgeDocument>()
+const moveTarget = ref('')
+const moving = ref(false)
+const moveError = ref('')
+
+function openFileActions(file: KnowledgeDocument): void {
+  actionFile.value = fileRecord(file)
+  moveTarget.value = actionFile.value.folder_id ?? ''
+  moveError.value = ''
+}
+
+async function moveFile(): Promise<void> {
+  const file = actionFile.value
+  if (!file || moving.value || !canManage.value || moveTarget.value === (file.folder_id ?? '')) return
+  moving.value = true
+  moveError.value = ''
   try {
-    await moveKnowledgeDocument(file.id, target)
+    await moveKnowledgeDocument(file.id, moveTarget.value || null)
+    if (actionFile.value?.id !== file.id) return
+    actionFile.value = undefined
     await load(true)
   } catch (value) {
-    folderError.value = value instanceof Error ? value.message : '无法移动文件'
-    ;(event.target as HTMLSelectElement).value = file.folder_id ?? ''
+    moveError.value = value instanceof Error ? value.message : '无法移动文件'
+  } finally {
+    moving.value = false
   }
 }
 
@@ -579,29 +652,49 @@ function parsePayload(): NativeParseSettings {
       long_span_overlap_characters: parseOverlap.value,
       visual_parse_enabled: visualParseEnabled.value,
       visual_profile_id: visualProfileId.value || null,
-      ...(policy.value.mode !== 'basic' || kb.value?.native_parse_settings?.image_policy
-        ? { image_policy: visualParseEnabled.value ? policy.value : basicPolicy() } : {}),
+      ...(policy.value.mode !== 'basic' || imageRoles.some(role => policy.value[role]) || kb.value?.native_parse_settings?.image_policy
+        ? { image_policy: visualParseEnabled.value ? policy.value : { ...policy.value, mode: 'basic' as const } } : {}),
   }
 }
 
 const previewKey = computed(() => JSON.stringify([props.kbId, parsePayload()]))
+const templateName = ref('')
+const templateKey = ref('')
+const maxSampleBytes = 20 * 1024 * 1024
+const fileError = computed(() => {
+  const file = sampleDocument.value
+  if (!file) return ''
+  if (!/\.(pdf|docx)$/i.test(file.name)) return '请选择 PDF 或 DOCX 文件。'
+  if (!file.size || file.size > maxSampleBytes) return '文件为空或超过 20 MB，请重新选择。'
+  return ''
+})
+const modeNames = { basic: '基础解析', smart: '智能解析', precise: '精细解析', deep: '深度多模态', custom: '自定义解析' }
 watch([previewKey, sampleDocument], () => {
   previewChunks.value = []
   previewErrorText.value = ''
 
 })
-watch(() => props.kbId, () => { sampleDocument.value = undefined })
+watch(() => props.kbId, () => {
+  sampleDocument.value = undefined
+  sampleImage.value = undefined
+  previewResult.value = previewError.value = ''
+  actionFile.value = undefined
+  trialOpen.value = settingsOpen.value = false
+})
 
 async function tryDocument(): Promise<void> {
   const file = sampleDocument.value
   const key = previewKey.value
-  if (!file || trying.value || parseLocked.value || !validChunks.value || invalidImages.value) return
+  if (!file || fileError.value || trying.value || parseLocked.value || !validChunks.value || invalidImages.value) return
   trying.value = true
   previewErrorText.value = ''
   previewChunks.value = []
   try {
     const chunks = await previewDocument(props.kbId, file, parsePayload())
-    if (key === previewKey.value && file === sampleDocument.value) previewChunks.value = chunks
+    if (key === previewKey.value && file === sampleDocument.value) {
+      previewChunks.value = chunks
+      if (!chunks.length) previewErrorText.value = '未提取到分块，请检查原文或调整识别方式。'
+    }
   } catch (error) {
     if (key === previewKey.value && file === sampleDocument.value) previewErrorText.value = error instanceof Error ? error.message : '试解析失败'
   } finally {
@@ -641,10 +734,11 @@ async function reparseCurrentDocuments(): Promise<void> {
 }
 
 function switchTab(tab: typeof workflowTab.value): void {
+  const returning = workflowTab.value === 'inbox' && tab === 'current'
   workflowTab.value = tab
   selectedFiles.value = []
-  controlFilter.value = 'all'
-  if (tab === 'logs') void loadEvents(0)
+  if (!returning && tab !== 'inbox') controlFilter.value = 'all'
+
 }
 
 async function loadEvents(offset: number): Promise<void> {
@@ -799,7 +893,7 @@ function draftFrozen(): void {
 }
 
 function permissionsSaved(): void {
-  permissionsOpen.value = false
+  settingsOpen.value = false
   notice.value = '已保存成员与权限。'
   void load()
 }
@@ -835,22 +929,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
   </div>
   <template v-if="kb">
     <header
-      v-if="workflowTab === 'parsing'"
-      class="document-control__heading"
-    >
-      <div>
-        <h1>解析配置</h1>
-        <p>设置本库的识别模型、分块策略和向量索引。原件与审批记录不受影响。</p>
-      </div>
-      <button
-        type="button"
-        @click="switchTab('current')"
-      >
-        返回文件列表
-      </button>
-    </header>
-    <header
-      v-else
+      v-if="workflowTab !== 'inbox'"
       class="document-control__heading"
     >
       <div>
@@ -889,7 +968,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         <button
           v-else-if="canManage"
           type="button"
-          @click="permissionsOpen = true"
+          @click="showSettings('access')"
         >
           在线编辑设置
         </button>
@@ -1022,55 +1101,50 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         >
           分发与签收
         </button>
-        <RouterLink :to="{ name: 'document-control-inbox' }">我的待办</RouterLink>
-        <RouterLink :to="{ path: '/chat', query: { knowledge_base_id: kb.id } }">在此库提问</RouterLink>
+        <button
+          type="button"
+          :aria-current="workflowTab === 'inbox' ? 'page' : undefined"
+          @click="switchTab('inbox')"
+        >
+          我的待办
+        </button>
         <button
           v-if="canManage"
           type="button"
-          :aria-current="workflowTab === 'parsing' ? 'page' : undefined"
-          @click="switchTab('parsing')"
+          :aria-current="workflowTab === 'retrieval' ? 'page' : undefined"
+          @click="switchTab('retrieval')"
         >
-          模型与解析
+          检索测试
         </button>
-        <details
-          v-if="canManage"
-          class="document-control__tree-settings"
-          :open="['retrieval', 'release', 'access', 'logs'].includes(workflowTab)"
+      </div>
+      <div
+        v-if="canManage"
+        class="document-control__tree-settings"
+      >
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          @click="showSettings('basic')"
         >
-          <summary>库设置</summary>
-          <nav aria-label="知识库配置">
-            <button
-              type="button"
-              @click="switchTab('retrieval')"
-            >
-              检索与问答
-            </button>
-            <button
-              type="button"
-              @click="switchTab('release')"
-            >
-              发布与审批
-            </button>
-            <button
-              type="button"
-              @click="switchTab('access')"
-            >
-              库权限
-            </button>
-            <button
-              type="button"
-              @click="permissionsOpen = true"
-            >
-              成员与权限
-            </button>
-            <button
-              type="button"
-              @click="switchTab('logs')"
-            >
-              运行日志
-            </button>
-          </nav>
-        </details>
+          库设置
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+            aria-hidden="true"
+          ><path d="M3 7h5m4 0h9M3 17h9m4 0h5" /><circle
+            cx="10"
+            cy="7"
+            r="2"
+          /><circle
+            cx="14"
+            cy="17"
+            r="2"
+          /></svg>
+        </button>
       </div>
     </section>
     <p
@@ -1131,7 +1205,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </button>
       </div>
       <div
-        v-if="!['retrieval', 'parsing', 'release', 'access', 'logs'].includes(workflowTab)"
+        v-if="inFileWorkspace"
         class="document-control__actions"
       >
         <input
@@ -1171,435 +1245,840 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     正在读取文件与工作流…
   </p>
 
+  <section
+    v-if="kb && workflowTab === 'inbox'"
+    aria-label="我的待办"
+  >
+    <ControlInboxView
+      embedded
+      @updated="load(true)"
+    />
+  </section>
+  <ControlDialog
+    v-if="actionFile && canManage && kb"
+    title="文件操作"
+    compact
+    :busy="moving"
+    @close="actionFile = undefined"
+  >
+    <div class="document-control__file-actions">
+      <div>
+        <strong>{{ actionFile.name }}</strong>
+        <p>当前目录 · {{ folderPath(actionFile.folder_id) }}</p>
+      </div>
+      <div
+        v-if="kb.visibility === 'workspace' && actionFile.original_available && auth.session?.user.id"
+        class="document-control__access-row"
+      >
+        <button
+          type="button"
+          :disabled="moving"
+          @click="readersDocument = actionFile; actionFile = undefined"
+        >
+          读取权限
+        </button>
+        <small>{{ actionFile.restricted ? '指定读者' : '继承库权限' }}</small>
+      </div>
+      <label>移动到
+        <select
+          v-model="moveTarget"
+          :disabled="moving || !folders.length"
+          :aria-label="'移动 ' + actionFile.name + ' 到目录'"
+        >
+          <option value="">根目录</option>
+          <option
+            v-for="entry in visibleFolders"
+            :key="entry.folder.id"
+            :value="entry.folder.id"
+          >{{ '—'.repeat(entry.depth) }}{{ entry.folder.name }}</option>
+        </select>
+      </label>
+      <small v-if="!folders.length">本库只有根目录。新建目录后即可移动文件。</small>
+      <p
+        v-if="moveError"
+        role="alert"
+      >
+        {{ moveError }}
+      </p>
+      <div class="document-control__actions">
+        <button
+          type="button"
+          :disabled="moving"
+          @click="actionFile = undefined"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="document-control__primary"
+          :disabled="moving || moveTarget === (actionFile.folder_id ?? '')"
+          @click="moveFile"
+        >
+          {{ moving ? '移动中…' : '确认移动' }}
+        </button>
+      </div>
+    </div>
+  </ControlDialog>
   <ControlRetrievalTest
-    v-if="kb && canManage"
-    v-show="workflowTab === 'retrieval'"
+    v-if="kb && canManage && workflowTab === 'retrieval'"
+    :key="[kb.id,kb.retrieval_top_k,kb.retrieval_threshold].join()"
+    test-only
     :kb="kb"
     :current-documents="documents"
     @open="openVersion"
   />
-  <section
-    v-if="kb && canManage && workflowTab === 'parsing'"
-    class="parse-config"
-    aria-label="解析配置"
+  <ControlDialog
+    v-if="settingsOpen && kb && canManage"
+    class="library-settings"
+    wide
+    :title="(trialOpen ? '试解析' : '库设置') + ' · ' + kb.name"
+    :busy="parseBusy || controlSettingsBusy || accessBusy || retrievalBusy"
+    @close="closeSettings"
   >
-    <div class="parse-config__nav">
-      <select
-        aria-label="应用策略模板"
-        :disabled="parseLocked || trying"
-        @change="useTemplate"
+    <div
+      class="library-settings__layout"
+      :class="{ 'library-settings__layout--preview': trialOpen }"
+    >
+      <nav
+        v-if="!trialOpen"
+        aria-label="库设置分类"
+        class="library-settings__tabs"
       >
-        <option
-          value=""
-          disabled
-          selected
-        >
-          应用策略模板…
-        </option>
-        <option
-          v-for="label in templates"
-          :key="label"
+        <button
+          v-for="(label, key) in settingsTabs"
+          :key="key"
+          type="button"
+          :aria-current="settingsTab === key ? 'page' : undefined"
+          @click="showSettings(key)"
         >
           {{ label }}
-        </option>
-      </select>
-      <button
-        v-for="(label, index) in stages"
-        :key="label"
-        type="button"
-        :aria-pressed="stage === index"
-        @click="stage = index"
+          <i
+            v-if="key === 'parsing' && parseDirty"
+            aria-label="未保存"
+          />
+        </button>
+      </nav>
+      <div
+        ref="settingsBody"
+        class="library-settings__body"
       >
-        {{ label }}
-      </button>
-    </div>
-    <form
-      class="parse-config__main"
-      @submit.prevent="saveParseSettings"
-    >
-      <div class="parse-config__settings">
-        <fieldset
-          v-show="stage === 0"
-          class="parse-config__card"
-          :disabled="parseLocked"
+        <p
+          v-if="notice && !trialOpen"
+          role="status"
+          class="document-control__notice"
         >
-          <div class="parse-config__line">
-            <h2><span>01</span>文档识别</h2>
-            <small>按文件格式自动提取正文</small>
-          </div>
-          <div class="parse-config__line parse-config__recognition">
-            <div>
-              <strong>视觉 OCR</strong>
-              <p>补充识别扫描页、PDF 截图和 Word 插图中的文字。</p>
-            </div>
-            <label class="parse-config__switch">
-              <input
-                v-model="visualParseEnabled"
-                type="checkbox"
-                role="switch"
-                aria-label="启用视觉 OCR"
-              />
-              <i />
-            </label>
-          </div>
-          <template v-if="visualParseEnabled">
-            <label for="image-mode">解析策略</label>
-            <select
-              id="image-mode"
-              v-model="policy.mode"
-              @change="imageModeChanged"
+          {{ notice }}
+        </p>
+        <section
+          v-if="settingsTab === 'basic'"
+          class="library-settings__basic"
+        >
+          <h2>基础设置</h2>
+          <dl>
+            <div><dt>知识库名称</dt><dd>{{ kb.name }}</dd></div>
+            <div><dt>可见范围</dt><dd>{{ kb.visibility === 'workspace' ? '工作空间' : '个人' }}</dd></div>
+            <div><dt>现行文件</dt><dd>{{ documents.length }} 份，已可检索 {{ documents.filter(item => item.searchable).length }} 份</dd></div>
+            <div><dt>向量模型</dt><dd>{{ kb.embedding_model || '暂无' }}</dd></div>
+          </dl>
+          <h3>常用操作</h3>
+          <button
+            type="button"
+            @click="showSettings('parsing')"
+          >
+            调整解析策略与分块大小 <span>→</span>
+          </button>
+          <button
+            type="button"
+            @click="showSettings('access')"
+          >
+            管理库权限与在线编辑 <span>→</span>
+          </button>
+        </section>
+        <ControlRetrievalTest
+          v-if="visited.has('retrieval') || visited.has('models')"
+          v-show="settingsTab === 'retrieval' || settingsTab === 'models'"
+          :models="settingsTab === 'models'"
+          :kb="kb"
+          :current-documents="documents"
+          @saved="kb = $event"
+          @busy="retrievalBusy = $event"
+        />
+        <p v-if="parseDirty && settingsTab === 'models'">
+          请先保存或撤销解析策略更改，再切换向量模型。
+        </p>
+        <KnowledgeVectorRebuildPanel
+          v-if="kb.engine === 'native' && visited.has('models')"
+          v-show="settingsTab === 'models'"
+          inline
+          :kb="kb"
+          :locked="parseDirty || parseLocked"
+          :manage-models="auth.session?.system_admin"
+          @updated="load(true)"
+        />
+        <section
+          v-show="['parsing', 'models', 'advanced'].includes(settingsTab)"
+          class="parse-config"
+          aria-label="解析配置"
+        >
+          <template v-if="trialOpen">
+            <button
+              type="button"
+              class="library-settings__back"
+              @click="returnFromTrial"
             >
-              <option value="basic">
-                基础解析 · 原文与 OCR
-              </option>
-              <option value="smart">
-                智能解析 · 复核低质量 OCR、疑似流程图与表格
-              </option>
-              <option value="precise">
-                精细解析 · 分批复核，支持断点续跑
-              </option>
-              <option value="deep">
-                深度多模态 · 逐张处理扫描页与插图
-              </option>
-              <option value="custom">
-                自定义解析
-              </option>
-            </select>
-            <template v-if="policy.mode !== 'basic'">
-              <p v-if="policy.mode === 'precise'">
-                入库时分批复核可用图片，支持断点续跑。用量和耗时可能增加，复核失败的图片保留本地 OCR。
-              </p>
-              <p>扫描页、PDF 图文页和 Word 插图可能发送至以下企业服务。保留原文位置，图表描述单独分块。</p>
-              <template
-                v-for="role in imageRoles"
-                :key="role"
-              >
-                <label :for="'image-' + role">{{ role === 'vision' ? '视觉模型 VLM' : role === 'ocr' ? '文档识别 OCR' : '多模态模型' }}</label>
-                <select
-                  :id="'image-' + role"
-                  v-model="policy[role]"
-                >
-                  <option :value="null">
-                    跟随企业默认 · {{ eligible(role).find(o => o.id === capabilities.defaults[role])?.name || '未配置' }}
-                  </option>
-                  <option
-                    v-if="policy[role] && !selectedImage(role)"
-                    :value="policy[role]"
-                    disabled
-                  >
-                    档案已不可用
-                  </option>
-                  <option
-                    v-for="item in eligible(role)"
-                    :key="item.id"
-                    :value="item.id"
-                  >
-                    {{ item.name }} · {{ item.id.slice(0,8) }}
-                  </option>
-                </select>
-              </template>
-              <p
-                v-if="!imageRoles.some(selectedImage)"
-                class="parse-config__warn"
-              >
-                请至少选择一个可用的 OCR、视觉或多模态模型。
-              </p>
-              <div
-                v-if="policy.mode === 'custom'"
-                class="parse-config__options"
-              >
-                <label><input
-                  v-model="policy.charts"
-                  type="checkbox"
-                />解读图表</label>
-                <label><input
-                  v-model="policy.tables"
-                  type="checkbox"
-                />还原表格</label>
-                <label><input
-                  v-model="policy.clean"
-                  type="checkbox"
-                />忽略水印和页眉页脚</label>
-                <label><input
-                  v-model="policy.review"
-                  type="checkbox"
-                />复核低质量 OCR</label>
+              返回解析设置
+            </button>
+            <fieldset
+              class="parse-config__card parse-config__sample"
+              :disabled="parseLocked || trying"
+            >
+              <div class="parse-config__line">
+                <strong>整份文档</strong>
+                <small>使用当前设置 · 不入库</small>
               </div>
-            </template>
-            <details v-if="policy.mode !== 'basic' && imageRoles.some(selectedImage)">
-              <summary>图片解析预览</summary>
-              <p>选择 PNG 或 JPEG（最多 5 MB）。点击试用会将样图发送到所选服务，可能产生费用。结果不入库。</p>
-              <input
-                type="file"
-                accept="image/png,image/jpeg"
-                aria-label="预览样图"
-                :disabled="previewBusy"
-                @change="sampleImage = ($event.target as HTMLInputElement).files?.[0]; previewResult = previewError = ''"
-              />
-              <div class="parse-config__options">
-                <button
-                  v-for="role in imageRoles.filter(selectedImage)"
-                  :key="role"
-                  type="button"
-                  :disabled="!sampleImage || previewBusy"
-                  @click="tryImage(role)"
+              <dl
+                v-if="!previewChunks.length"
+                class="parse-config__summary"
+              >
+                <div><dt>识别方式</dt><dd>{{ visualParseEnabled ? modeNames[policy.mode] : '基础解析' }}</dd></div>
+                <div><dt>{{ structured ? '父子分块' : '普通分块' }}</dt><dd>{{ parseCharacters }} 字符 / 块</dd></div>
+                <div><dt>信息提取</dt><dd>{{ [options.keywords && '关键词', options.questions && '标题问题'].filter(Boolean).join('、') || '未开启' }}</dd></div>
+              </dl>
+              <label
+                class="parse-config__drop"
+                :class="{ 'parse-config__drop--compact': sampleDocument }"
+              >
+                <input
+                  :key="kbId"
+                  aria-label="试解析文件"
+                  type="file"
+                  accept=".pdf,.docx"
+                  @change="sampleDocument = ($event.target as HTMLInputElement).files?.[0]"
+                />
+                <svg
+                  width="24"
+                  height="24"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  aria-hidden="true"
                 >
-                  试用 {{ selectedImage(role)?.name }}
+                  <path d="M12 16V3m-5 5 5-5 5 5M4 14v6h16v-6" />
+                </svg>
+                <strong>{{ sampleDocument?.name || '拖入文档，或点击选择文件' }}</strong>
+                <small>{{ sampleDocument ? '点击更换文件' : 'PDF / DOCX · 最大 20 MB' }}</small>
+              </label>
+              <p v-if="visualParseEnabled && policy.mode === 'precise'">
+                本次按智能模式试解析。精细复核在上传或重新解析后由后台执行。
+              </p>
+              <p v-if="visualParseEnabled && policy.mode !== 'basic'">
+                试解析时，候选图片会发送到所选视觉服务。
+              </p>
+              <div class="parse-config__line">
+                <small>{{ invalidImages ? '请返回解析设置，选择可用的图片模型' : !validChunks ? '请检查通用分块参数' : previewChunks.length ? '共 ' + previewChunks.length + ' 个分块' : '解析后可对照原文、分块与图表' }}</small>
+                <button
+                  type="button"
+                  class="document-control__primary"
+                  :disabled="!sampleDocument || !!fileError || !validChunks || invalidImages"
+                  @click="tryDocument"
+                >
+                  {{ trying ? '正在试解析…' : '开始试解析' }}
                 </button>
               </div>
               <p
-                v-if="previewError"
+                v-if="fileError || previewErrorText"
                 role="alert"
+                class="parse-config__warn"
               >
-                {{ previewError }}
+                {{ fileError || previewErrorText }}
               </p>
-              <pre
-                v-if="previewResult || previewBusy"
-                class="parse-config__result"
-              >{{ previewBusy ? '正在解析…' : previewResult }}</pre>
-            </details>
-            <label for="visual-profile">版面识别 OCR</label>
+              <StrategyPreview
+                v-if="sampleDocument && previewChunks.length"
+                :file="sampleDocument"
+                :chunks="previewChunks"
+                :structured="structured"
+              />
+              <details v-if="visualParseEnabled && policy.mode !== 'basic' && imageRoles.some(selectedImage)">
+                <summary>单张图片测试</summary>
+                <p>选择 PNG 或 JPEG（最多 5 MB）。点击试用会将样图发送到所选服务，可能产生费用。结果不入库。</p>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg"
+                  aria-label="预览样图"
+                  :disabled="previewBusy"
+                  @change="sampleImage = ($event.target as HTMLInputElement).files?.[0]; previewResult = previewError = ''"
+                />
+                <div class="parse-config__options">
+                  <button
+                    v-for="role in imageRoles.filter(selectedImage)"
+                    :key="role"
+                    type="button"
+                    :disabled="!sampleImage || previewBusy"
+                    @click="tryImage(role)"
+                  >
+                    试用 {{ selectedImage(role)?.name }}
+                  </button>
+                </div>
+                <p
+                  v-if="previewError"
+                  role="alert"
+                >
+                  {{ previewError }}
+                </p>
+                <pre
+                  v-if="previewResult || previewBusy"
+                  class="parse-config__result"
+                >{{ previewBusy ? '正在解析…' : previewResult }}</pre>
+              </details>
+            </fieldset>
+          </template>
+          <div
+            v-if="settingsTab === 'parsing' && !trialOpen"
+            class="parse-config__line"
+          >
+            <div><h2>解析与分块</h2><p>按文件格式提取原文，再设置图片识别和分块规则。</p></div>
             <select
-              id="visual-profile"
-              v-model="visualProfileId"
-              :disabled="!visualProfiles.length && !visualProfileId"
+              aria-label="应用策略模板"
+              :value="templateKey === previewKey ? templateName : ''"
+              :disabled="parseLocked || trying"
+              @change="useTemplate"
             >
-              <option value="">
-                跟随系统默认{{ visualActiveProfileId ? ' · ' + (visualProfiles.find(p => p.id === visualActiveProfileId)?.model || '未找到档案') : ' · 未配置' }}
-              </option>
               <option
-                v-if="visualProfileId && !visualChoice"
-                :value="visualProfileId"
+                value=""
                 disabled
               >
-                已绑定的模型不可用
+                切换策略模板…
               </option>
               <option
-                v-for="profile in visualProfiles"
-                :key="profile.id"
-                :value="profile.id"
-                :disabled="!profile.enabled"
+                v-for="label in templates"
+                :key="label"
               >
-                {{ profile.model }} · {{ profile.revision.slice(0, 10) }}{{ profile.enabled ? '' : ' · 已停用' }}
+                {{ label }}
               </option>
             </select>
-            <p
-              v-if="visualProfilesError"
-              role="alert"
-              class="parse-config__warn"
-            >
-              {{ visualProfilesError }}
-            </p>
-            <div
-              v-else-if="!visualChoice?.enabled"
-              class="parse-config__warn"
-            >
-              {{ !visualProfiles.length ? '暂无可选视觉模型档案。' : '当前未选中可用的视觉模型。' }}
-              <RouterLink
-                v-if="auth.session?.system_admin"
-                to="/account/models?section=visual"
-              >配置视觉模型 ↗</RouterLink>
-              <template v-else>
-                请联系系统管理员配置。
-              </template>
-            </div>
-            <small v-else>已选 {{ visualChoice.model }} · {{ visualProfileId ? '固定使用此档案' : '跟随系统默认' }}</small>
-          </template>
-          <details>
-            <summary>查看各格式的解析规则</summary>
-            <p>PDF 按物理页切分，保留页码。Word 按章节、段落和表格行切分。Excel 在同一工作表内合并相邻有效行。PPT 按单张幻灯片切分。</p>
-          </details>
-        </fieldset>
-        <fieldset
-          v-show="stage === 1"
-          class="parse-config__card"
-          :disabled="parseLocked"
-        >
-          <div class="parse-config__line">
-            <h2><span>02</span>分块策略</h2>
-            <small>{{ activePreset ? '结构化分块 · ' + activePreset.name : '结构化分块 · 自定义' }}</small>
           </div>
-          <label>优先分块边界
-            <select v-model="options.boundary">
-              <option value="section">章节与自然段</option>
-              <option value="step">编号步骤与条款</option>
-              <option value="project">栏目与项目</option>
-              <option value="paragraph">自然段独立成块</option>
-            </select>
-          </label>
-          <div class="parse-config__numbers">
-            <label>图片前后各取（句）<input
-              v-model.number="options.image_sentences"
-              type="number"
-              min="0"
-              max="2"
-              required
-            /></label>
-            <label>表格前后各取（句）<input
-              v-model.number="options.table_sentences"
-              type="number"
-              min="0"
-              max="2"
-              required
-            /></label>
-          </div>
-          <small>仅关联同节相邻正文，检索时按剩余长度补充完整句。</small>
-          <div class="parse-config__presets">
-            <button
-              v-for="preset in presets"
-              :key="preset.id"
-              type="button"
-              :data-preset="preset.id"
-              :aria-pressed="activePreset?.id === preset.id"
-              @click="parseCharacters = preset.size; parseOverlap = preset.overlap"
-            >
-              <strong>{{ preset.name }}</strong>
-              <small>{{ preset.usage }}</small>
-            </button>
-          </div>
-          <div class="parse-config__numbers">
-            <label>文档结构
-              <select v-model="structured">
-                <option :value="true">父子分块</option>
-                <option :value="false">仅正文分块</option>
-              </select>
-            </label>
-            <label v-if="structured">父块目标（字符）
-              <input
-                v-model.number="parentSize"
-                type="number"
-                min="512"
-                max="6000"
-                required
-              />
-            </label>
-            <label>每块最多（字符）
-              <input
-                v-model.number="parseCharacters"
-                type="number"
-                min="256"
-                max="2048"
-                required
-              />
-            </label>
-            <label>长段重叠（字符）
-              <input
-                v-model.number="parseOverlap"
-                type="number"
-                min="0"
-                max="128"
-                required
-              />
-            </label>
-          </div>
-          <div
-            v-if="validChunks"
-            aria-label="分块示意"
-            class="parse-config__diagram"
+          <form
+            v-show="!trialOpen && (settingsTab === 'parsing' || settingsTab === 'models')"
+            :id="parseFormId"
+            class="parse-config__main"
+            @submit.prevent="saveParseSettings"
           >
-            <div class="parse-config__line">
-              <strong>长段切分示意</strong><small>相邻块重叠 {{ parseOverlap }} 字符</small>
+            <div class="parse-config__settings">
+              <fieldset
+                v-show="settingsTab === 'parsing'"
+                class="parse-config__card"
+                :disabled="parseLocked"
+              >
+                <h2>文档识别</h2>
+                <details class="parse-config__formats">
+                  <summary>文件格式 <span>PDF、Word、Excel、PowerPoint</span></summary>
+                  <div
+                    v-for="[name, rule] in formatRules"
+                    :key="name"
+                    class="parse-config__line"
+                  >
+                    <strong>{{ name }}</strong><small>{{ rule }}</small>
+                  </div>
+                </details>
+                <div class="parse-config__line parse-config__recognition">
+                  <div>
+                    <strong>视觉 OCR</strong>
+                    <p>补充识别扫描页、PDF 截图和 Word 插图中的文字。</p>
+                  </div>
+                  <label class="parse-config__switch">
+                    <input
+                      v-model="visualParseEnabled"
+                      type="checkbox"
+                      role="switch"
+                      aria-label="启用视觉 OCR"
+                    />
+                    <i />
+                  </label>
+                </div>
+                <template v-if="visualParseEnabled">
+                  <div
+                    class="parse-config__modes"
+                    role="radiogroup"
+                    aria-label="解析方式"
+                  >
+                    <strong>解析方式</strong>
+                    <label
+                      v-for="(hint, mode) in modeHints"
+                      :key="mode"
+                      :class="{ 'parse-config__mode--active': policy.mode === mode }"
+                      class="parse-config__mode"
+                    >
+                      <input
+                        v-model="policy.mode"
+                        type="radio"
+                        name="image-mode"
+                        :value="mode"
+                        @change="imageModeChanged"
+                      />
+                      <span>{{ modeNames[mode] }}<small>{{ hint }}</small></span>
+                    </label>
+                  </div>
+                  <template v-if="policy.mode !== 'basic'">
+                    <p v-if="policy.mode === 'precise'">
+                      入库时分批复核可用图片，支持断点续跑。用量和耗时可能增加，复核失败的图片保留本地 OCR。
+                    </p>
+                    <p>扫描页、PDF 图文页和 Word 插图可能发送至以下企业服务。保留原文位置，图表描述单独分块。</p>
+                    <div
+                      v-if="policy.mode === 'custom'"
+                      class="parse-config__options"
+                    >
+                      <label><input
+                        v-model="policy.charts"
+                        type="checkbox"
+                      />解读图表</label>
+                      <label><input
+                        v-model="policy.tables"
+                        type="checkbox"
+                      />还原表格</label>
+                      <label><input
+                        v-model="policy.clean"
+                        type="checkbox"
+                      />忽略水印和页眉页脚</label>
+                      <label><input
+                        v-model="policy.review"
+                        type="checkbox"
+                      />复核低质量 OCR</label>
+                    </div>
+                  </template>
+                  <button
+                    v-if="policy.mode === 'basic'"
+                    type="button"
+                    class="parse-config__profile"
+                    @click="showSettings('models')"
+                  >
+                    版面识别 OCR · {{ visualChoice?.model || '跟随系统默认' }} →
+                  </button>
+                </template>
+              </fieldset>
+              <fieldset
+                v-if="settingsTab === 'models' || visualParseEnabled && policy.mode !== 'basic'"
+                class="parse-config__card"
+                :disabled="parseLocked"
+              >
+                <h2>视觉与文档识别</h2>
+                <p v-if="!visualParseEnabled || policy.mode === 'basic'">
+                  可预先绑定模型。当前未启用增强解析，保存后不会自动调用这些模型。
+                </p>
+                <template
+                  v-for="role in imageRoles"
+                  :key="role"
+                >
+                  <label :for="'image-' + role">{{ role === 'vision' ? '视觉模型 VLM' : role === 'ocr' ? '文档识别 OCR' : '多模态模型' }}</label>
+                  <select
+                    :id="'image-' + role"
+                    v-model="policy[role]"
+                  >
+                    <option :value="null">
+                      跟随企业默认 · {{ eligible(role).find(o => o.id === capabilities.defaults[role])?.name || '未配置' }}
+                    </option>
+                    <option
+                      v-if="policy[role] && !selectedImage(role)"
+                      :value="policy[role]"
+                      disabled
+                    >
+                      档案已不可用
+                    </option>
+                    <option
+                      v-for="item in eligible(role)"
+                      :key="item.id"
+                      :value="item.id"
+                    >
+                      {{ item.name }}{{ eligible(role).some(other => other.id !== item.id && other.name === item.name) ? ' · ' + item.id.slice(0, 8) : '' }}
+                    </option>
+                  </select>
+                </template>
+                <p
+                  v-if="invalidImages"
+                  class="parse-config__warn"
+                >
+                  请至少选择一个可用的 OCR、视觉或多模态模型。
+                </p>
+                <label for="visual-profile">版面识别 OCR</label>
+                <select
+                  id="visual-profile"
+                  v-model="visualProfileId"
+                  :disabled="!visualProfiles.length && !visualProfileId"
+                >
+                  <option value="">
+                    跟随系统默认{{ visualActiveProfileId ? ' · ' + (visualProfiles.find(p => p.id === visualActiveProfileId)?.model || '未找到档案') : ' · 未配置' }}
+                  </option>
+                  <option
+                    v-if="visualProfileId && !visualChoice"
+                    :value="visualProfileId"
+                    disabled
+                  >
+                    已绑定的模型不可用
+                  </option>
+                  <option
+                    v-for="profile in visualProfiles"
+                    :key="profile.id"
+                    :value="profile.id"
+                    :disabled="!profile.enabled"
+                  >
+                    {{ profile.model }} · {{ profile.revision.slice(0, 10) }}{{ profile.enabled ? '' : ' · 已停用' }}
+                  </option>
+                </select>
+                <p
+                  v-if="visualProfilesError"
+                  role="alert"
+                  class="parse-config__warn"
+                >
+                  {{ visualProfilesError }}
+                </p>
+                <div
+                  v-else-if="!visualChoice?.enabled"
+                  class="parse-config__warn"
+                >
+                  {{ !visualProfiles.length ? '暂无可选版面识别档案。' : '当前未选中可用的视觉模型。' }}
+                  <RouterLink
+                    v-if="auth.session?.system_admin"
+                    to="/account/models?section=visual"
+                  >配置视觉模型 ↗</RouterLink>
+                  <template v-else>
+                    请联系系统管理员配置。
+                  </template>
+                </div>
+                <small v-else>已选 {{ visualChoice.model }} · {{ visualProfileId ? '固定使用此档案' : '跟随系统默认' }}</small>
+              </fieldset>
+              <fieldset
+                v-show="settingsTab === 'parsing'"
+                class="parse-config__card"
+                :disabled="parseLocked"
+              >
+                <div class="parse-config__line">
+                  <h2>分块策略</h2>
+                  <small>{{ activePreset ? '结构化分块 · ' + activePreset.name : '结构化分块 · 自定义' }}</small>
+                </div>
+                <label>优先分块边界
+                  <select v-model="options.boundary">
+                    <option value="section">章节与自然段</option>
+                    <option value="step">编号步骤与条款</option>
+                    <option value="project">栏目与项目</option>
+                    <option value="paragraph">自然段独立成块</option>
+                  </select>
+                </label>
+                <div class="parse-config__numbers">
+                  <label>图片前后各取（句）<input
+                    v-model.number="options.image_sentences"
+                    type="number"
+                    min="0"
+                    max="2"
+                    required
+                  /></label>
+                  <label>表格前后各取（句）<input
+                    v-model.number="options.table_sentences"
+                    type="number"
+                    min="0"
+                    max="2"
+                    required
+                  /></label>
+                </div>
+                <small>仅关联同节相邻正文，检索时按剩余长度补充完整句。</small>
+                <div class="parse-config__presets">
+                  <button
+                    v-for="preset in presets"
+                    :key="preset.id"
+                    type="button"
+                    :data-preset="preset.id"
+                    :aria-pressed="activePreset?.id === preset.id"
+                    @click="parseCharacters = preset.size; parseOverlap = preset.overlap"
+                  >
+                    <strong>{{ preset.name }}</strong>
+                    <small>{{ preset.usage }}</small>
+                  </button>
+                </div>
+                <div class="parse-config__numbers">
+                  <label>文档结构
+                    <select v-model="structured">
+                      <option :value="true">父子分块</option>
+                      <option :value="false">仅正文分块</option>
+                    </select>
+                  </label>
+                  <label v-if="structured">父块目标（字符）
+                    <input
+                      v-model.number="parentSize"
+                      type="number"
+                      min="512"
+                      max="6000"
+                      required
+                    />
+                  </label>
+                  <label>每块最多（字符）
+                    <input
+                      v-model.number="parseCharacters"
+                      type="number"
+                      min="256"
+                      max="2048"
+                      required
+                    />
+                  </label>
+                  <label>长段重叠（字符）
+                    <input
+                      v-model.number="parseOverlap"
+                      type="number"
+                      min="0"
+                      max="128"
+                      required
+                    />
+                  </label>
+                </div>
+                <div
+                  v-if="validChunks"
+                  aria-label="分块示意"
+                  class="parse-config__diagram"
+                >
+                  <div class="parse-config__line">
+                    <strong>长段切分示意</strong><small>相邻块重叠 {{ parseOverlap }} 字符</small>
+                  </div>
+                  <div
+                    class="parse-config__bars"
+                    :style="{ '--share': (parseCharacters * 100 / (2 * parseCharacters - parseOverlap)) + '%' }"
+                  >
+                    <span>第 1 块 · 1 – {{ parseCharacters }}</span>
+                    <span>第 2 块 · {{ parseCharacters - parseOverlap + 1 }} – {{ 2 * parseCharacters - parseOverlap }}</span>
+                  </div>
+                  <p>优先保留文档结构，超长段落才按上限拆分。</p>
+                </div>
+                <p
+                  v-else
+                  class="parse-config__warn"
+                  role="alert"
+                >
+                  请输入整数。父块目标为 512–6000，子块上限为 256–2048，重叠为 0–128。
+                </p>
+              </fieldset>
+              <fieldset
+                v-show="settingsTab === 'parsing'"
+                class="parse-config__card"
+                :disabled="parseLocked"
+              >
+                <h2>信息提取</h2>
+                <p>根据章节标题或首行在本地提取，作为辅助检索线索，保留原文供引用。</p>
+                <label class="parse-config__line parse-config__recognition">
+                  <strong>提取标题关键词</strong>
+                  <span class="parse-config__switch"><input
+                    v-model="options.keywords"
+                    type="checkbox"
+                    role="switch"
+                    aria-label="提取标题关键词"
+                  /><i /></span>
+                </label>
+                <label class="parse-config__line parse-config__recognition">
+                  <strong>生成标题检索问题</strong>
+                  <span class="parse-config__switch"><input
+                    v-model="options.questions"
+                    type="checkbox"
+                    role="switch"
+                    aria-label="生成标题检索问题"
+                  /><i /></span>
+                </label>
+                <small>无需语言模型。修改后重新试解析可查看结果。</small>
+              </fieldset>
             </div>
-            <div
-              class="parse-config__bars"
-              :style="{ '--share': (parseCharacters * 100 / (2 * parseCharacters - parseOverlap)) + '%' }"
-            >
-              <span>第 1 块 · 1 – {{ parseCharacters }}</span>
-              <span>第 2 块 · {{ parseCharacters - parseOverlap + 1 }} – {{ 2 * parseCharacters - parseOverlap }}</span>
+          </form>
+          <div v-if="settingsTab === 'advanced'">
+            <div class="parse-config__index">
+              <p
+                v-if="parseError"
+                role="alert"
+                class="document-control__error"
+              >
+                {{ parseError }}
+              </p>
+              <section class="parse-config__card">
+                <h2>索引状态</h2>
+                <div class="parse-config__line">
+                  现行文件 <strong>{{ documents.length }} 份</strong>
+                </div>
+                <div class="parse-config__line">
+                  可检索 <strong>{{ documents.filter(item => item.searchable).length }} 份</strong>
+                </div>
+                <details :open="processingFiles.length > 0">
+                  <summary>解析队列（{{ processingFiles.length }}）</summary>
+                  <div
+                    v-for="file in processingFiles"
+                    :key="file.id"
+                    class="parse-config__line"
+                  >
+                    <button
+                      type="button"
+                      @click="openVersion(file.id)"
+                    >
+                      {{ file.name }} · V{{ file.version_number ?? 1 }}
+                    </button>
+                    <span>{{ parseStage(file) }} · {{ Math.round(file.progress * 100) }}%</span>
+                    <progress
+                      :value="file.progress"
+                      max="1"
+                      :aria-label="file.name"
+                    />
+                  </div>
+                  <p v-if="!processingFiles.length">
+                    当前没有排队或处理中的文件。
+                  </p>
+                </details>
+                <details :open="failedDocuments.length > 0">
+                  <summary>解析失败文件（{{ failedDocuments.length }}）</summary>
+                  <div
+                    v-for="file in failedDocuments"
+                    :key="file.id"
+                  >
+                    <strong>{{ file.name }} · V{{ file.version_number ?? 1 }}</strong>
+                    <p>{{ file.error_message || file.error_code || '解析失败' }}</p>
+                    <button
+                      type="button"
+                      @click="openVersion(file.id)"
+                    >
+                      查看原文与重试
+                    </button>
+                  </div>
+                  <p v-if="!failedDocuments.length">
+                    当前没有解析失败的可见文件。
+                  </p>
+                </details>
+                <p>已有索引保留原策略。需要应用新设置时，可单独重试或批量更新现行文件。</p>
+                <button
+                  type="button"
+                  :disabled="parseLocked || parseDirty || !documents.length"
+                  @click="confirmReparse = true"
+                >
+                  {{ reparseBusy ? '正在安排重新解析…' : '重新解析全部现行文件' }}
+                </button>
+                <small v-if="parseDirty">请先保存或撤销解析策略更改。</small>
+              </section>
             </div>
-            <p>优先保留文档结构，超长段落才按上限拆分。</p>
           </div>
-          <p
-            v-else
-            class="parse-config__warn"
-            role="alert"
+          <ControlDialog
+            v-if="confirmReparse"
+            title="确认重新解析"
+            compact
+            @close="confirmReparse = false"
           >
-            请输入整数。父块目标为 512–6000，子块上限为 256–2048，重叠为 0–128。
-          </p>
-        </fieldset>
-        <fieldset
-          v-show="stage === 2"
-          class="parse-config__card"
-          :disabled="parseLocked"
-        >
-          <h2><span>03</span>信息提取</h2>
-          <p>根据章节标题或首行在本地提取，作为辅助检索线索，保留原文供引用。</p>
-          <div class="parse-config__options">
-            <label><input
-              v-model="options.keywords"
-              type="checkbox"
-            />提取标题关键词</label>
-            <label><input
-              v-model="options.questions"
-              type="checkbox"
-            />生成标题检索问题</label>
-          </div>
-          <small>无需语言模型。修改后重新试解析可查看结果。</small>
-        </fieldset>
-        <section
-          v-show="stage === 3"
-          class="parse-config__card"
-        >
-          <h2><span>04</span>检索与引用</h2>
-          <p>在下方管理向量索引和检索测试。试解析不产生正式引用，问答使用可读且已生效的版本。</p>
+            <p>将使用已保存的策略重新解析本库有原件的现行文件（最多 {{ documents.length }} 份）。历史版本、待审稿、原件及审批记录不变。</p>
+            <div class="document-control__actions">
+              <button
+                type="button"
+                @click="confirmReparse = false"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                class="document-control__primary"
+                @click="confirmReparse = false; reparseCurrentDocuments()"
+              >
+                确认重新解析
+              </button>
+            </div>
+          </ControlDialog>
         </section>
-        <button
-          type="button"
-          @click="stage = (stage + 1) % stages.length"
-        >
-          {{ stage === 3 ? '返回解析设置' : '下一步 →' }}
-        </button>
-      </div>
-      <fieldset
-        class="parse-config__card parse-config__sample"
-        :disabled="parseLocked || trying"
-      >
-        <h2>整份文档试解析</h2>
-        <p v-if="visualParseEnabled && policy.mode === 'precise'">
-          为避免长时间等待，本次按智能模式试解析。精细复核在上传或重新解析后由后台执行。
+        <ControlLibraryAccess
+          v-if="visited.has('access')"
+          v-show="settingsTab === 'access'"
+          :kb-id="kbId"
+          @busy="accessBusy = $event"
+          @saved="permissionsSaved"
+          @editing-changed="load(true)"
+        />
+        <p v-if="settingsTab === 'release' && !workflow">
+          审批流程暂时无法读取，请返回文件列表重试。
         </p>
-        <p v-else>
-          按当前表单处理 PDF 或 DOCX（最多 20 MB），不入库。启用视觉服务时，图片会发送到所选服务。
-        </p>
-        <div class="parse-config__line">
-          <input
-            :key="kbId"
-            aria-label="试解析文件"
-            type="file"
-            accept=".pdf,.docx"
-            @change="sampleDocument = ($event.target as HTMLInputElement).files?.[0]"
-          />
-          <button
-            type="button"
-            :disabled="!sampleDocument || !validChunks || invalidImages"
-            @click="tryDocument"
-          >
-            {{ trying ? '正在试解析…' : '开始试解析' }}
-          </button>
-        </div>
+        <ControlWorkflowSettings
+          v-if="workflow && visited.has('release')"
+          v-show="settingsTab === 'release'"
+          :reviewers="workflow?.reviewers ?? []"
+          :members="workflow?.members ?? []"
+          :initial="workflow?.settings"
+          :busy="controlSettingsBusy"
+          @save="saveControlSettings"
+        />
         <p
-          v-if="previewErrorText"
+          v-if="controlSettingsError && settingsTab === 'release'"
+          class="document-control__error"
           role="alert"
         >
-          {{ previewErrorText }}
+          {{ controlSettingsError }}
         </p>
-        <StrategyPreview
-          v-if="sampleDocument && previewChunks.length"
-          :file="sampleDocument"
-          :chunks="previewChunks"
-          :structured="structured"
-        />
-        <div
-          v-else-if="!trying && !previewErrorText"
-          class="parse-config__empty"
+        <section
+          v-if="settingsTab === 'logs'"
+          class="document-control__panel document-control__settings"
+          aria-label="操作日志"
         >
-          <strong>原文与分块对照</strong>
-          <p>选择文件并开始试解析，查看原文位置、分块内容和图表关联。</p>
-        </div>
-      </fieldset>
-      <div class="parse-config__line parse-config__save">
-        <p role="status">
-          {{ parseDirty ? '有未保存的更改' : parseSaved ? '策略已保存' : '保存后用于新索引和手动重试' }}
+          <div class="document-control__toolbar">
+            <h2>文控与索引日志</h2><button
+              type="button"
+              :disabled="eventsBusy"
+              @click="loadEvents(0)"
+            >
+              刷新
+            </button>
+          </div>
+          <p
+            v-if="eventsError"
+            class="document-control__error"
+            role="alert"
+          >
+            {{ eventsError }}
+          </p>
+          <ul
+            v-if="events.length"
+            class="document-control__receipt-list"
+          >
+            <li
+              v-for="event in events"
+              :key="event.id"
+            >
+              <div>
+                <strong>{{ eventLabels[event.event_type] ?? event.event_type }} · {{ event.subject }}</strong>
+                <small>{{ event.actor_name }} · {{ timeLabel(event.occurred_at) }} <span v-if="event.comment">· {{ event.comment }}</span></small>
+              </div>
+              <button
+                v-if="event.document_id"
+                type="button"
+                @click="openVersion(event.document_id!)"
+              >
+                查看版本
+              </button>
+            </li>
+          </ul>
+          <p
+            v-else-if="!eventsBusy && !eventsError"
+            class="document-control__empty"
+          >
+            暂无操作记录。
+          </p>
+          <button
+            v-if="events.length && eventsOffset % 50 === 0"
+            type="button"
+            :disabled="eventsBusy"
+            @click="loadEvents(eventsOffset)"
+          >
+            加载更多
+          </button>
+        </section>
+      </div>
+      <div
+        v-if="!trialOpen && (settingsTab === 'parsing' || settingsTab === 'models')"
+        class="parse-config__save"
+      >
+        <p
+          v-if="parseError"
+          class="document-control__error"
+          role="alert"
+        >
+          {{ parseError }}
+        </p>
+        <p
+          v-else
+          role="status"
+        >
+          {{ invalidImages ? '请选择可用的图片模型' : !validChunks ? '请检查分块参数' : parseDirty ? '有未保存的更改' : parseSaved ? '策略已保存' : '保存后用于新索引和手动重试' }}
         </p>
         <div class="document-control__actions">
           <button
@@ -1610,215 +2089,25 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
             撤销更改
           </button>
           <button
+            v-if="settingsTab === 'parsing'"
+            type="button"
+            class="parse-config__trial"
+            @click="startTrial"
+          >
+            {{ trying ? '试解析中…' : previewChunks.length ? '查看试解析结果' : '试解析' }}
+          </button>
+          <button
+            :form="parseFormId"
             type="submit"
             class="document-control__primary"
             :disabled="parseLocked || !validChunks || !parseDirty || invalidImages"
           >
-            {{ parseBusy ? '保存中…' : '保存解析策略' }}
+            {{ parseBusy ? '保存中…' : settingsTab === 'models' ? '保存识别配置' : '保存解析策略' }}
           </button>
         </div>
       </div>
-      <p
-        v-if="parseError"
-        class="document-control__error"
-        role="alert"
-      >
-        {{ parseError }}
-      </p>
-    </form>
-    <div
-      v-show="stage === 3"
-      class="parse-config__side"
-    >
-      <KnowledgeVectorRebuildPanel
-        v-if="kb.engine === 'native'"
-        :kb="kb"
-        :locked="parseDirty || parseLocked"
-        :manage-models="auth.session?.system_admin"
-        @updated="load(true)"
-      />
-      <section class="parse-config__card">
-        <h2>索引状态</h2>
-        <div class="parse-config__line">
-          现行文件 <strong>{{ documents.length }} 份</strong>
-        </div>
-        <div class="parse-config__line">
-          可检索 <strong>{{ documents.filter(item => item.searchable).length }} 份</strong>
-        </div>
-        <details :open="processingFiles.length > 0">
-          <summary>解析队列（{{ processingFiles.length }}）</summary>
-          <div
-            v-for="file in processingFiles"
-            :key="file.id"
-            class="parse-config__line"
-          >
-            <button
-              type="button"
-              @click="openVersion(file.id)"
-            >
-              {{ file.name }} · V{{ file.version_number ?? 1 }}
-            </button>
-            <span>{{ parseStage(file) }} · {{ Math.round(file.progress * 100) }}%</span>
-            <progress
-              :value="file.progress"
-              max="1"
-              :aria-label="file.name"
-            />
-          </div>
-          <p v-if="!processingFiles.length">
-            当前没有排队或处理中的文件。
-          </p>
-        </details>
-        <details :open="failedDocuments.length > 0">
-          <summary>解析失败文件（{{ failedDocuments.length }}）</summary>
-          <div
-            v-for="file in failedDocuments"
-            :key="file.id"
-          >
-            <strong>{{ file.name }} · V{{ file.version_number ?? 1 }}</strong>
-            <p>{{ file.error_message || file.error_code || '解析失败' }}</p>
-            <button
-              type="button"
-              @click="openVersion(file.id)"
-            >
-              查看原文与重试
-            </button>
-          </div>
-          <p v-if="!failedDocuments.length">
-            当前没有解析失败的可见文件。
-          </p>
-        </details>
-        <p>已有索引保留原策略。需要应用新设置时，可单独重试或批量更新现行文件。</p>
-        <button
-          type="button"
-          :disabled="parseLocked || parseDirty || !documents.length"
-          @click="confirmReparse = true"
-        >
-          {{ reparseBusy ? '正在安排重新解析…' : '重新解析全部现行文件' }}
-        </button>
-        <small v-if="parseDirty">请先保存或撤销解析策略更改。</small>
-      </section>
-      <button
-        type="button"
-        @click="switchTab('retrieval')"
-      >
-        前往检索测试 →
-      </button>
     </div>
-    <ControlDialog
-      v-if="confirmReparse"
-      title="确认重新解析"
-      compact
-      @close="confirmReparse = false"
-    >
-      <p>将使用已保存的策略重新解析本库有原件的现行文件（最多 {{ documents.length }} 份）。历史版本、待审稿、原件及审批记录不变。</p>
-      <div class="document-control__actions">
-        <button
-          type="button"
-          @click="confirmReparse = false"
-        >
-          取消
-        </button>
-        <button
-          type="button"
-          class="document-control__primary"
-          @click="confirmReparse = false; reparseCurrentDocuments()"
-        >
-          确认重新解析
-        </button>
-      </div>
-    </ControlDialog>
-  </section>
-  <section
-    v-if="kb && canManage && workflowTab === 'access'"
-    class="document-control__panel document-control__settings"
-    aria-label="权限设置"
-  >
-    <h2>库与文件权限</h2>
-    <p>库权限决定成员能否读取、编制、审核、发行与管理。文件可以在库权限之内进一步指定读者。</p>
-    <p class="document-control__muted">
-      目录只负责归档，不改变库角色或文件读者名单。文件读取权限请在文件行中设置。
-    </p>
-    <button
-      type="button"
-      class="document-control__primary"
-      @click="permissionsOpen = true"
-    >
-      管理成员与库权限
-    </button>
-  </section>
-  <ControlWorkflowSettings
-    v-if="kb && workflow && canManage && workflowTab === 'release'"
-    :reviewers="workflow?.reviewers ?? []"
-    :members="workflow?.members ?? []"
-    :initial="workflow?.settings"
-    :busy="controlSettingsBusy"
-    @save="saveControlSettings"
-  />
-  <p
-    v-if="controlSettingsError && workflowTab === 'release'"
-    class="document-control__error"
-    role="alert"
-  >
-    {{ controlSettingsError }}
-  </p>
-  <section
-    v-if="kb && canManage && workflowTab === 'logs'"
-    class="document-control__panel document-control__settings"
-    aria-label="操作日志"
-  >
-    <div class="document-control__toolbar">
-      <h2>文控与索引日志</h2><button
-        type="button"
-        :disabled="eventsBusy"
-        @click="loadEvents(0)"
-      >
-        刷新
-      </button>
-    </div>
-    <p
-      v-if="eventsError"
-      class="document-control__error"
-      role="alert"
-    >
-      {{ eventsError }}
-    </p>
-    <ul
-      v-if="events.length"
-      class="document-control__receipt-list"
-    >
-      <li
-        v-for="event in events"
-        :key="event.id"
-      >
-        <div>
-          <strong>{{ eventLabels[event.event_type] ?? event.event_type }} · {{ event.subject }}</strong>
-          <small>{{ event.actor_name }} · {{ timeLabel(event.occurred_at) }} <span v-if="event.comment">· {{ event.comment }}</span></small>
-        </div>
-        <button
-          v-if="event.document_id"
-          type="button"
-          @click="openVersion(event.document_id!)"
-        >
-          查看版本
-        </button>
-      </li>
-    </ul>
-    <p
-      v-else-if="!eventsBusy && !eventsError"
-      class="document-control__empty"
-    >
-      暂无操作记录。
-    </p>
-    <button
-      v-if="events.length && eventsOffset % 50 === 0"
-      type="button"
-      :disabled="eventsBusy"
-      @click="loadEvents(eventsOffset)"
-    >
-      加载更多
-    </button>
-  </section>
+  </ControlDialog>
   <section
     v-if="workflowTab === 'working' && canContribute && (drafts.length || draftError)"
     class="document-control__panel"
@@ -2052,40 +2341,37 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                 >
                   发起修订
                 </button>
-                <details
+                <button
                   v-if="canManage"
                   class="document-control__row-more"
+                  type="button"
+                  :aria-label="file.name + ' 更多操作'"
+                  aria-haspopup="dialog"
+                  title="更多操作"
+                  @click="openFileActions(file)"
                 >
-                  <summary :aria-label="`${file.name} 更多操作`">
-                    ···
-                  </summary>
-                  <div>
-                    <button
-                      v-if="canManage && kb?.visibility === 'workspace' && file.original_available && auth.session?.user.id"
-                      type="button"
-                      @click="readersDocument = fileRecord(file)"
-                    >
-                      读取权限
-                    </button>
-                    <label
-                      v-if="canManage"
-                      class="document-control__move"
-                    >目录
-                      <select
-                        :value="file.folder_id ?? ''"
-                        :aria-label="`移动 ${file.name} 到目录`"
-                        @change="moveFile(fileRecord(file), $event)"
-                      >
-                        <option value="">根目录</option>
-                        <option
-                          v-for="entry in visibleFolders"
-                          :key="entry.folder.id"
-                          :value="entry.folder.id"
-                        >{{ '—'.repeat(entry.depth) }}{{ entry.folder.name }}</option>
-                      </select>
-                    </label>
-                  </div>
-                </details>
+                  <svg
+                    width="18"
+                    height="18"
+                    viewBox="0 0 18 18"
+                    fill="currentColor"
+                    aria-hidden="true"
+                  >
+                    <circle
+                      cx="3"
+                      cy="9"
+                      r="1.6"
+                    /><circle
+                      cx="9"
+                      cy="9"
+                      r="1.6"
+                    /><circle
+                      cx="15"
+                      cy="9"
+                      r="1.6"
+                    />
+                  </svg>
+                </button>
               </div>
             </td>
           </tr>
@@ -2236,13 +2522,6 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     @updated="workflowChanged"
     @revise="startVersion"
     @edit="startDraft"
-  />
-  <ControlLibraryAccess
-    v-if="permissionsOpen"
-    :kb-id="kbId"
-    @close="permissionsOpen = false"
-    @saved="permissionsSaved"
-    @editing-changed="load(true)"
   />
   <ControlDialog
     v-if="draftForm"

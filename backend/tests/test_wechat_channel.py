@@ -330,6 +330,7 @@ class FakeILink:
     def __init__(self) -> None:
         """准备空的收发记录。"""
         self.sent: list[str] = []
+        self.typing: list[bool] = []
         self.calls = 0
         self.page = UpdatesPage([], "", False, None)
         self.qr_status = QrStatus("wait")
@@ -350,7 +351,8 @@ class FakeILink:
         self.sent.append(text)
 
     async def send_typing(self, account: AccountRecord, to_user_id: str, context_token: str, active: bool) -> None:
-        """输入状态在这些测试里不断言。"""
+        """记录输入状态，微信不应额外发送。"""
+        self.typing.append(active)
         del account, to_user_id, context_token, active
 
     async def get_bot_qrcode(self, baseurl: str) -> QrCode:
@@ -1144,7 +1146,7 @@ async def test_bare_approval_one_many_and_web_only() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wechat_sends_the_entire_long_answer_after_progress() -> None:
+async def test_wechat_sends_only_the_entire_long_answer() -> None:
     """长答按消息上限完整投递，正文中的链接和最后一项都会送出。"""
     settings = _settings(
         channel_progress_after_seconds=0.01,
@@ -1164,7 +1166,7 @@ async def test_wechat_sends_the_entire_long_answer_after_progress() -> None:
         if calls["n"] < 3:
             await asyncio.sleep(0.02)
             return _snapshot(run_id, "running", "")
-        body = "# 标题\n\n**重点**\n\n" + "甲" * 286 + f"\n\n[报告]({url})\n\n最后一项🚩。"
+        body = "嗯。\n正在输入…\n# 标题\n\n**重点**\n\n" + "甲" * 286 + f"\n\n[报告]({url})\n\n最后一项🚩。"
         return _snapshot(run_id, "completed", body)
 
     async def activity(run_id: UUID) -> str:
@@ -1185,11 +1187,8 @@ async def test_wechat_sends_the_entire_long_answer_after_progress() -> None:
     account = _account()
     await handler.handle(account, _message("总结一下", "long"))
     await handler.drain()
-    progress = [item for item in ilink.sent if item.startswith("正在查知识库…")]
-    assert len(progress) == 1 and "实时查看回答：" in progress[0]
-    assert f"?workspace_id={account.workspace_id}" in progress[0]
-    assert ilink.sent[0] == progress[0]
-    parts = ilink.sent[1:]
+    assert not ilink.typing
+    parts = ilink.sent
     assert len(parts) > 1
     assert all(0 < len(part) <= settings.ilink_message_chunk_characters for part in parts)
     assert "".join(parts) == expected
@@ -1264,3 +1263,54 @@ async def test_invalid_reject_code_does_not_reject_the_only_pending_item() -> No
     await handler.handle(account, _message("拒绝 AB12", "bad-code"))
     assert approvals.calls == []
     assert any("没有找到这个确认码" in item for item in ilink.sent)
+
+
+@pytest.mark.asyncio
+async def test_wechat_busy_retries_without_progress() -> None:
+    """第二个问题短暂遇到会话锁时，静默重试且只回正文。"""
+    settings = _settings()
+    store = MemoryStore(ChannelCrypto(settings))
+    ilink = FakeILink()
+    chat = FakeChat()
+    original = chat.create_run
+    attempts: list[str] = []
+
+    async def create(scope: ResourceScope, conversation_id: UUID, content: str, idempotency_key: str) -> RunSnapshot:
+        """模拟上一问尚未结束。"""
+        attempts.append(idempotency_key)
+        if len(attempts) == 1:
+            raise ApplicationError("RUN_IN_PROGRESS", "运行中", 409)
+        return await original(scope, conversation_id, content, idempotency_key)
+
+    chat.create_run = create  # type: ignore[method-assign]
+    handler = InboundHandler(
+        settings, store, ilink, chat, FakeAgents(),  # type: ignore[arg-type]
+        FakeMembers(found=True, allowed=True), FakeApprovals(),
+    )
+    await handler.handle(_account(), _message("第二问", "busy"))
+    await handler.drain()
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert ilink.sent == ["模型回复"]
+    assert not ilink.typing
+
+
+@pytest.mark.asyncio
+async def test_wechat_followup_waits_for_delivery() -> None:
+    """前一条未发送完毕时，后续提问保留顺序。"""
+    settings = _settings()
+    store = MemoryStore(ChannelCrypto(settings))
+    ilink = FakeILink()
+    chat = FakeChat()
+    account = _account()
+    handler = InboundHandler(
+        settings, store, ilink, chat, FakeAgents(),  # type: ignore[arg-type]
+        FakeMembers(found=True, allowed=True), FakeApprovals(),
+    )
+    await handler.handle(account, _message("第一问", "one"))
+    await handler.handle(account, _message("第二问", "two"))
+    await handler.handle(account, _message("第三问", "three"))
+    assert chat.runs == 1
+    await handler.drain()
+    assert chat.runs == 3
+    assert ilink.sent == ["模型回复"] * 3
+    assert not ilink.typing

@@ -19,6 +19,7 @@ vi.mock('vue-router', async importOriginal => ({
 vi.mock('../../api/documentControl', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/documentControl')>(),
   getLibraryWorkflow: vi.fn(),
+  getControlInbox: vi.fn(async () => ({ reviews: [], receipts: [], reminders: [] })),
   listControlActivity: vi.fn(),
   submitControlledVersion: vi.fn(),
   reassignControlTask: vi.fn(),
@@ -26,6 +27,11 @@ vi.mock('../../api/documentControl', async importOriginal => ({
 vi.mock('../../api/knowledge', async importOriginal => ({
   ...await importOriginal<typeof knowledge>(),
   getKnowledgeBase: vi.fn(),
+  getKnowledgeAnswerModelOptions: vi.fn(async () => []),
+  saveKnowledgeRetrievalSettings: vi.fn(),
+  getKnowledgeEmbeddingOptions: vi.fn(),
+  getKnowledgeVectorRebuild: vi.fn(async () => null),
+  startKnowledgeVectorRebuild: vi.fn(),
   getKnowledgeVisualProfileChoices: vi.fn(),
   getKnowledgeDocument: vi.fn(),
   listKnowledgeFolders: vi.fn(),
@@ -151,7 +157,9 @@ it('未保存的父块参数用于试解析，修改参数后丢弃过期结果'
   const view = openLibrary(true)
   try {
     await flushPromises()
-    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '库设置')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
+    await view.get('.parse-config__trial').trigger('click')
     const input = view.get('[aria-label="试解析文件"]')
     const file = new File(['test'], '质量.docx')
     Object.defineProperty(input.element, 'files', { value: [file] })
@@ -180,12 +188,15 @@ it('库级解析策略保存后，日志页读取真实时间线', async () => {
   const view = openLibrary(true)
   try {
     await flushPromises()
-    expect(view.findAll('button').some(button => button.text() === '模型与解析')).toBe(true)
-    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
+    expect(view.findAll('button').some(button => button.text() === '模型与解析')).toBe(false)
+    await view.findAll('button').find(button => button.text() === '库设置')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
     expect(view.get('[aria-label="解析配置"]').text()).toContain('文档识别')
     expect(view.get('[aria-label="解析配置"]').text()).toContain('分块策略')
-    expect(view.findAll('button').some(button => button.text() === '上传到目录')).toBe(false)
-    expect(view.get('[aria-label="解析配置"]').text()).toContain('暂无可选视觉模型档案')
+    expect(view.findAll('button').some(button => button.text() === '上传到目录')).toBe(true)
+    await view.findAll('button').find(button => button.text() === '模型配置')!.trigger('click')
+    expect(view.get('[aria-label="解析配置"]').text()).toContain('暂无可选版面识别档案')
+    await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
     expect((view.get('input[min="256"]').element as HTMLInputElement).value).toBe('768')
     await view.get('[data-preset="detail"]').trigger('click')
     expect((view.get('input[min="256"]').element as HTMLInputElement).value).toBe('320')
@@ -205,10 +216,43 @@ it('库级解析策略保存后，日志页读取真实时间线', async () => {
     await flushPromises()
     expect(listControlActivity).toHaveBeenCalledWith('quality', 0)
     expect(view.get('[aria-label="操作日志"]').text()).toContain('索引完成')
-    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
     await view.findAll('button').find(button => button.text() === '运行日志')!.trigger('click')
     await flushPromises()
     expect(listControlActivity).toHaveBeenCalledTimes(2)
+  } finally {
+    view.unmount()
+  }
+})
+
+it('检索配置和索引管理分离，切回时保留待试文件与草稿', async () => {
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    const click = (text: string) => view.findAll('button').find(button => button.text() === text)!.trigger('click')
+    await click('库设置')
+    await click('解析与分块')
+    await view.get('[aria-label="应用策略模板"]').setValue('简历与项目')
+    await view.get('.parse-config__trial').trigger('click')
+    const input = view.get('[aria-label="试解析文件"]')
+    Object.defineProperty(input.element, 'files', { value: [new File(['abc'], '文件.txt')] })
+    await input.trigger('change')
+    expect(view.text()).toContain('请选择 PDF 或 DOCX 文件')
+    expect(view.get('.parse-config__sample button').attributes('disabled')).toBeDefined()
+    await click('返回解析设置')
+    await click('检索与问答')
+    expect(view.find('.vector-rebuild').exists()).toBe(false)
+    expect(view.find('.parse-config__sample').exists()).toBe(false)
+    expect(view.get('.parse-config__main').attributes('style')).toContain('display: none')
+    expect(view.find('[aria-label="检索与问答"] form').exists()).toBe(true)
+    await click('高级设置')
+    expect(view.get('.parse-config__index').text()).toContain('索引状态')
+    await click('解析与分块')
+    expect(view.find('.parse-config__nav').exists()).toBe(false)
+    expect(view.findAll('.parse-config__trial')).toHaveLength(1)
+    await view.get('.parse-config__trial').trigger('click')
+    expect(view.get('.parse-config__drop').text()).toContain('文件.txt')
+    expect(view.get('.parse-config__summary').text()).toContain('384')
   } finally {
     view.unmount()
   }
@@ -219,7 +263,8 @@ it('管理员可从解析配置批量重解析现行原件', async () => {
   const view = openLibrary(true)
   try {
     await flushPromises()
-    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '库设置')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '高级设置')!.trigger('click')
     await view.findAll('button').find(button => button.text() === '重新解析全部现行文件')!.trigger('click')
     expect(knowledge.reparseAllDocuments).not.toHaveBeenCalled()
     await view.findAll('button').find(button => button.text() === '确认重新解析')!.trigger('click')
@@ -313,6 +358,7 @@ it('库管理员独立启用在线编辑后刷新入口，无需改写成员授�
   try {
     await flushPromises()
     expect(view.text()).not.toContain('新建在线文档')
+    await view.findAll('button').find(button => button.text() === '库设置')!.trigger('click')
     await view.findAll('button').find(button => button.text() === '成员与权限')!.trigger('click')
     await flushPromises()
     await view.get('[aria-label="在线编辑设置"] button').trigger('click')
@@ -486,7 +532,8 @@ it('上传可指定读者，库管理员可从受限文件行调整读取名单'
       expect.objectContaining({ idempotencyKey: expect.any(String) }), null)
 
     await view.findAll('button').find(button => button.text() === '文件与文控')!.trigger('click')
-    await view.findAll('tbody button').find(button => button.text() === '读取权限')!.trigger('click')
+    await view.get('.document-control__row-more').trigger('click')
+    await view.findAll('dialog button').find(button => button.text() === '读取权限')!.trigger('click')
     await flushPromises()
     const editor = view.get('[aria-label="文档读取权限"]')
     await editor.findAll('input[type="checkbox"]')[1]!.setValue(false)
@@ -509,7 +556,8 @@ it('继承库权限的文件也可从现行列表收窄全部版本的读取范�
   const view = openLibrary(true)
   try {
     await flushPromises()
-    await view.findAll('tbody button').find(button => button.text() === '读取权限')!.trigger('click')
+    await view.get('.document-control__row-more').trigger('click')
+    await view.findAll('dialog button').find(button => button.text() === '读取权限')!.trigger('click')
     await flushPromises()
     const panel = view.get('[aria-label="文档读取权限"]')
     expect(panel.text()).toContain('此文件当前继承知识库权限')
@@ -552,8 +600,9 @@ it('按输入参数检索并打开命中版本的 PDF 页码', async () => {
   })
   const view = openLibrary()
   await flushPromises()
-  await view.findAll('button').find(button => button.text() === '检索与问答')!.trigger('click')
+  await view.findAll('button').find(button => button.text() === '检索测试')!.trigger('click')
   const panel = view.get('[aria-label="检索测试"]')
+  expect(panel.text()).not.toContain('保存为本库模型方案')
   await panel.get('input[maxlength]').setValue(' QP-101 ')
   const [topK, threshold] = panel.findAll('input[type="number"]')
   await topK.setValue('8')
@@ -616,14 +665,17 @@ it('精细解析说明计费和断点续跑，明确试解析与入库处理范�
   const view = openLibrary(true)
   try {
     await flushPromises()
-    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
-    const mode = view.get('#image-mode')
-    expect(mode.text()).toContain('精细解析')
-    await mode.setValue('precise')
+    await view.findAll('button').find(button => button.text() === '库设置')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
+    expect(view.findAll('input[name="image-mode"]')).toHaveLength(5)
+    await view.get('input[value="precise"]').setValue(true)
+    expect(view.find('#image-vision').exists()).toBe(true)
+    expect(view.get('.parse-config__save button[type="submit"]').attributes('disabled')).toBeDefined()
     expect(view.text()).toContain('断点续跑')
     expect(view.text()).toContain('用量')
+    await view.get('.parse-config__trial').trigger('click')
     expect(view.text()).toContain('按智能模式试解析')
-    await mode.setValue('basic')
+    await view.get('input[value="basic"]').setValue(true)
     expect(view.text()).not.toContain('本次按智能模式试解析')
   } finally {
     view.unmount()
@@ -640,10 +692,12 @@ it('应用简历模板并提取标题问题，试解析原文按段号与分块�
   const view = openLibrary(true)
   try {
     await flushPromises()
-    await view.findAll('button').find(button => button.text() === '模型与解析')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '库设置')!.trigger('click')
+    await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
     await view.get('[aria-label="应用策略模板"]').setValue('简历与项目')
-    await view.findAll('button').find(button => button.text() === '信息提取')!.trigger('click')
+    expect(view.get('.parse-config__settings').text()).toContain('信息提取')
     await view.findAll('label').find(label => label.text().includes('生成标题检索问题'))!.get('input').setValue(true)
+    await view.get('.parse-config__trial').trigger('click')
     const input = view.get('[aria-label="试解析文件"]')
     const file = new File(['demo'], '项目.docx')
     Object.defineProperty(input.element, 'files', { value: [file] })
@@ -660,5 +714,105 @@ it('应用简历模板并提取标题问题，试解析原文按段号与分块�
     expect(buttons[1].attributes('aria-pressed')).toBe('true')
     await buttons[0].trigger('click')
     expect(buttons[2].attributes('aria-pressed')).toBe('true')
+  } finally { view.unmount() }
+})
+
+it('从嵌入待办返回后保留信息提取草稿，向量管理从库设置打开', async () => {
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    const click = (text: string) => view.findAll('button').find(button => button.text() === text)!.trigger('click')
+    await click('库设置')
+    await click('解析与分块')
+    await view.get('[aria-label="生成标题检索问题"]').setValue(true)
+    await view.get('.control-dialog__close').trigger('click')
+    await click('我的待办')
+    await flushPromises()
+    expect(view.find('dialog').exists()).toBe(false)
+    expect(view.get('[aria-label="我的待办"]').text()).toContain('待我审批')
+    await click('文件与文控')
+    expect(view.text()).toContain(published.name)
+    await click('库设置')
+    await click('解析与分块')
+    expect((view.get('[aria-label="生成标题检索问题"]').element as HTMLInputElement).checked).toBe(true)
+    await click('模型配置')
+    expect(view.get('dialog .vector-rebuild').text()).toContain('向量模型')
+  } finally { view.unmount() }
+})
+
+it('选择目标目录后需要确认才能移动文件', async () => {
+  vi.mocked(knowledge.listKnowledgeFolders).mockResolvedValue([{ id: 'qa', name: '质量', parent_id: null } as knowledge.KnowledgeFolder])
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    await view.get('.document-control__row-more').trigger('click')
+    await view.get('dialog select').setValue('qa')
+    expect(knowledge.moveKnowledgeDocument).not.toHaveBeenCalled()
+    await view.get('dialog .document-control__primary').trigger('click')
+    await flushPromises()
+    expect(knowledge.moveKnowledgeDocument).toHaveBeenCalledWith('v2', 'qa')
+    expect(view.find('dialog').exists()).toBe(false)
+  } finally { view.unmount() }
+})
+
+it('库设置保持文件筛选和审批草稿，试解析在同一个弹窗展开', async () => {
+  vi.mocked(getLibraryWorkflow).mockResolvedValue({ ...workflow, settings: {
+    publish_mode: 'direct', nodes: [], release_mode: 'manual', allow_scheduled_release: true,
+    require_publisher_distinct: true, require_acknowledgment: false, auto_release_actor_id: null,
+    auto_release_recipient_ids: [],
+  } })
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    const click = (text: string) => view.findAll('button').find(button => button.text() === text)!.trigger('click')
+    const search = view.get('input[placeholder="当前目录内搜索"]')
+    await search.setValue('来料')
+    await click('库设置')
+    expect(view.findAll('.library-settings__tabs button')).toHaveLength(8)
+    await click('发布与审批')
+    await view.findAll('input[name="publish-mode"]')[0].setValue(true)
+    await click('解析与分块')
+    await click('试解析')
+    expect(view.findAll('dialog')).toHaveLength(1)
+    await click('返回解析设置')
+    await click('发布与审批')
+    expect((view.get('input[name="publish-mode"]').element as HTMLInputElement).checked).toBe(true)
+    await view.get('.control-dialog__close').trigger('click')
+    expect((search.element as HTMLInputElement).value).toBe('来料')
+  } finally { view.unmount() }
+})
+
+it('基础解析下直接选用系统档案，不自动开启视觉服务或重建向量', async () => {
+  vi.mocked(knowledge.saveNativeParseSettings).mockResolvedValue(library)
+  const id = 'a'.repeat(32)
+  vi.mocked(knowledge.saveKnowledgeRetrievalSettings).mockResolvedValue({ ...library, answer_model_profile_id: id, inherit_reranker: true })
+  vi.mocked(knowledge.getKnowledgeVisualProfileChoices).mockResolvedValue({
+    profiles: [], active_profile_id: null, capabilities: { defaults: {}, options: [
+      { id, name: '读图', roles: ['vision', 'multimodal'] },
+    ] },
+  })
+  vi.mocked(knowledge.getKnowledgeAnswerModelOptions).mockResolvedValue([{ id, name: '企业问答', model_id: 'chat' }])
+  vi.mocked(knowledge.getKnowledgeEmbeddingOptions).mockResolvedValue({
+    profiles: [{ model: 'vec', revision: 'v1', dimensions: 512, is_default: true }],
+    default_model: 'vec', default_revision: 'v1',
+  })
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    for (const label of ['库设置', '模型配置']) await view.findAll('button').find(b => b.text() === label)!.trigger('click')
+    await flushPromises()
+    await view.get('#vector-profile').setValue('vec\nv1')
+    expect(knowledge.startKnowledgeVectorRebuild).not.toHaveBeenCalled()
+    await view.get('[aria-label="问答模型"]').setValue(id)
+    await view.get('[aria-label="检索重排模型"]').setValue('inherit')
+    await view.get('.document-control__retrieval form').trigger('submit')
+    await flushPromises()
+    expect(knowledge.saveKnowledgeRetrievalSettings).toHaveBeenCalledWith('quality', 5, 0.2, id, 'inherit')
+    expect(view.get('#image-ocr').text()).not.toContain('读图')
+    await view.get('#image-vision').setValue(id)
+    await view.get('.parse-config__main').trigger('submit')
+    expect(knowledge.saveNativeParseSettings).toHaveBeenCalledWith('quality', expect.objectContaining({
+      image_policy: expect.objectContaining({ mode: 'basic', vision: id }),
+    }))
   } finally { view.unmount() }
 })

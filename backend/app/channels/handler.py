@@ -200,6 +200,7 @@ class InboundHandler:
         self.approvals = approvals
         self.log_recorder = log_recorder
         self.direct_runs: set[UUID] = set()
+        self._wechat_tail: dict[UUID, asyncio.Event] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
     def spawn(self, coro: Coroutine[object, object, None]) -> None:
@@ -801,15 +802,66 @@ class InboundHandler:
         try:
             conversation_id = await self._ensure_conversation(account, message.from_user_id)
             await self.chat.ensure_ready()
+        except ApplicationError as exc:
+            await self.reply(account, message, exc.message)
+            return
+        if account.channel_type == "ilink" and conversation_id in self._wechat_tail:
+            self._queue_question(account, message, text, scope, conversation_id)
+            return
+        try:
             snapshot = await self.chat.create_run(
                 scope, conversation_id, text[:20000], _idempotency_key(account.channel_type, message.message_id)
             )
         except ApplicationError as exc:
-            if exc.code == "RUN_IN_PROGRESS":
+            if exc.code == "RUN_IN_PROGRESS" and account.channel_type == "ilink":
+                self._queue_question(account, message, text, scope, conversation_id)
+            elif exc.code == "RUN_IN_PROGRESS":
                 await self.reply(account, message, "上一条还在处理，请稍后再发。")
             else:
                 await self.reply(account, message, exc.message)
             return
+        await self._start_reply(account, message, scope, snapshot, conversation_id)
+
+    def _queue_question(
+        self, account: AccountRecord, message: ILinkMessage, text: str, scope: ResourceScope, conversation_id: UUID,
+    ) -> None:
+        """会话忙时保留消息顺序，不阻塞轮询接收审批指令。"""
+        previous = self._wechat_tail.get(conversation_id)
+        done = asyncio.Event()
+        self._wechat_tail[conversation_id] = done
+        deadline = monotonic() + self.settings.chat_run_timeout_seconds + 15
+
+        async def retry() -> None:
+            """仅在未创建运行的冲突场景重试，沿用原空间、对话与幂等键。"""
+            try:
+                if previous:
+                    await previous.wait()
+                while monotonic() < deadline:
+                    await asyncio.sleep(0.5)
+                    try:
+                        snapshot = await self.chat.create_run(
+                            scope, conversation_id, text[:20000], wechat_idempotency_key(message.message_id)
+                        )
+                    except ApplicationError as exc:
+                        if exc.code == "RUN_IN_PROGRESS":
+                            continue
+                        await self.reply(account, message, exc.message)
+                        return
+                    await self._start_reply(account, message, scope, snapshot, conversation_id, queued=True)
+                    return
+                await self.reply(account, message, "这条问题等待超时，请重新发送。")
+            finally:
+                done.set()
+                if self._wechat_tail.get(conversation_id) is done:
+                    del self._wechat_tail[conversation_id]
+
+        self.spawn(retry())
+
+    async def _start_reply(
+        self, account: AccountRecord, message: ILinkMessage, scope: ResourceScope, snapshot: RunSnapshot,
+        conversation_id: UUID, *, queued: bool = False,
+    ) -> None:
+        """排队的追问等回复投递后再释放下一条，其余消息继续后台投递。"""
         run_id = snapshot.run.id
         if run_id in self.direct_runs or await self.repo.outbound_exists(run_id):
             return
@@ -820,12 +872,28 @@ class InboundHandler:
         except Exception:
             self.direct_runs.discard(run_id)
             raise
-        token = message.context_token
-        self.spawn(
-            self._deliver(
-                account, message.from_user_id, token, run_id, snapshot.run.conversation_id, scope.workspace_id
-            )
-        )
+        # 运行结束后长回答可能仍在分段投递，第一条也要等待发送完成再放行追问。
+        first = asyncio.Event() if account.channel_type == "ilink" and not queued else None
+        if first:
+            self._wechat_tail[conversation_id] = first
+
+        async def deliver() -> None:
+            """投递失败也要释放后续问题。"""
+            try:
+                await self._deliver(
+                    account, message.from_user_id, message.context_token, run_id,
+                    snapshot.run.conversation_id, scope.workspace_id,
+                )
+            finally:
+                if first:
+                    first.set()
+                    if self._wechat_tail.get(conversation_id) is first:
+                        del self._wechat_tail[conversation_id]
+
+        if queued:
+            await deliver()
+        else:
+            self.spawn(deliver())
 
     async def _deliver(
         self,
@@ -836,7 +904,7 @@ class InboundHandler:
         conversation_id: UUID,
         workspace_id: UUID,
     ) -> None:
-        """等运行结束，把最终正文发回微信。超过阈值时穿插进度。
+        """微信只发送最终正文，其他渠道沿用原有进度策略。
 
         Args:
             account: 发送账号。
@@ -848,11 +916,12 @@ class InboundHandler:
         """
         page_url = self._page_url(conversation_id, workspace_id)
         stop_progress = asyncio.Event()
-        progress = asyncio.create_task(
+        progress = None if account.channel_type == "ilink" else asyncio.create_task(
             self._progress(account, to_user_id, context_token, run_id, stop_progress, page_url)
         )
         try:
-            await self.ilink.send_typing(account, to_user_id, context_token, True)
+            if progress:
+                await self.ilink.send_typing(account, to_user_id, context_token, True)
             deadline = monotonic() + self.settings.chat_run_timeout_seconds + 15
             snapshot: RunSnapshot | None = None
             while monotonic() < deadline:
@@ -862,10 +931,20 @@ class InboundHandler:
                 await asyncio.sleep(0.4)
             # 先等进度任务退出，再发最终回答，避免「仍在处理」排到正文后面。
             stop_progress.set()
-            await asyncio.gather(progress, return_exceptions=True)
+            if progress:
+                await asyncio.gather(progress, return_exceptions=True)
             answer = _final_text(snapshot)
             if account.channel_type == "ilink":
-                body = markdown_to_plain(answer)
+                if snapshot is None or snapshot.run.status in {"pending", "running"}:
+                    body = "回答超时，请重试。"
+                else:
+                    body = markdown_to_plain(answer)
+                    if snapshot.run.status == "completed":
+                        # 只清理开场占位词，保留正文引用和示例中的相同字样。
+                        body = re.sub(
+                            r"\A(?:(?:嗯+[，,。！!…]+|(?:嗯+|正在输入)[。！….,，!]*(?=\s|$))\s*)+", "", body
+                        ).strip()
+                        body = body or "没有生成有效回答，请重试。"
             else:
                 body = reply_preview(
                     answer,
@@ -875,11 +954,12 @@ class InboundHandler:
             await self.send_text(account, to_user_id, context_token, body, run_id=run_id, workspace_id=workspace_id)
         finally:
             stop_progress.set()
-            if not progress.done():
+            if progress and not progress.done():
                 progress.cancel()
                 await asyncio.gather(progress, return_exceptions=True)
             self.direct_runs.discard(run_id)
-            await self.ilink.send_typing(account, to_user_id, context_token, False)
+            if progress:
+                await self.ilink.send_typing(account, to_user_id, context_token, False)
 
     async def _progress(
         self,

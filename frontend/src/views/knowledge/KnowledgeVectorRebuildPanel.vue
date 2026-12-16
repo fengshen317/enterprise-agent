@@ -9,7 +9,7 @@ import {
   type KnowledgeVectorRebuild,
 } from '../../api/knowledge'
 
-const props = defineProps<{ kb: KnowledgeBase, locked?: boolean, manageModels?: boolean }>()
+const props = defineProps<{ kb: KnowledgeBase, locked?: boolean, manageModels?: boolean, inline?: boolean }>()
 const emit = defineEmits<{ updated: [] }>()
 const profiles = ref<KnowledgeEmbeddingOption[]>([])
 
@@ -99,31 +99,43 @@ onBeforeUnmount(() => { disposed = true; if (timer) clearInterval(timer) })
     <h2 id="vector-rebuild-title">
       向量模型
     </h2>
-    <div class="vector-rebuild__current">
+    <div
+      v-if="!inline"
+      class="vector-rebuild__current"
+    >
       <strong>{{ kb.embedding_model || '未配置' }}</strong>
       <small>{{ current ? current.dimensions + ' 维 · ' : '' }}当前索引使用</small>
     </div>
     <details
-      v-if="kb.embedding_revision"
+      v-if="!inline && kb.embedding_revision"
       class="vector-rebuild__revision"
     >
       <summary>模型修订号</summary>
       <code>{{ kb.embedding_revision }}</code>
     </details>
-    <details class="vector-rebuild__switch">
-      <summary>切换向量模型</summary>
+    <component
+      :is="inline ? 'div' : 'details'"
+      class="vector-rebuild__switch"
+    >
+      <summary v-if="!inline">
+        切换向量模型
+      </summary>
       <div class="vector-rebuild__form">
-        <label for="vector-profile">目标模型</label>
+        <label
+          v-if="!inline"
+          for="vector-profile"
+        >目标模型</label>
         <select
           id="vector-profile"
           v-model="selected"
+          aria-label="目标向量模型"
           :disabled="busy || active || locked"
         >
           <option
             value=""
             disabled
           >
-            选择可用模型
+            {{ inline && kb.embedding_model ? kb.embedding_model + ' · 当前索引' : '选择可用模型' }}
           </option>
           <option
             v-for="item in profiles"
@@ -133,19 +145,21 @@ onBeforeUnmount(() => { disposed = true; if (timer) clearInterval(timer) })
             {{ item.model }} · {{ item.dimensions }} 维 · {{ revisionLabel(item) }}{{ item.is_default ? ' · 默认' : '' }}
           </option>
         </select>
-        <code v-if="selectedProfile && selectedProfile !== current">{{ selectedProfile.revision }}</code>
-        <p>使用已有分块重新生成向量，校验通过后才切换。期间继续使用原索引。</p>
-        <button
-          type="button"
-          :disabled="!canStart"
-          @click="submit"
-        >
-          {{ busy ? '处理中…' : '开始重建并校验' }}
-        </button>
+        <template v-if="!inline || selectedProfile && selectedProfile !== current">
+          <code v-if="selectedProfile && selectedProfile !== current">{{ selectedProfile.revision }}</code>
+          <p>使用已有分块重新生成向量，校验通过后才切换。期间继续使用原索引。</p>
+          <button
+            type="button"
+            :disabled="!canStart"
+            @click="submit"
+          >
+            {{ busy ? '处理中…' : '开始重建并校验' }}
+          </button>
+        </template>
       </div>
-    </details>
+    </component>
     <RouterLink
-      v-if="manageModels"
+      v-if="manageModels && (!inline || !profiles.length)"
       to="/account/models?section=embedding"
     >管理向量模型 ↗</RouterLink>
     <p

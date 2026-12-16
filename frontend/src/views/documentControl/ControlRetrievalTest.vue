@@ -11,14 +11,14 @@ import {
 } from '../../api/knowledge'
 import { knowledgeLocation } from '../../utils/knowledgeLocation'
 
-const props = defineProps<{ kb: KnowledgeBase; currentDocuments: KnowledgeDocument[] }>()
+const props = defineProps<{ kb: KnowledgeBase; currentDocuments: KnowledgeDocument[]; testOnly?: boolean; models?: boolean }>()
 function contextLabel(positions: unknown[]): string {
   const first = positions[0] as Record<string, unknown> | undefined
   if (typeof first?.matched_ordinal !== 'number') return ''
   const label = first.context_kind === 'outline' ? '章节摘录' : first.context_kind === 'parent' ? '父块' : '相邻段落'
   return '命中第 ' + (first.matched_ordinal + 1) + ' 块 · ' + label + '共 ' + first.context_count + ' 块'
 }
-const emit = defineEmits<{ open: [id: string, page?: number] }>()
+const emit = defineEmits<{ saved: [kb: KnowledgeBase]; busy: [value: boolean]; open: [id: string, page?: number] }>()
 const query = ref('')
 const topK = ref(props.kb.retrieval_top_k ?? 5)
 const threshold = ref(props.kb.retrieval_threshold ?? 0.2)
@@ -44,21 +44,32 @@ watch(() => props.kb.id, () => {
   rerankerModelProfileId.value = props.kb.inherit_reranker ? 'inherit' : props.kb.reranker_model_profile_id ?? ''
 })
 
+watch(saving, value => emit('busy', value), { flush: 'sync' })
+watch([() => props.models, topK, threshold, answerModelProfileId, rerankerModelProfileId], () => { saved.value = false })
 onMounted(async () => {
+  if (props.testOnly) return
   try { answerModels.value = await getKnowledgeAnswerModelOptions() }
   catch (value) { error.value = value instanceof Error ? value.message : '无法加载知识库模型档案' }
 })
 
 async function saveDefaults(): Promise<void> {
-  if (saving.value || topK.value < 1 || topK.value > 50 || threshold.value < 0 || threshold.value > 1) return
+  if (saving.value || props.testOnly) return
+  // 接口整组写入，保留另一页的已保存值，避免把隐藏草稿一起提交。
+  const { kb, models } = props
+  const count = models ? kb.retrieval_top_k ?? 5 : topK.value
+  const score = models ? kb.retrieval_threshold ?? 0.2 : threshold.value
+  if (!Number.isInteger(count) || count < 1 || count > 50 || !Number.isFinite(score) || score < 0 || score > 1) return
   saving.value = true
   saved.value = false
   error.value = ''
   try {
-    await saveKnowledgeRetrievalSettings(
-      props.kb.id, topK.value, threshold.value, answerModelProfileId.value || null, rerankerModelProfileId.value || null,
+    const updated = await saveKnowledgeRetrievalSettings(
+      kb.id, count, score,
+      models ? answerModelProfileId.value || null : kb.answer_model_profile_id ?? null,
+      models ? rerankerModelProfileId.value || null : kb.inherit_reranker ? 'inherit' : kb.reranker_model_profile_id ?? null,
     )
-    saved.value = true
+    saved.value = props.models === models
+    emit('saved', updated)
   } catch (value) {
     error.value = value instanceof Error ? value.message : '无法保存检索设置'
   } finally {
@@ -85,37 +96,49 @@ async function search(): Promise<void> {
 <template>
   <section
     class="document-control__panel document-control__retrieval"
-    aria-label="检索测试"
+    :aria-label="testOnly ? '检索测试' : models ? '问答与重排' : '检索与问答'"
     :aria-busy="loading"
   >
     <form
       class="document-control__form"
-      @submit.prevent="search"
+      @submit.prevent="testOnly ? search() : saveDefaults()"
     >
       <header>
-        <h2>检索测试</h2>
-        <p class="document-control__muted">
+        <h2>{{ testOnly ? '检索测试' : models ? '问答与重排' : '检索与问答' }}</h2>
+        <p
+          v-if="!testOnly && !models"
+          class="document-control__muted"
+        >
+          问答与重排模型在「模型配置」中选择。临时调试请使用文件列表旁的检索测试。
+        </p>
+        <p
+          v-if="testOnly"
+          class="document-control__muted"
+        >
           仅在你可查阅的现行版本中查找原文片段，跳过回答生成。编号精确命中的得分显示为「—」。
         </p>
         <p
-          v-if="kb.embedding_model"
+          v-if="!models && kb.embedding_model"
           class="document-control__muted"
         >
           嵌入模型 {{ kb.embedding_model }}<template v-if="kb.embedding_revision">
-            · 版本 {{ kb.embedding_revision }}
+            · 版本 {{ kb.embedding_revision.slice(0, 10) }}
           </template>
         </p>
       </header>
-      <label>测试问题或文件编号
+      <label v-if="testOnly">测试问题或文件编号
         <input
           v-model="query"
           placeholder="例如，来料验收需要哪些记录？"
           maxlength="2000"
           required
-          :disabled="loading || kb.status !== 'ready'"
+          :disabled="saving || loading || kb.status !== 'ready'"
         />
       </label>
-      <div class="document-control__retrieval-params">
+      <div
+        v-if="!models"
+        class="document-control__retrieval-params"
+      >
         <label>返回条数（Top K）
           <input
             v-model.number="topK"
@@ -123,7 +146,7 @@ async function search(): Promise<void> {
             min="1"
             max="50"
             required
-            :disabled="loading || kb.status !== 'ready'"
+            :disabled="saving || loading || kb.status !== 'ready'"
           />
         </label>
         <label>相似度阈值
@@ -134,21 +157,26 @@ async function search(): Promise<void> {
             max="1"
             step="any"
             required
-            :disabled="loading || kb.status !== 'ready'"
+            :disabled="saving || loading || kb.status !== 'ready'"
           />
         </label>
         <button
+          v-if="testOnly"
           type="submit"
           class="document-control__primary"
-          :disabled="loading || kb.status !== 'ready' || !query.trim()"
+          :disabled="saving || loading || kb.status !== 'ready' || !query.trim()"
         >
           {{ loading ? '检索中…' : '开始检索' }}
         </button>
       </div>
-      <div class="document-control__retrieval-params">
+      <div
+        v-if="models"
+        class="document-control__retrieval-params"
+      >
         <label>问答模型
           <select
             v-model="answerModelProfileId"
+            aria-label="问答模型"
             :disabled="saving || loading"
           >
             <option value="">沿用系统文控默认模型</option>
@@ -168,6 +196,7 @@ async function search(): Promise<void> {
         <label>检索重排模型
           <select
             v-model="rerankerModelProfileId"
+            aria-label="检索重排模型"
             :disabled="saving || loading"
           >
             <option value="">关闭二次排序</option>
@@ -185,12 +214,17 @@ async function search(): Promise<void> {
             </option>
           </select>
         </label>
+      </div>
+      <div
+        v-if="!testOnly"
+        class="document-control__actions"
+      >
         <button
-          type="button"
-          :disabled="saving || loading"
-          @click="saveDefaults"
+          type="submit"
+          class="document-control__primary"
+          :disabled="saving || loading || kb.status !== 'ready'"
         >
-          {{ saving ? '保存中…' : '保存为本库模型方案' }}
+          {{ saving ? '保存中…' : models ? '保存问答与重排' : '保存检索参数' }}
         </button>
       </div>
       <p
@@ -198,7 +232,7 @@ async function search(): Promise<void> {
         class="document-control__notice"
         role="status"
       >
-        本库检索、问答和重排配置已保存；问答和重排从下一次请求生效。
+        已保存，下次请求生效。
       </p>
     </form>
     <p

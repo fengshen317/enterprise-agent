@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { ref, toRaw, watch } from 'vue'
 import type { ControlMember, DocumentControlSettings } from '../../api/documentControl'
 
 const props = defineProps<{
@@ -26,10 +26,11 @@ function emptySettings(): DocumentControlSettings {
 }
 
 function reset(): void {
-  settings.value = props.initial ? structuredClone(props.initial) : emptySettings()
+  settings.value = props.initial ? structuredClone(toRaw(props.initial)) : emptySettings()
 }
 
-watch(() => props.initial, reset, { immediate: true, deep: true })
+// 文件队列刷新会返回新的对象，流程内容未变时保留当前编辑。
+watch(() => JSON.stringify(props.initial), reset, { immediate: true })
 
 function setMode(value: 'direct' | 'approval'): void {
   settings.value.publish_mode = value
@@ -68,7 +69,7 @@ function save(): void {
     error.value = '自动发布且要求签收时，至少选择一位签收对象。'
     return
   }
-  emit('save', structuredClone(settings.value))
+  emit('save', structuredClone(toRaw(settings.value)))
 }
 </script>
 
