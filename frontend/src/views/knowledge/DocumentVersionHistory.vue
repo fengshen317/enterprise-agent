@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ApiError } from '../../api/client'
+import { confirmingWrite } from '../../api/documentWrites'
+import { useDocumentRecovery } from './useDocumentRecovery'
 import {
   activateDocumentVersion,
   getDocumentVersionDiff,
@@ -19,6 +21,7 @@ const selected = ref<KnowledgeDocument>()
 const diff = ref<DocumentVersionDiff>()
 const error = ref('')
 const notice = ref('')
+const { pending, track, stop } = useDocumentRecovery()
 const diffError = ref('')
 const loading = ref(false)
 const comparing = ref(false)
@@ -50,17 +53,24 @@ function resetComparison(): void {
 
 async function retryIndex(version: KnowledgeDocument): Promise<void> {
   if (!props.canManage || saving.value || version.original_available === false) return
+  const id = props.document.id
+  stop()
   saving.value = true
   error.value = ''
   notice.value = ''
-  try {
-    await parseKnowledgeDocument(version.id)
-    if (!alive) return
+  function accepted(): void {
+    if (!alive || props.document.id !== id) return
     resetComparison()
     notice.value = `${label(version)} 已提交重新解析。`
-    await load()
+    void load()
+  }
+  try {
+    await parseKnowledgeDocument(version.id)
+    accepted()
   } catch (value) {
-    if (alive) error.value = value instanceof Error ? value.message : '无法重新解析此版本'
+    if (alive && props.document.id === id && !track(value, accepted, message => { error.value = message })) {
+      error.value = value instanceof Error ? value.message : '无法重新解析此版本'
+    }
   } finally {
     saving.value = false
   }
@@ -162,7 +172,7 @@ function diffKind(line: string): string {
   return 'context'
 }
 
-watch(() => props.document.id, () => { void load() }, { immediate: true })
+watch(() => props.document.id, () => { stop(); void load() }, { immediate: true })
 watch([file, summary], () => { uploadId = undefined })
 onBeforeUnmount(() => { alive = false; clearTimeout(refreshTimer) })
 </script>
@@ -199,11 +209,11 @@ onBeforeUnmount(() => { alive = false; clearTimeout(refreshTimer) })
       {{ error }}
     </p>
     <p
-      v-if="notice"
+      v-if="pending || notice"
       class="version-history__notice"
       role="status"
     >
-      {{ notice }}
+      {{ pending || notice }}
     </p>
     <form
       v-if="showUpload && canManage"
@@ -353,7 +363,7 @@ v-for="(line, index) in diff.lines"
             :disabled="saving"
             @click="retryIndex(version)"
           >
-            重新解析
+            {{ confirmingWrite(version.id) ? '正在核对…' : '重新解析' }}
           </button>
         </div>
       </li>

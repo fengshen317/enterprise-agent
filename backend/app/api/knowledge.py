@@ -15,6 +15,7 @@ from starlette.types import Receive, Scope, Send
 from app.api.auth import ScopeDependency
 from app.core.errors import ApplicationError
 from app.schemas.knowledge import (
+    DocumentOperationView,
     DocumentParseInput,
     DocumentReaders,
     KnowledgeAccessMember,
@@ -692,25 +693,42 @@ async def list_document_chunks(
     return await service(request).list_document_chunks(scope, document_id, offset, limit, index_run_id=index_run_id)
 
 
+@router.get("/knowledge-documents/{document_id}/operations/{operation_id}")
+async def document_operation(
+    document_id: UUID,
+    operation_id: UUID,
+    request: Request,
+    response: Response,
+    scope: ScopeDependency,
+) -> DocumentOperationView:
+    """确认本人的写入是否已提交；禁止中间缓存复用未提交状态。"""
+    response.headers["Cache-Control"] = "no-store"
+    return await service(request).operation_status(scope, document_id, operation_id)
+
+
 @router.post("/knowledge-documents/{document_id}/parse", response_model=KnowledgeDocumentView)
 async def parse_document(
     document_id: UUID,
     body: DocumentParseInput,
     request: Request,
     scope: ScopeDependency,
+    idempotency_key: Annotated[UUID | None, Header()] = None,
 ) -> KnowledgeDocumentView:
     """用可选覆盖配置重新解析文档。
 
     Args:
         document_id: 文档标识。
         body: 可选解析覆盖。
+        idempotency_key: 同一次解析请求重试时复用的操作编号。
         request: 当前请求。
         scope: 已验证用户和空间。
 
     Returns:
         文档公开视图。
     """
-    return await service(request).parse(scope, document_id, body.parser_settings, basic_once=body.basic_once)
+    return await service(request).parse(
+        scope, document_id, body.parser_settings, basic_once=body.basic_once, idempotency_key=idempotency_key,
+    )
 
 
 @router.post("/knowledge-documents/{document_id}/delete", status_code=204)

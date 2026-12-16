@@ -6,11 +6,35 @@
   max-width: 1260px;
   color: $ink;
 
-  // 主导航与问答共用；库内导航只承载当前库的目录和操作。
-  &--library { position: relative; max-width: none; min-height: 100dvh; padding: 0 27px 40px 251px; background: #f7f9f6; }
+  // 目录相对库工作台定位，避免右侧长内容滚动时把目录和库设置一起带走。
+  &--library {
+    position: relative; flex: 1; min-height: 0; max-width: none;
+    padding: 0 0 0 $library-directory-width; background: $library-background;
+  }
+  &__library-content {
+    height: 100%; padding: 0 27px 24px; overflow: auto; overscroll-behavior: contain;
+    scroll-padding-top: $library-topbar-height;
+  }
+  &__library-content > &__topbar { position: sticky; top: 0; z-index: 3; background: $library-background; }
+  @media (width > $library-stack-width) {
+    // 长表格只滚动文件行。小窗口或工具区过高时，内容区仍能滚到表格和页尾。
+    &__library-content { display: flex; flex-direction: column; }
+    &__library-content > * { flex-shrink: 0; }
+    // 让键盘定位避开固定的表头和库设置，避免已聚焦的操作被遮住。
+    &__library-content > &__explorer { overscroll-behavior: contain; scroll-padding-bottom: 4.5rem; }
+    &__library-content > &__explorer > :last-child { padding-bottom: 18px; }
+    &__library-content > &__folder-cards {
+      flex-shrink: 1; min-height: $library-folder-height; max-height: 20dvh; overflow-y: auto;
+    }
+    &__library-content > &__table-wrap:has(tbody tr:nth-child(2)) {
+      flex-shrink: 1; min-height: min(12rem, 32dvh); overflow: auto; scroll-padding-top: 3rem;
+    }
+    &__library-content > &__table-wrap th { position: sticky; top: 0; z-index: 1; }
+    &__library-content > &__table-wrap th:last-child { z-index: 2; }
+  }
   &--library &__explorer {
     position: absolute; inset: 0 auto 0 0; display: flex; flex-direction: column; gap: 6px;
-    width: 224px; min-height: 100%; margin: 0; padding: 18px 12px;
+    width: $library-directory-width; min-height: 100%; margin: 0; padding: 18px 12px 0;
     border: 0; border-right: 1px solid #e0e7dc; border-radius: 0;
     background: #edf2eb;
   }
@@ -39,7 +63,7 @@
   & button.document-control__file-link { padding: 0; border: 0; background: transparent; color: $ink; text-align: left; font-weight: 650; }
   & button.document-control__file-link:hover { color: $green; text-decoration: underline; }
 
-  &__topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 61px; margin: 0 -27px; padding: 0 27px; border-bottom: 1px solid #e0e7dc; color: #687b6e; font-size: 12px; }
+  &__topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: $library-topbar-height; margin: 0 -27px; padding: 0 27px; border-bottom: 1px solid #e0e7dc; color: #687b6e; font-size: 12px; }
   &__topbar > a { flex: none; color: #17664f; text-decoration: none; }
   &__breadcrumb { display: flex; align-items: center; gap: 8px; min-width: 0; overflow-x: auto; white-space: nowrap; }
   & &__breadcrumb button { padding: 0; border: 0; background: transparent; color: inherit; font-size: 12px; }
@@ -101,7 +125,7 @@
   &--library &__folder-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }
   &--library &__folder-heading span { font-size: 11px; }
   &--library &__folder-cards { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); margin-bottom: 20px; }
-  &--library &__folder-cards button { min-height: 54px; padding: 10px 12px; border: 1px solid #e0e7dc; border-radius: 7px; background: #fff; font-size: 12px; }
+  &--library &__folder-cards button { min-height: $library-folder-height; padding: 10px 12px; border: 1px solid #e0e7dc; border-radius: 7px; background: #fff; font-size: 12px; }
   &__parse-notice { padding: 11px 12px; margin: 0 0 17px; border-radius: 7px; background: #faf3e1; color: #8d651b; font-size: 12px; }
   &--library &__toolbar { align-items: center; margin-bottom: 10px; }
   &--library &__segments { gap: 3px; }
@@ -338,15 +362,16 @@
     &__heading &__actions { justify-content: flex-start; }
   }
 
-  @media (max-width: 1100px) {
-    &--library { padding: 0 20px 28px; }
+  @media (max-width: $library-stack-width) {
+    &--library { padding: 0; }
+    &__library-content { padding: 0 20px 28px; }
     &--library &__explorer { position: static; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: auto; min-height: 0; margin: 0 -20px 16px; padding: 12px 20px; border-right: 0; border-bottom: 1px solid #e0e7dc; }
     &--library &__tree-title, &--library &__explorer-libraries { grid-column: 1 / -1; }
     &--library &__topbar { margin: 0 -20px; padding-inline: 20px; }
   }
 
   @media (max-width: 760px) {
-    &--library { padding: 0 16px 28px; }
+    &__library-content { padding-inline: 16px; }
     &--library &__explorer { position: static; grid-template-columns: minmax(0, 1fr); width: auto; min-height: 0; padding: 12px; margin: 0 -16px 14px; border-right: 0; border-bottom: 1px solid #e0e7dc; }
     &--library &__folder-list { display: flex; gap: 4px; max-height: none; overflow-x: auto; }
     &--library &__folder-list button { flex: none; width: auto; white-space: nowrap; }

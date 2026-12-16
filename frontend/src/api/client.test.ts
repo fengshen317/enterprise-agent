@@ -99,13 +99,20 @@ it('正文超过读取期限时保留响应头中的诊断编号', async () => {
 })
 
 it.each([
-  { method: 'POST', explicitTimeout: undefined, deadline: 5_000 },
+  { method: 'POST', explicitTimeout: undefined, deadline: 30_000 },
   { method: 'GET', explicitTimeout: 2_000, deadline: 2_000 },
-])('保留 $method 的原默认期限或调用方设置的期限', async ({ method, explicitTimeout, deadline }) => {
+])('保留 $method 的默认期限或调用方设置的期限', async ({ method, explicitTimeout, deadline }) => {
   const fetcher = mockSlowBody(deadline + 1_000)
   const result = expect(requestJson('/api/example', { method }, explicitTimeout)).rejects.toMatchObject({
     isTimeout: true,
   })
   await Promise.all([result, vi.advanceTimersByTimeAsync(deadline)])
+  expect(fetcher).toHaveBeenCalledTimes(1)
+})
+
+it('普通写请求等候超过五秒仍能完成，不自动重复写入', async () => {
+  const fetcher = mockSlowBody(9_000)
+  const result = expect(requestJson('/api/example', { method: 'PUT' })).resolves.toEqual({ items: [] })
+  await Promise.all([result, vi.advanceTimersByTimeAsync(9_000)])
   expect(fetcher).toHaveBeenCalledTimes(1)
 })

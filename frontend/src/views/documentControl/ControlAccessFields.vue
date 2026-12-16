@@ -51,12 +51,29 @@ function label(grant: LibraryGrant): string {
   return props.subjects.users.find(item => item.user_id === grant.subject_id)?.display_name ?? '空间成员'
 }
 
+const beforeManager = ref<LibraryRole[]>()
+
+function toggleRole(role: LibraryRole): void {
+  const selected = selectedRoles.value
+  if (role === 'manager' && !selected.includes(role)) {
+    beforeManager.value = [...selected]
+    selectedRoles.value = roles.map(([key]) => key)
+  } else if (role === 'manager' && beforeManager.value) {
+    selectedRoles.value = beforeManager.value
+    beforeManager.value = undefined
+  } else {
+    selectedRoles.value = selected.includes(role) ? selected.filter(item => item !== role) : [...selected, role]
+  }
+}
+
 function modify(grant: LibraryGrant): void {
+  beforeManager.value = undefined
   subject.value = `${grant.subject_type}:${grant.subject_id}`
   selectedRoles.value = [...grant.roles]
 }
 
 function loadSelectedRoles(): void {
+  beforeManager.value = undefined
   const grant = policy.value.grants.find(item => `${item.subject_type}:${item.subject_id}` === subject.value)
   selectedRoles.value = grant ? [...grant.roles] : ['reader']
 }
@@ -177,6 +194,7 @@ async function submitGroup(): Promise<void> {
           </optgroup>
         </select>
       </label>
+      <small>勾选库管理员会预选全部角色，可逐项取消。只有文控员可以发布文件。</small>
       <div class="document-control__member-grid">
         <label
           v-for="[role, name] in roles"
@@ -184,9 +202,10 @@ async function submitGroup(): Promise<void> {
           :title="definitions[role]"
         >
           <input
-            v-model="selectedRoles"
+            :checked="selectedRoles.includes(role)"
             type="checkbox"
             :value="role"
+            @change="toggleRole(role)"
           />
           {{ name }}
         </label>

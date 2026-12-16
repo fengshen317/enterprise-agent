@@ -34,12 +34,16 @@ const inInbox = computed(() => route.name === 'document-control-inbox')
       </RouterLink>
     </nav>
     <ControlInboxView v-if="inInbox" />
-    <ControlledLibrary
+    <div
       v-else-if="kbId"
       :key="kbId"
-      :kb-id="kbId"
-      :editing-failed="route.query.editing === 'failed'"
-    />
+      class="document-control__library-content"
+    >
+      <ControlledLibrary
+        :kb-id="kbId"
+        :editing-failed="route.query.editing === 'failed'"
+      />
+    </div>
     <ControlCatalog v-else />
   </section>
 </template>

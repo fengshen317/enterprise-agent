@@ -80,6 +80,11 @@ from app.services.system_logs import SystemLogRecorder, emit_system_log, system_
 from app.services.task_runtime import TaskRuntime
 
 logger = logging.getLogger(__name__)
+DOCUMENT_WRITE_ROUTES = frozenset({
+    "/api/knowledge-documents/{document_id}/parse",
+    "/api/document-control/documents/{document_id}/submit",
+    "/api/document-control/documents/{document_id}/release",
+})
 
 
 def create_app(
@@ -290,7 +295,7 @@ def create_app(
             "Content-Type", "X-Request-ID", "X-CSRF-Token", "X-Workspace-ID", "Idempotency-Key", SESSION_SLOT_HEADER,
         ],
         allow_credentials=True,
-        expose_headers=["X-Request-ID", "X-Sequence-Browser-Login"],
+        expose_headers=["X-Request-ID", "X-Sequence-Browser-Login", "Server-Timing"],
     )
 
     @app.middleware("http")
@@ -313,6 +318,8 @@ def create_app(
                 response = await call_next(request)
                 status_code = response.status_code
                 response.headers["X-Request-ID"] = request.state.request_id
+                # 只计到响应头就绪，不把慢链路上的正文传输算作后端业务处理。
+                response.headers.append("Server-Timing", f"app;dur={(perf_counter() - started) * 1000:.2f}")
                 return response
             finally:
                 route = getattr(request.scope.get("route"), "path", None)
@@ -329,10 +336,12 @@ def create_app(
                 )
                 workspace_id = getattr(request.state, "diagnostic_workspace_id", None)
                 run_id = getattr(request.state, "diagnostic_run_id", None)
-                if status_code >= 400 or (workspace_id is not None and run_id is not None):
+                document_write = request.method == "POST" and route in DOCUMENT_WRITE_ROUTES
+                if status_code >= 400 or (workspace_id is not None and (run_id is not None or document_write)):
+                    success_event = "document_write_completed" if document_write else "http_request_accepted"
                     emit_system_log(
                         component="http",
-                        event="http_request_failed" if status_code >= 400 else "http_request_accepted",
+                        event="http_request_failed" if status_code >= 400 else success_event,
                         outcome="error" if status_code >= 500 else "warning" if status_code >= 400 else "success",
                         workspace_id=workspace_id,
                         run_id=run_id,

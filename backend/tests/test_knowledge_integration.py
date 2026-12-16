@@ -680,6 +680,20 @@ async def verify_controlled_lifecycle(app: FastAPI, admin: AsyncClient, native: 
         assert (await reader.get(f"{first_file}/file")).status_code == 404
         released = await admin.post(f"{first_flow}/release", json=recipients)
         assert released.status_code == 204, released.text
+        # 浏览器在首次响应丢失后可能晚于索引完成才重试，不能重复重建现行版。
+        operation = uuid4()
+        headers = {"Idempotency-Key": str(operation)}
+        queued = await admin.post(f"{first_file}/parse", json={}, headers=headers)
+        assert queued.status_code == 200 and queued.json()["status"] == "uploaded"
+        assert await native.process_next()
+        rebuilt = (await admin.get(f"{first_file}/chunks")).json()["index_run_id"]
+        assert rebuilt and rebuilt != inspected["index_run_id"]
+        receipt = (await admin.get(f"{first_file}/operations/{operation}")).json()
+        assert receipt["write_request_id"] == queued.headers["X-Request-ID"]
+        assert receipt["document"]["status"] == "ready" and receipt["document"]["searchable"]
+        replayed = await admin.post(f"{first_file}/parse", json={}, headers=headers)
+        assert replayed.status_code == 200 and replayed.json()["status"] == "ready"
+        assert (await admin.get(f"{first_file}/chunks")).json()["index_run_id"] == rebuilt
         result = (await reader.post(ask_url, json={"question": "QC-LEASE-018"})).json()
         assert result["sources"][0]["document_id"] == first["id"]
 

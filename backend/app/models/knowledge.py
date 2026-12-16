@@ -1,7 +1,7 @@
 """知识库与文档元数据；权限归属由应用数据库维护。"""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -459,6 +459,33 @@ class KnowledgeIndexedChunk(Base):
     content: Mapped[str] = mapped_column(Text)
     positions: Mapped[list[object]] = mapped_column(JSONB)
     identifier_terms: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
+
+
+DocumentOperationKind = Literal["submit", "release", "parse"]
+
+
+class KnowledgeDocumentOperation(Base):
+    """与文档写入同事务提交的操作回执，随物理版本删除。"""
+
+    __tablename__ = "knowledge_document_operations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["document_id", "workspace_id"],
+            ["knowledge_documents.id", "knowledge_documents.workspace_id"],
+            ondelete="CASCADE",
+            name="fk_knowledge_document_operations_document",
+        ),
+        CheckConstraint("operation IN ('submit', 'release', 'parse')", name="operation"),
+    )
+
+    document_id: Mapped[UUID] = mapped_column(primary_key=True)
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    actor_id: Mapped[UUID] = mapped_column(primary_key=True)
+    operation_id: Mapped[UUID] = mapped_column(primary_key=True)
+    write_request_id: Mapped[str | None] = mapped_column(String(32))
+    operation: Mapped[DocumentOperationKind] = mapped_column(String(12))
+    payload_hash: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class KnowledgeDocumentGrant(Base):

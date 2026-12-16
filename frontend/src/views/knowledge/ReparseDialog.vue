@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { confirmingWrite } from '../../api/documentWrites'
+import { useDocumentRecovery } from './useDocumentRecovery'
 import { parseKnowledgeDocument, type KnowledgeBase, type KnowledgeDocument } from '../../api/knowledge'
 import ParserFields from './ParserFields.vue'
 import { parserForm, settingsFromForm, type ParserForm } from './knowledgeUi'
@@ -9,15 +11,20 @@ const emit = defineEmits<{ close: []; done: [] }>()
 const form = ref<ParserForm>(parserForm(props.kb.parser_settings, props.kb.parser_id))
 const saving = ref(false)
 const error = ref('')
+const { pending, track, stop } = useDocumentRecovery()
 
 async function submit(): Promise<void> {
   if (saving.value) return
+  stop()
   saving.value = true; error.value = ''
   try {
     await parseKnowledgeDocument(props.document.id, props.kb.engine === 'native' ? undefined : settingsFromForm(form.value))
     emit('done')
-  } catch (value) { error.value = value instanceof Error ? value.message : '重新解析失败' }
-  finally { saving.value = false }
+  } catch (value) {
+    if (!track(value, () => emit('done'), message => { error.value = message })) {
+      error.value = value instanceof Error ? value.message : '重新解析失败'
+    }
+  } finally { saving.value = false }
 }
 </script>
 
@@ -54,6 +61,13 @@ async function submit(): Promise<void> {
           :show-template="true"
         />
         <p
+          v-if="pending"
+          class="reparse-dialog__hint"
+          role="status"
+        >
+          {{ pending }}
+        </p>
+        <p
           v-if="error"
           class="reparse-dialog__error"
           role="alert"
@@ -73,7 +87,7 @@ async function submit(): Promise<void> {
           class="reparse-dialog__primary"
           :disabled="saving"
         >
-          {{ saving ? '提交中…' : '开始重新解析' }}
+          {{ confirmingWrite(document.id) ? '正在核对…' : saving ? '提交中…' : '开始重新解析' }}
         </button>
       </footer>
     </form>

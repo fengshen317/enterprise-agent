@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { getSystemLog, listSystemLogs, type SystemLogDetail, type SystemLogEvent, type SystemLogPage } from '../api/systemLogs'
 import { useAuthStore } from '../stores/auth'
+import { requestTimings } from '../api/requestTimings'
 import SystemLogsView from './SystemLogsView.vue'
 
 vi.mock('../api/systemLogs', async importOriginal => ({
@@ -68,6 +69,34 @@ async function setup(role: 'admin' | 'member' = 'admin') {
   await flushPromises()
   return { wrapper, auth, router }
 }
+
+it('仅管理员可对照标签页总耗时和应用耗时，缺少响应时不推测服务端耗时', async () => {
+  const { wrapper } = await setup()
+  try {
+    expect(wrapper.find('.system-logs__timings').exists()).toBe(false)
+    requestTimings.value = [
+      { time: Date.now(), action: '重新解析', status: 200, requestId: 'trace1', totalMs: 5900, serverMs: 33, timedOut: false },
+      { time: Date.now(), action: '发布版本', status: 0, requestId: null, totalMs: 30000, serverMs: null, timedOut: true },
+      { time: Date.now(), action: '核对操作', status: 200, requestId: 'verify', writeRequestId: 'first',
+        totalMs: 29, serverMs: 5, timedOut: false },
+    ]
+    await flushPromises()
+    const rows = wrapper.findAll('.system-logs__timings tbody tr')
+    expect(rows[0].text()).toContain('5867')
+    expect(rows[0].text()).toContain('trace1')
+    expect(rows[1].text()).toContain('超时')
+    expect(rows[1].findAll('td')[4].text()).toBe('—')
+    await rows[2].get('button').trigger('click')
+    await flushPromises()
+    expect(listSystemLogs).toHaveBeenLastCalledWith(expect.objectContaining({ q: 'first' }))
+    const member = await setup('member')
+    expect(member.wrapper.find('.system-logs__timings').exists()).toBe(false)
+    member.wrapper.unmount()
+  } finally {
+    requestTimings.value = []
+    wrapper.unmount()
+  }
+})
 
 it('按编号、时间、来源、级别和结果查询，并在筛选后使用新游标', async () => {
   const { wrapper } = await setup()

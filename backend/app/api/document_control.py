@@ -3,7 +3,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Header, Query, Request, Response
 
 from app.api.auth import ScopeDependency
 from app.api.knowledge import service as knowledge_service
@@ -109,9 +109,10 @@ async def submit_document(
     body: DocumentControlSubmit,
     request: Request,
     scope: ScopeDependency,
+    idempotency_key: Annotated[UUID | None, Header()] = None,
 ) -> Response:
     """管理者指定审核人并发起审核。"""
-    await service(request).submit(scope, document_id, body.reviewer_id)
+    await service(request).submit(scope, document_id, body.reviewer_id, idempotency_key=idempotency_key)
     return Response(status_code=204)
 
 
@@ -153,9 +154,12 @@ async def release_document(
     body: DocumentControlRelease,
     request: Request,
     scope: ScopeDependency,
+    idempotency_key: Annotated[UUID | None, Header()] = None,
 ) -> Response:
     """管理者发布已批准版本并指定收件人。"""
-    await service(request).release(scope, document_id, body.recipient_ids, body.scheduled_at)
+    await service(request).release(
+        scope, document_id, body.recipient_ids, body.scheduled_at, idempotency_key=idempotency_key,
+    )
     return Response(status_code=204)
 
 

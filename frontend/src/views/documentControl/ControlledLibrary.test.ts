@@ -2,9 +2,10 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
-  type LibraryWorkflow, getLibraryWorkflow, listControlActivity, reassignControlTask, submitControlledVersion,
+  type LibraryWorkflow, getLibraryWorkflow, listControlActivity, releaseControlledVersion, reassignControlTask, submitControlledVersion,
 } from '../../api/documentControl'
 import * as knowledge from '../../api/knowledge'
+import { UnconfirmedWrite } from '../../api/documentWrites'
 import { listKnowledgeDrafts } from '../../api/knowledgeEditing'
 import { getLibraryPermissions, setLibraryOnlineEditing, updateLibraryPermissions } from '../../api/knowledgePermissions'
 import { useAuthStore } from '../../stores/auth'
@@ -22,6 +23,7 @@ vi.mock('../../api/documentControl', async importOriginal => ({
   getControlInbox: vi.fn(async () => ({ reviews: [], receipts: [], reminders: [] })),
   listControlActivity: vi.fn(),
   submitControlledVersion: vi.fn(),
+  releaseControlledVersion: vi.fn(),
   reassignControlTask: vi.fn(),
 }))
 vi.mock('../../api/knowledge', async importOriginal => ({
@@ -387,6 +389,62 @@ it('失败草稿可以单独使用基础解析', async () => {
     expect(knowledge.parseKnowledgeDocument).toHaveBeenCalledWith('v3', undefined, true)
   } finally {
     view.unmount()
+  }
+})
+
+it('重解析断网后区分上一次成功和本次待确认，恢复时仅查回执并刷新进度', async () => {
+  const check = vi.fn(async () => ({ operation: 'parse' as const, document: { ...draft, status: 'uploaded', progress: 0 } }))
+  vi.mocked(knowledge.parseKnowledgeDocument).mockRejectedValueOnce(new UnconfirmedWrite('parse', check))
+  const view = openLibrary()
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text().startsWith('待处理版本'))!.trigger('click')
+    await view.findAll('tbody button').find(button => button.text() === '查看原文')!.trigger('click')
+    await flushPromises()
+    await view.findAll('dialog button').find(button => button.text() === '重新解析')!.trigger('click')
+    await flushPromises()
+    const panel = view.get('[aria-label="解析诊断"]')
+    expect(panel.text()).toContain('待确认')
+    expect(panel.text()).not.toContain('100%')
+    expect(panel.find('[role="alert"]').exists()).toBe(false)
+    window.dispatchEvent(new Event('online'))
+    window.dispatchEvent(new Event('online'))
+    await flushPromises()
+    expect(panel.text()).toContain('等待解析')
+    expect(panel.text()).not.toContain('待确认')
+    expect(panel.get('progress').attributes('value')).toBe('0')
+    window.dispatchEvent(new Event('online'))
+    expect(check).toHaveBeenCalledTimes(1)
+    expect(knowledge.parseKnowledgeDocument).toHaveBeenCalledTimes(1)
+  } finally { view.unmount() }
+})
+
+it('断网后定时核对，切换版本会取消尚未完成的补查', async () => {
+  vi.useFakeTimers()
+  const check = vi.fn((signal?: AbortSignal) => new Promise<null>(resolve => {
+    signal?.addEventListener('abort', () => resolve(null), { once: true })
+  }))
+  vi.mocked(knowledge.parseKnowledgeDocument).mockRejectedValueOnce(new UnconfirmedWrite('parse', check))
+  const view = openLibrary()
+  try {
+    await flushPromises()
+    await view.findAll('button').find(button => button.text().startsWith('待处理版本'))!.trigger('click')
+    await view.findAll('tbody button').find(button => button.text() === '查看原文')!.trigger('click')
+    await flushPromises()
+    await view.findAll('dialog button').find(button => button.text() === '重新解析')!.trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(check).toHaveBeenCalledTimes(1)
+    await view.get('dialog select').setValue('v2')
+    await flushPromises()
+    expect(check.mock.calls[0][0]?.aborted).toBe(true)
+    expect(view.get('[aria-label="解析诊断"]').text()).not.toContain('待确认')
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(200_000)
+    expect(check).toHaveBeenCalledTimes(1)
+  } finally {
+    view.unmount()
+    vi.useRealTimers()
   }
 })
 
@@ -818,5 +876,61 @@ it('基础解析下直接选用系统档案，不自动开启视觉服务或重�
     expect(knowledge.saveNativeParseSettings).toHaveBeenCalledWith('quality', expect.objectContaining({
       image_policy: expect.objectContaining({ mode: 'basic', vision: id, ocr: id, multimodal: null }),
     }))
+  } finally { view.unmount() }
+})
+
+it.each(['manager', 'publisher', 'draft', 'receipt', 'scheduled', 'offline-submit', 'offline-release'])('直接发布列表按权限和版本分流 %s', async scenario => {
+  const isDraft = scenario === 'draft' || scenario === 'offline-submit'
+  if (scenario === 'offline-submit') vi.mocked(submitControlledVersion).mockRejectedValueOnce(
+    new UnconfirmedWrite('submit', async () => ({ operation: 'submit' })))
+  if (scenario === 'offline-release') vi.mocked(releaseControlledVersion).mockRejectedValueOnce(
+    new UnconfirmedWrite('release', async () => ({ operation: 'release' })))
+  vi.mocked(knowledge.getKnowledgeBase).mockResolvedValue({
+    ...library, capabilities: scenario === 'manager' ? ['read', 'manage'] : ['read', 'publish', 'contribute'],
+  })
+  vi.mocked(getLibraryWorkflow).mockResolvedValue({
+    ...workflow,
+    revisions: [{ ...workflow.revisions[0], status: isDraft ? 'draft' : 'approved',
+      scheduled_release_status: scenario === 'scheduled' ? 'queued' : null }],
+    settings: {
+      publish_mode: 'direct', nodes: [], release_mode: 'manual', allow_scheduled_release: true,
+      require_publisher_distinct: false, require_acknowledgment: scenario === 'receipt',
+      auto_release_actor_id: null, auto_release_recipient_ids: [],
+    },
+  })
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    const button = view.find('.document-control__publish')
+    if (scenario === 'scheduled') {
+      expect(view.text()).toContain('待生效')
+      expect(button.exists()).toBe(false)
+      return
+    }
+    if (!isDraft) expect(view.text()).toContain('V3 · 待发布')
+    if (scenario === 'manager') {
+      expect(button.attributes('disabled')).toBeDefined()
+      expect(view.text()).toContain('需文控员权限')
+      return
+    }
+    await button.trigger('click')
+    await flushPromises()
+    if (scenario.startsWith('offline-')) {
+      expect(view.text()).toContain('自动核对')
+      window.dispatchEvent(new Event('online'))
+      await flushPromises()
+      expect(view.text()).toContain(isDraft ? '已确认提交' : '已确认发布')
+      expect(view.text()).not.toContain('自动核对')
+      expect(releaseControlledVersion).toHaveBeenCalledTimes(isDraft ? 0 : 1)
+      expect(submitControlledVersion).toHaveBeenCalledTimes(isDraft ? 1 : 0)
+      return
+    }
+    if (scenario === 'receipt') {
+      expect(releaseControlledVersion).not.toHaveBeenCalled()
+      expect(view.find('dialog').exists()).toBe(true)
+      return
+    }
+    if (scenario === 'draft') expect(submitControlledVersion).toHaveBeenCalledWith('v3', '')
+    expect(releaseControlledVersion).toHaveBeenCalledWith('v3', [])
   } finally { view.unmount() }
 })

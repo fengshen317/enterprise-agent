@@ -1,4 +1,5 @@
 import { ApiError, requestForm, requestJson, scopedApiUrl } from './client'
+import { writeDocument } from './documentWrites'
 import type { LibraryCapability, LibraryPolicy } from './knowledgePermissions'
 
 export type KnowledgeVisibility = 'workspace' | 'private'
@@ -322,7 +323,7 @@ function parseBase(value: unknown): KnowledgeBase {
   return { ...(value as unknown as KnowledgeBase), parser_settings: parseParser(value.parser_settings) }
 }
 
-function parseDocument(value: unknown): KnowledgeDocument {
+export function parseDocument(value: unknown): KnowledgeDocument {
   if (!record(value) || typeof value.id !== 'string' || typeof value.kb_id !== 'string' || typeof value.name !== 'string' || typeof value.mime !== 'string' || typeof value.size !== 'number' || typeof value.sha256 !== 'string' || typeof value.status !== 'string' || !nullableString(value.error_code) || typeof value.progress !== 'number' || !nullableString(value.error_message) || typeof value.chunk_count !== 'number' || typeof value.token_count !== 'number' || typeof value.created_at !== 'string' || typeof value.updated_at !== 'string') return invalid()
   return value as unknown as KnowledgeDocument
 }
@@ -591,7 +592,7 @@ export async function activateDocumentVersion(id: string, expectedCurrentId: str
 
 export async function parseKnowledgeDocument(id: string, parserSettings?: ParserSettings, basicOnce = false): Promise<KnowledgeDocument> {
   const body = basicOnce ? { basic_once: true } : parserSettings ? { parser_settings: parserSettings } : {}
-  return parseDocument(await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/parse', { method: 'POST', body: JSON.stringify(body) }))
+  return parseDocument(await writeDocument(id, 'parse', body))
 }
 
 export async function deleteKnowledgeDocument(id: string): Promise<void> {

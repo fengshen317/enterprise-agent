@@ -2,7 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { ApiError } from '../../api/client'
-import { canSubmitControlRevision, getLibraryWorkflow, listControlActivity, revisionLabels, saveLibraryControlSettings, submitControlledVersion, type ControlActivity, type DocumentControlSettings, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
+import { confirmingWrite, UnconfirmedWrite } from '../../api/documentWrites'
+import { useDocumentRecovery } from '../knowledge/useDocumentRecovery'
+import { canSubmitControlRevision, getLibraryWorkflow, listControlActivity, releaseControlledVersion, revisionLabels, saveLibraryControlSettings, submitControlledVersion, type ControlActivity, type DocumentControlSettings, type LibraryWorkflow, type RevisionStatus } from '../../api/documentControl'
 import { createKnowledgeFolder, deleteKnowledgeFolder, getKnowledgeBase, getKnowledgeVisualProfileChoices, getKnowledgeDocument, listAllKnowledgeBases, listKnowledgeDocuments, listKnowledgeFolders, moveKnowledgeDocument, moveKnowledgeDocuments, renameKnowledgeFolder, reparseAllDocuments, saveNativeParseSettings, type KnowledgeBase, type KnowledgeDocument, type KnowledgeFolder, type KnowledgeVisualProfileChoice } from '../../api/knowledge'
 import { createKnowledgeDraft, listKnowledgeDrafts, uploadKnowledgeDraft, type KnowledgeDraft } from '../../api/knowledgeEditing'
 import type { LibraryCapability } from '../../api/knowledgePermissions'
@@ -154,6 +156,11 @@ const readersDocument = ref<KnowledgeDocument>()
 const reviewDocumentId = ref<string>()
 const reviewBusy = ref(false)
 const reviewError = ref('')
+const publishingId = ref('')
+const publishRecovery = useDocumentRecovery()
+const reviewRecovery = useDocumentRecovery()
+const { pending: publishPending } = publishRecovery
+const { pending: reviewPending } = reviewRecovery
 
 const drafts = ref<KnowledgeDraft[]>([])
 const draftError = ref('')
@@ -244,10 +251,71 @@ function handlerFor(file: KnowledgeDocument): string {
   }
   return file.uploaded_by_name || '编制人'
 }
+const directMode = computed(() => workflow.value?.settings?.publish_mode === 'direct')
+
+function directVersion(file: KnowledgeDocument): boolean {
+  const revision = revisions.value.get(file.id)
+  // 已进入审批的版本保留原流程，即使库后来切换成了直接发布。
+  return directMode.value && !revision?.reviewer_id && !revision?.approval_nodes?.length
+}
+
+const publishLabels = { blocked: '发布', review: '查看并发布', recipients: '选择签收人', direct: '直接发布', none: '' } as const
+function publishAction(file: KnowledgeDocument): keyof typeof publishLabels {
+  const revision = revisions.value.get(file.id)
+  if (!revision || ['queued', 'processing'].includes(revision.scheduled_release_status ?? '')) return 'none'
+  if (revision.status !== 'approved' && !(canPublish.value && directVersion(file) && canSubmitReview(file))) return 'none'
+  if (!canPublish.value) return 'blocked'
+  if (!directVersion(file) || revision.scheduled_release_status === 'failed') return 'review'
+  if (workflow.value?.settings?.require_acknowledgment) return revision.status === 'approved' ? 'recipients' : 'none'
+  return 'direct'
+}
+
+async function publishFromList(file: KnowledgeDocument): Promise<void> {
+  const action = publishAction(file)
+  if (action === 'none' || !canPublish.value || reviewBusy.value || loading.value) return
+  if (action !== 'direct') return openVersion(file.id)
+  publishRecovery.stop()
+  publishingId.value = file.id
+  reviewBusy.value = true
+  notice.value = ''
+  error.value = ''
+  const current = () => alive && props.kbId === file.kb_id
+  let submitted = false
+  try {
+    if (controlCategory(file) !== 'approved') {
+      await submitControlledVersion(file.id, '')
+      if (!current()) return
+      submitted = true
+    }
+    await releaseControlledVersion(file.id, [])
+    if (!current()) return
+    notice.value = file.name + ' 已发布为现行版。'
+    await load()
+  } catch (value) {
+    if (!current()) return
+    if (value instanceof UnconfirmedWrite) {
+      // 迟到的提交流程回执只刷新列表，避免用户离开操作后继续发放文件。
+      publishRecovery.track(value, () => {
+        if (!current()) return
+        notice.value = file.name + (value.operation === 'submit' ? ' 已确认提交，请继续发布。' : ' 已确认发布。')
+        void load()
+      }, message => { error.value = message })
+      return
+    }
+    // 提交与生效是两次独立事务，刷新后可以从待发布状态继续。
+    await load()
+    error.value = (submitted ? '已提交，发布未确认。' : '') + (value instanceof Error ? value.message : '请核对文件状态后重试。')
+  } finally {
+    publishingId.value = ''
+    reviewBusy.value = false
+  }
+}
+
 function progressFor(file: KnowledgeDocument): string {
   const revision = revisions.value.get(file.id)
-  if (revision?.status === 'approved' && revision.scheduled_release_status === 'queued') return '待生效'
+  if (revision?.status === 'approved' && ['queued', 'processing'].includes(revision.scheduled_release_status ?? '')) return '待生效'
   if (revision?.status === 'approved' && revision.scheduled_release_status === 'failed') return '预约失败'
+  if (revision?.status === 'approved' && directVersion(file)) return '待发布'
   if (revision?.status === 'review' && revision.current_node_name) return revision.current_node_name
   if (listRevisionStatus(file) === 'ready-for-review' && workflow.value?.settings?.publish_mode === 'direct') return '待提交'
   return listRevisionLabels[listRevisionStatus(file)]
@@ -685,6 +753,8 @@ watch([previewKey, sampleDocument], () => {
 
 })
 watch(() => props.kbId, () => {
+  publishRecovery.stop()
+  reviewRecovery.stop()
   sampleDocument.value = undefined
   sampleImage.value = undefined
   previewResult.value = previewError.value = ''
@@ -819,17 +889,23 @@ async function submitReview(reviewerId: string): Promise<void> {
   const file = reviewTarget.value
   if (!file || reviewBusy.value) return
   const reassigning = reassignReview.value
+  reviewRecovery.stop()
   reviewBusy.value = true
   reviewError.value = ''
-  try {
-    await submitControlledVersion(file.id, reviewerId)
-    if (!alive) return
+  function accepted(): void {
+    if (!alive || reviewDocumentId.value !== file?.id) return
     reviewDocumentId.value = undefined
     notice.value = reassigning ? '已改派审批人。'
       : workflow.value?.settings?.publish_mode === 'direct' ? '已提交待发布。' : '已提交审批。'
-    await load()
+    void load()
+  }
+  try {
+    await submitControlledVersion(file.id, reviewerId)
+    accepted()
   } catch (value) {
-    if (alive) reviewError.value = value instanceof Error ? value.message : '提交文件流程失败，请重试。'
+    if (alive && !reviewRecovery.track(value, accepted, message => { reviewError.value = message })) {
+      reviewError.value = value instanceof Error ? value.message : '提交文件流程失败，请重试。'
+    }
   } finally {
     reviewBusy.value = false
   }
@@ -1004,11 +1080,11 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       <span>目录 {{ folders.length }}</span>
     </div>
     <p
-      v-if="notice"
+      v-if="publishPending || notice"
       class="document-control__notice"
       role="status"
     >
-      {{ notice }}
+      {{ publishPending || notice }}
     </p>
     <p
       v-if="kb.status !== 'ready'"
@@ -1205,7 +1281,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         aria-label="按文控状态筛选"
       >
         <button
-          v-for="filter in ([['all', '全部'], ['review', '待审核'], ['approved', '已批准'], ['published', '已发布'], ['draft', '草稿']] as const)"
+          v-for="filter in ([['all', '全部'], ['review', '待审核'], ['approved', directMode ? '待发布' : '已批准'], ['published', '已发布'], ['draft', '草稿']] as const)"
           :key="filter[0]"
           type="button"
           :aria-pressed="controlFilter === filter[0]"
@@ -2333,10 +2409,21 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                   class="document-control__open-original"
                   @click="openVersion(file.id)"
                 >
-                  {{ canPublish && controlCategory(file) === 'approved' ? '查看并发布' : '查看原文' }}
+                  查看原文
                 </button>
+                <div v-if="publishAction(file) !== 'none'">
+                  <button
+                    class="document-control__primary document-control__publish"
+                    type="button"
+                    :disabled="!canPublish || reviewBusy || loading"
+                    @click="publishFromList(file)"
+                  >
+                    {{ publishingId === file.id ? confirmingWrite(file.id) ? '正在核对…' : '正在发布…' : publishLabels[publishAction(file)] }}
+                  </button>
+                  <small v-if="!canPublish">需文控员权限</small>
+                </div>
                 <button
-                  v-if="canSubmitReview(file)"
+                  v-else-if="canSubmitReview(file)"
                   type="button"
                   class="document-control__primary"
                   :disabled="reviewBusy || loading"
@@ -2492,11 +2579,18 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     :title="reassignReview ? '改派审批人' : workflow?.settings?.publish_mode === 'direct' ? '提交发布' : '提交审批'"
     compact
     :busy="reviewBusy"
-    @close="reviewDocumentId = undefined"
+    @close="reviewRecovery.stop(); reviewDocumentId = undefined"
   >
     <p class="document-control__review-target">
       <strong>{{ reviewTarget.name }}</strong>
       <span class="document-control__badge">V{{ reviewTarget.version_number ?? 1 }}</span>
+    </p>
+    <p
+      v-if="reviewPending"
+      class="document-control__muted"
+      role="status"
+    >
+      {{ reviewPending }}
     </p>
     <p
       v-if="reviewError"
@@ -2509,6 +2603,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       :key="reviewTarget.id"
       :members="reviewerCandidates"
       :busy="reviewBusy"
+      :confirming="confirmingWrite(reviewTarget.id)"
       :reassign="reassignReview"
       :configured="!!workflow?.settings"
       :publish-mode="workflow?.settings?.publish_mode"

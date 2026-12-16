@@ -1,4 +1,5 @@
 import { ApiError, requestJson } from './client'
+import { writeDocument } from './documentWrites'
 
 export const revisionLabels = {
   draft: '草稿',
@@ -311,8 +312,8 @@ async function write(path: string, body: object): Promise<void> {
   await requestJson(basePath + path, { method: 'POST', body: JSON.stringify(body) })
 }
 
-export function submitControlledVersion(id: string, reviewerId: string): Promise<void> {
-  return write(`/documents/${encodeURIComponent(id)}/submit`, { reviewer_id: reviewerId || null })
+export async function submitControlledVersion(id: string, reviewerId: string): Promise<void> {
+  await writeDocument(id, 'submit', { reviewer_id: reviewerId || null })
 }
 
 export async function saveLibraryControlSettings(
@@ -344,9 +345,9 @@ export function reassignControlTask(
   })
 }
 
-export function releaseControlledVersion(id: string, recipientIds: string[], scheduledAt?: string | null): Promise<void> {
-  return write(`/documents/${encodeURIComponent(id)}/release`, {
-    recipient_ids: recipientIds, scheduled_at: scheduledAt ?? null,
+export async function releaseControlledVersion(id: string, recipientIds: string[], scheduledAt?: string | null): Promise<void> {
+  await writeDocument(id, 'release', {
+    recipient_ids: [...recipientIds].sort(), scheduled_at: scheduledAt ?? null,
   })
 }
 

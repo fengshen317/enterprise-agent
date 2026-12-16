@@ -107,6 +107,7 @@ function save(): void {
             @change="setMode('direct')"
           />
           直接发布
+          <small>跳过审批。具有文控员权限的编制人可直接发布，其他编制人提交后由文控员发布。</small>
         </label>
       </fieldset>
 

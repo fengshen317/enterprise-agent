@@ -27,6 +27,7 @@ from app.models.knowledge import (
     KnowledgeBase,
     KnowledgeDocument,
     KnowledgeDocumentGrant,
+    KnowledgeDocumentOperation,
     KnowledgeFolder,
     KnowledgeIndexedChunk,
     KnowledgeIndexRun,
@@ -39,6 +40,7 @@ from app.models.knowledge_editing import KnowledgeEditDraft
 from app.schemas.auth import ResourceScope
 from app.schemas.knowledge import (
     MAX_RESTRICTED_DOCUMENTS,
+    DocumentOperationView,
     DocumentParseInput,
     DocumentReaders,
     KnowledgeAccessMember,
@@ -76,6 +78,7 @@ from app.schemas.knowledge import (
 )
 from app.services.auth import require_membership
 from app.services.config_service import ConfigService
+from app.services.document_operations import DocumentWrite
 from app.services.image_understanding import ImagePolicy
 from app.services.knowledge_figures import retrieval_positions
 from app.services.knowledge_migration import (
@@ -2099,9 +2102,28 @@ class KnowledgeService:
             await self._require_document_read(session, scope, kb, doc)
             return self._document_view(doc)
 
+    async def operation_status(
+        self, scope: ResourceScope, document_id: UUID, operation_id: UUID,
+    ) -> DocumentOperationView:
+        """先读已提交回执，再读取有权查看的当前版本，避免返回提交前的旧解析状态。"""
+        async with self.factory() as session:
+            receipt = await session.get(
+                KnowledgeDocumentOperation, (document_id, scope.workspace_id, scope.user_id, operation_id),
+            )
+            doc = await self._document(session, scope, document_id)
+            kb = await self._kb(session, scope, doc.kb_id)
+            await self._require_document_read(session, scope, kb, doc)
+            if receipt is None:
+                return DocumentOperationView()
+            return DocumentOperationView(
+                operation=receipt.operation,
+                write_request_id=receipt.write_request_id,
+                document=self._document_view(doc) if receipt.operation == "parse" else None,
+            )
+
     async def parse(
         self, scope: ResourceScope, document_id: UUID, parser_settings: ParserSettings | None,
-        *, basic_once: bool = False,
+        *, basic_once: bool = False, idempotency_key: UUID | None = None,
     ) -> KnowledgeDocumentView:
         """重新写配置并触发解析；失败保留可重试状态。
 
@@ -2110,6 +2132,7 @@ class KnowledgeService:
             document_id: 文档标识。
             parser_settings: 可选本次解析覆盖。
             basic_once: 本次只使用原生解析和本地 OCR。
+            idempotency_key: 同一操作的重试编号。
 
         Returns:
             文档公开视图。
@@ -2123,6 +2146,14 @@ class KnowledgeService:
             await self._require_document_read(session, scope, kb, doc)
             if basic_once and kb.backend != "native":
                 raise ApplicationError("NATIVE_REQUIRED", "仅原生知识库支持单次基础解析", 422)
+            write = DocumentWrite(scope, document_id, idempotency_key, "parse", {
+                "basic_once": basic_once,
+                "parser_settings": parser_settings.model_dump(mode="json") if parser_settings else None,
+            })
+            if await write.replayed(session):
+                # 等待库行锁时，原请求可能已入队，甚至已被后台完成。
+                await session.refresh(doc)
+                return self._document_view(doc)
             if kb.backend == "native":
                 self._native_service()
                 queued = await session.get(KnowledgeDocument, document_id, with_for_update=True, populate_existing=True)
@@ -2148,6 +2179,7 @@ class KnowledgeService:
                     queued.updated_at = datetime.now(UTC)
                     if queued.preview_status == "failed":
                         queued.preview_status = None
+                write.record(session)
                 return self._document_view(queued)
             dataset_id = self._dataset_for(kb, doc)
             if not dataset_id or not doc.ragflow_document_id:
@@ -2165,6 +2197,7 @@ class KnowledgeService:
                 await self.client.parse_documents(dataset_id, [remote_document_id])
                 doc.status, doc.parse_config, doc.progress = "parsing", base, 0.0
                 doc.error_code, doc.error_message = None, None
+                write.record(session)
             except ApplicationError as exc:
                 doc.status, doc.error_code = "failed", exc.code
                 failure = exc

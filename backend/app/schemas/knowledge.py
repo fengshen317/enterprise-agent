@@ -456,6 +456,14 @@ class KnowledgeDocumentView(BaseModel):
     updated_at: datetime
 
 
+class DocumentOperationView(BaseModel):
+    """未看到提交回执时返回空操作，不能据此认定失败。"""
+
+    operation: Literal["submit", "release", "parse"] | None = None
+    write_request_id: str | None = None
+    document: KnowledgeDocumentView | None = None
+
+
 class KnowledgeFolderInput(BaseModel):
     """创建或重命名目录的请求。"""
 

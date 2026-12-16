@@ -46,6 +46,7 @@ RELATED_LIMIT = 100
 _EVENT_COMPONENTS: dict[str, set[Component]] = {
     "http_request_accepted": {"http"},
     "http_request_failed": {"http"},
+    "document_write_completed": {"http"},
     "run_started": {"run"},
     "run_finished": {"run"},
     "tool_finished": {"tool", "connector"},
@@ -74,6 +75,7 @@ _ROUTE_SEGMENTS = frozenset(
     ready reparse-documents retrieval-test run runs schedules skills status system-logs tasks test tool-calls tools
     trace unbind versions wechat wechat-push workspaces yangjibao
     feishu dingtalk qq apps bind-code binding push-channels
+    document-control submit release operations {operation_id}
     {account_id} {action} {agent_id} {approval_id} {conversation_id} {document_id} {event_id} {id} {kb_id} {key}
     {run_id} {schedule_id} {session_id} {skill_id} {task_id} {user_id}
     """.split()
@@ -112,6 +114,7 @@ _HTTP_DETAILS = {"route", "method", "status_code"}
 _DETAIL_FIELDS = {
     "http_request_accepted": _HTTP_DETAILS,
     "http_request_failed": _HTTP_DETAILS,
+    "document_write_completed": _HTTP_DETAILS,
     "run_finished": {"run_status", "channel"},
     "run_started": {"channel"},
     "tool_finished": _CONNECTOR_DETAILS,
@@ -147,6 +150,11 @@ class _LogScope:
 
 _EMPTY_SCOPE: Final = _LogScope()
 _scope: ContextVar[_LogScope] = ContextVar("system_log_scope", default=_EMPTY_SCOPE)
+
+
+def current_request_id() -> str | None:
+    """读取服务端生成的请求编号，非 HTTP 调用允许没有关联编号。"""
+    return _scope.get().request_id
 
 
 def _uuid(value: UUID | str | None) -> UUID | None:

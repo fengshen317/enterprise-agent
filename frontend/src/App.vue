@@ -14,7 +14,8 @@ const workspaceSelect = ref<HTMLSelectElement | null>(null)
 const workspaceAdmin = computed(() => auth.activeWorkspace?.role === 'admin' && auth.activeWorkspace.status === 'active')
 const canManage = computed(() => workspaceAdmin.value || auth.session?.system_admin === true)
 const title = computed(() => String(route.meta.title ?? '问答'))
-const conversationOpen = computed(() => route.name === 'chat' && Boolean(route.params.conversationId))
+const fixedViewport = computed(() => route.name === 'controlled-library'
+  || (route.name === 'chat' && Boolean(route.params.conversationId)))
 const links = [
   { path: '/chat', title: '问答', icon: 'chat' },
   { path: '/document-control', title: '知识库', icon: 'documentControl' },
@@ -71,7 +72,7 @@ async function changeWorkspace(event: Event): Promise<void> {
     class="workspace"
     :class="{
       'workspace--menu-open': menuOpen,
-      'workspace--conversation': conversationOpen,
+      'workspace--fixed': fixedViewport,
     }"
     @keydown.esc="menuOpen && toggleMenu()"
   >

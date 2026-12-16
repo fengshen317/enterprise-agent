@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { confirmingWrite } from '../../api/documentWrites'
+import { useDocumentRecovery } from '../knowledge/useDocumentRecovery'
 import {
   acknowledgeControlIssue, getLibraryWorkflow, canSubmitControlRevision, decideControlledVersion, reassignControlTask, releaseControlledVersion, resendControlledVersion, sendControlReminder, waiveControlReceipt, revisionLabels, submitControlledVersion,
   type ApprovalNodeProgress, type LibraryWorkflow, type ReceiptTask, type ReviewTask, type RevisionStatus,
 } from '../../api/documentControl'
 import {
-  getDocumentPreviewPageCount, getDocumentVersionDiff, getKnowledgeDocument, listDocumentVersions, parseKnowledgeDocument,
+  getDocumentPreviewPageCount, getDocumentVersionDiff, getKnowledgeDocument, listDocumentVersions, parseDocument, parseKnowledgeDocument,
   type DocumentVersionDiff, type KnowledgeDocument,
 } from '../../api/knowledge'
 import { getOfficeComparison, type OfficeComparison } from '../../api/knowledgeEditing'
@@ -164,6 +166,16 @@ const historyError = ref('')
 const actionError = ref('')
 const parseError = ref('')
 const parseNotice = ref('')
+const actionRecovery = useDocumentRecovery()
+const parseRecovery = useDocumentRecovery()
+const { pending: actionPending } = actionRecovery
+const { pending: parsePending } = parseRecovery
+const retrying = ref(false)
+const retryStage = computed(() => {
+  if (parsePending.value) return '重新解析待确认'
+  if (!retrying.value || !selected.value) return ''
+  return confirmingWrite(selected.value.id, 'parse') ? '正在核对重新解析结果…' : '正在提交重新解析…'
+})
 const busy = ref(false)
 const retryDiff = ref(0)
 const comment = ref('')
@@ -202,7 +214,7 @@ const staleStatus = ref(false)
 const chunkSummary = computed(() => {
   const doc = selected.value
   if (!doc) return ''
-  if (doc.status === 'failed' || documentProcessing(doc.status)) {
+  if (retryStage.value || doc.status === 'failed' || documentProcessing(doc.status)) {
     return doc.chunk_count ? '上次成功 ' + doc.chunk_count + ' 个分块' : '暂无成功分块'
   }
   return doc.chunk_count + ' 个分块'
@@ -245,6 +257,8 @@ async function load(): Promise<void> {
 }
 
 function selectVersion(event: Event): void {
+  actionRecovery.stop()
+  parseRecovery.stop()
   const value = (event.target as HTMLSelectElement).value
   selected.value = versions.value.find(item => item.id === value)
   tab.value = 'original'
@@ -351,13 +365,18 @@ function moveChange(direction: -1 | 1): void {
 
 async function perform(action: () => Promise<void>, notice: string): Promise<void> {
   if (busy.value) return
+  const id = selected.value?.id
+  actionRecovery.stop()
   busy.value = true
   actionError.value = ''
   try {
     await action()
-    if (alive) emit('updated', notice)
+    if (alive && selected.value?.id === id) emit('updated', notice)
   } catch (value) {
-    if (alive) actionError.value = value instanceof Error ? value.message : '操作失败，请重试'
+    if (!alive || selected.value?.id !== id) return
+    if (!actionRecovery.track(value, () => emit('updated', notice), message => { actionError.value = message })) {
+      actionError.value = value instanceof Error ? value.message : '操作失败，请重试'
+    }
   } finally {
     busy.value = false
   }
@@ -469,18 +488,25 @@ async function retryParse(basicOnce = false): Promise<void> {
   const doc = selected.value
   if (!doc || !canRetryParse.value || busy.value) return
   busy.value = true
+  retrying.value = true
+  parseRecovery.stop()
   parseError.value = ''
   parseNotice.value = ''
+  const accepted = (updated: KnowledgeDocument) => {
+    if (!alive || selected.value?.id !== doc.id) return
+    updateDocument(updated)
+    parseNotice.value = basicOnce ? '已提交单次基础解析，库配置保持不变。' : '已按知识库最新配置提交重新解析。'
+    emit('parseRetried')
+  }
   try {
-    const updated = basicOnce ? await parseKnowledgeDocument(doc.id, undefined, true) : await parseKnowledgeDocument(doc.id)
-    if (alive) {
-      updateDocument(updated)
-      parseNotice.value = basicOnce ? '已提交单次基础解析，库配置保持不变。' : '已按知识库最新配置提交重新解析。'
-      emit('parseRetried')
-    }
+    accepted(basicOnce ? await parseKnowledgeDocument(doc.id, undefined, true) : await parseKnowledgeDocument(doc.id))
   } catch (value) {
-    if (alive) parseError.value = value instanceof Error ? value.message : '重新解析失败，请重试。'
+    if (!alive || selected.value?.id !== doc.id) return
+    if (!parseRecovery.track(value, data => accepted(parseDocument(data)), message => { parseError.value = message })) {
+      parseError.value = value instanceof Error ? value.message : '重新解析失败，请重试。'
+    }
   } finally {
+    retrying.value = false
     busy.value = false
   }
 }
@@ -531,9 +557,12 @@ watch([
   }
 })
 
-watch([() => selected.value?.id, () => selected.value?.status, () => selected.value?.preview_status], ([selectedId, status, preview], _previous, onCleanup) => {
+watch([
+  () => selected.value?.id, () => selected.value?.status, () => selected.value?.preview_status, () => !!retryStage.value,
+], ([selectedId, status, preview, awaitingReceipt], _previous, onCleanup) => {
   staleStatus.value = false
-  if (!selectedId || !status || (!documentProcessing(status) && preview !== 'pending')) return
+  // 提交期间暂停旧版本的预览轮询，防止迟到的旧进度覆盖刚核对过的入队结果。
+  if (awaitingReceipt || !selectedId || !status || (!documentProcessing(status) && preview !== 'pending')) return
   const id = selectedId
   let timer: ReturnType<typeof setTimeout>
   let currentSelection = true
@@ -850,7 +879,7 @@ onBeforeUnmount(() => { alive = false })
         class="document-control__parsing"
         aria-label="解析诊断"
       >
-        <summary>知识解析 · {{ parseStage(selected) }} · {{ chunkSummary }}</summary>
+        <summary>知识解析 · {{ retryStage || parseStage(selected) }} · {{ chunkSummary }}</summary>
         <header class="document-control__parsing-head">
           <div>
             <h3>解析诊断</h3>
@@ -860,9 +889,9 @@ onBeforeUnmount(() => { alive = false })
             >
               <strong
                 class="document-control__parse-stage"
-                :data-status="selected.status"
-              >{{ parseStage(selected) }}</strong>
-              <span>{{ progressLabel(selected.progress) }}</span>
+                :data-status="retryStage ? 'uploaded' : selected.status"
+              >{{ retryStage || parseStage(selected) }}</strong>
+              <span v-if="!retryStage">{{ progressLabel(selected.progress) }}</span>
             </div>
           </div>
           <div class="document-control__actions">
@@ -887,6 +916,7 @@ onBeforeUnmount(() => { alive = false })
           </div>
         </header>
         <progress
+          v-if="!retryStage"
           max="1"
           :value="selected.progress"
           aria-label="解析进度"
@@ -901,7 +931,7 @@ onBeforeUnmount(() => { alive = false })
           <span v-if="selected.preview_status">预览{{ previewLabels[selected.preview_status] }}</span>
         </div>
         <div
-          v-if="selected.status === 'failed' || selected.error_code || selected.error_message"
+          v-if="!retryStage && (selected.status === 'failed' || selected.error_code || selected.error_message)"
           class="document-control__parse-error"
         >
           <p>{{ selected.status === 'failed' ? '失败原因' : '最近一次处理异常' }} · {{ selected.error_message || '未返回详细原因' }}</p>
@@ -913,11 +943,11 @@ onBeforeUnmount(() => { alive = false })
           </p>
         </div>
         <p
-          v-if="parseNotice"
+          v-if="parseNotice || parsePending"
           class="document-control__muted"
           role="status"
         >
-          {{ parseNotice }}
+          {{ parsePending || parseNotice }}
         </p>
         <p
           v-if="parseError"
@@ -1289,6 +1319,7 @@ onBeforeUnmount(() => { alive = false })
             class="document-control__form--workflow"
             :members="reviewers"
             :busy="busy"
+            :confirming="confirmingWrite(selected.id, 'submit')"
             :reassign="revision?.can_reassign"
             :configured="!!workflow?.settings"
             :publish-mode="workflow?.settings?.publish_mode"
@@ -1353,10 +1384,17 @@ onBeforeUnmount(() => { alive = false })
                 class="document-control__primary"
                 :disabled="busy || (!recipientIds.length && workflow?.settings?.require_acknowledgment === true)"
               >
-                {{ releaseAt ? '预约发布' : recipientIds.length ? '发布并发放' : '直接发布' }}
+                {{ confirmingWrite(selected.id, 'release') ? '正在核对…' : busy ? '处理中…' : releaseAt ? '预约发布' : recipientIds.length ? '发布并发放' : '直接发布' }}
               </button>
             </div>
           </form>
+          <p
+            v-if="actionPending"
+            class="document-control__muted"
+            role="status"
+          >
+            {{ actionPending }}
+          </p>
           <p
             v-if="actionError"
             class="document-control__error"

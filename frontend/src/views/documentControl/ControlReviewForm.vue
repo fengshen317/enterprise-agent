@@ -5,6 +5,7 @@ import type { ControlMember } from '../../api/documentControl'
 const props = defineProps<{
   members: ControlMember[]
   busy?: boolean
+  confirming?: boolean
   reassign?: boolean
   configured?: boolean
   publishMode?: 'direct' | 'approval'
@@ -48,7 +49,7 @@ function submit(): void {
           class="document-control__primary"
           :disabled="busy"
         >
-          {{ busy ? '正在提交…' : publishMode === 'direct' ? '提交待发布' : '提交审批' }}
+          {{ confirming ? '正在核对…' : busy ? '正在提交…' : publishMode === 'direct' ? '提交待发布' : '提交审批' }}
         </button>
       </div>
     </template>
@@ -81,7 +82,7 @@ function submit(): void {
           class="document-control__primary"
           :disabled="busy || !hasOtherMember || !reviewerId"
         >
-          {{ busy ? '正在提交…' : reassign ? '确认改派' : '提交审批' }}
+          {{ confirming ? '正在核对…' : busy ? '正在提交…' : reassign ? '确认改派' : '提交审批' }}
         </button>
       </div>
     </template>

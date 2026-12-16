@@ -53,6 +53,7 @@ from app.schemas.document_control import (
 )
 from app.schemas.knowledge import KnowledgeLibraryAction
 from app.services.auth import require_membership
+from app.services.document_operations import DocumentWrite
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_permissions import library_actions, library_role, library_visible
 
@@ -1072,12 +1073,20 @@ class DocumentControlService:
                 409,
             )
 
-    async def submit(self, scope: ResourceScope, document_id: UUID, reviewer_id: UUID | None) -> None:
+    async def submit(
+        self, scope: ResourceScope, document_id: UUID, reviewer_id: UUID | None, *, idempotency_key: UUID | None = None,
+    ) -> None:
         """冻结候选原件并按库模板创建新审批轮次及首节点待办。"""
         async with self.factory.begin() as session:
             kb, doc = await self._locked_document(session, scope, document_id, action="contribute")
             if doc.enforce_edit_baseline and doc.uploaded_by_user_id != scope.user_id:
                 raise ApplicationError("DOCUMENT_CONTROL_OWNER_REQUIRED", "请由工作稿负责人送审", 403)
+            write = DocumentWrite(scope, document_id, idempotency_key, "submit", {
+                "reviewer_id": str(reviewer_id) if reviewer_id else None,
+            })
+            if await write.replayed(session):
+                return
+            write.record(session)
             if doc.published_at is not None or doc.is_current:
                 raise self._invalid_state()
             revision = await session.get(DocumentControlRevision, doc.id)
@@ -1472,11 +1481,19 @@ class DocumentControlService:
         scheduled_at: datetime | None = None,
         *,
         schedule_id: UUID | None = None,
+        idempotency_key: UUID | None = None,
     ) -> None:
         """原子切换现行版并写入发行与收件记录。"""
         recipients = set(recipient_ids)
         async with self.factory.begin() as session:
             kb, doc = await self._locked_document(session, scope, document_id, action="publish")
+            write = DocumentWrite(scope, document_id, idempotency_key, "release", {
+                "recipient_ids": sorted(str(person) for person in recipients),
+                "scheduled_at": scheduled_at.isoformat() if scheduled_at else None,
+            })
+            if await write.replayed(session):
+                return
+            write.record(session)
             revision = await session.get(DocumentControlRevision, doc.id)
             if revision is None:
                 raise self._invalid_state()

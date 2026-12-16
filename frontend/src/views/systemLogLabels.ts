@@ -10,6 +10,7 @@ export const levelLabels: Record<LogLevel, string> = { info: '信息', warning: 
 const eventLabels = new Map<string, string>([
   ['http_request_accepted', '问答请求已受理'],
   ['http_request_failed', 'HTTP 请求失败'],
+  ['document_write_completed', '文档操作已受理'],
   ['run_started', 'Agent 开始运行'],
   ['run_finished', 'Agent 运行结束'],
   ['tool_finished', '工具执行结束'],

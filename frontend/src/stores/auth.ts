@@ -20,7 +20,7 @@ export const useAuthStore = defineStore('auth', () => {
     const remembered = localStorage.getItem('ea-workspace:' + value.user.id)
     const workspaceId = value.workspaces.find(item => item.id === remembered)?.id ?? value.workspaces[0]?.id ?? ''
     // 连接器监听空间变化后会立即发请求，先准备好请求头再更新响应式状态。
-    setSecurityContext(value.csrf_token, workspaceId)
+    setSecurityContext(value.csrf_token, workspaceId, value.user.id)
     session.value = value
     selectedWorkspaceId.value = workspaceId
     initialized.value = true
@@ -62,7 +62,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
   function selectWorkspace(id: string): void {
     if (!session.value?.workspaces.some(item => item.id === id)) throw new Error('不可访问该工作空间')
-    setSecurityContext(session.value.csrf_token, id)
+    setSecurityContext(session.value.csrf_token, id, session.value.user.id)
     selectedWorkspaceId.value = id
     localStorage.setItem('ea-workspace:' + session.value.user.id, id)
   }

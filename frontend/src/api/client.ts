@@ -1,13 +1,16 @@
 import { getSessionSlot } from './sessionSlot'
+import { recordTiming, requestTimings, timingAction, WRITE_CONFIRMED } from './requestTimings'
 
 const READ_TIMEOUT_MS = 12_000
-const OTHER_REQUEST_TIMEOUT_MS = 5_000
+const WRITE_TIMEOUT_MS = 30_000
 const HTTP_TIMEOUT_STATUS = 408
 const HTTP_GATEWAY_TIMEOUT_STATUS = 504
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
 let currentCsrf = ''
 let currentWorkspace = ''
+let currentActor = ''
+let contextVersion = 0
 function securityHeaders(): Record<string, string> {
   return {
     'X-Session-Slot': getSessionSlot(),
@@ -23,12 +26,27 @@ export function scopedApiUrl(path: string, query = new URLSearchParams()): strin
   return `${API_BASE_URL}${path}?${query}`
 }
 
-export function setSecurityContext(csrf: string, workspace: string): void { currentCsrf = csrf; currentWorkspace = workspace }
+export function setSecurityContext(csrf: string, workspace: string, actor = ''): void {
+  if (csrf !== currentCsrf || workspace !== currentWorkspace || actor !== currentActor) {
+    contextVersion++
+    requestTimings.value = []
+  }
+  currentCsrf = csrf
+  currentWorkspace = workspace
+  currentActor = actor
+}
+
+export function requestContext() {
+  return { version: contextVersion, scope: [getSessionSlot(), currentWorkspace, currentActor].join(':') }
+}
 export function getWorkspaceId(): string { return currentWorkspace }
 export function notifyUnauthorized(): void { window.dispatchEvent(new Event('auth-expired')) }
 
 export class ApiError extends Error {
-  constructor(message: string, public readonly status: number, public readonly requestId: string | null = null) {
+  constructor(
+    message: string, public readonly status: number, public readonly requestId: string | null = null,
+    public readonly apiCode?: string,
+  ) {
     super(message)
     this.name = 'ApiError'
   }
@@ -42,14 +60,18 @@ async function responseError(response: Response, path: string): Promise<ApiError
   if (response.status === 401 && !path.startsWith('/api/auth/')) notifyUnauthorized()
   // 只展示后端定义的公开错误，避免直接回显代理页或服务器异常文本。
   let message = '服务暂时不可用'
+  let apiCode: string | undefined
   try {
     const body: unknown = await response.json()
     if (typeof body === 'object' && body !== null && 'error' in body) {
       const error = body.error
-      if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') message = error.message
+      if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') {
+        message = error.message
+        if ('code' in error && typeof error.code === 'string') apiCode = error.code
+      }
     }
   } catch { /* 非 JSON 错误使用统一提示。 */ }
-  return new ApiError(message, response.status, response.headers.get('X-Request-ID'))
+  return new ApiError(message, response.status, response.headers.get('X-Request-ID'), apiCode)
 }
 
 export async function requestJson(path: string, init: RequestInit = {}, timeoutMs?: number): Promise<unknown> {
@@ -62,11 +84,16 @@ async function requestAttempt(path: string, init: RequestInit, timeoutMs: number
   let receivedHeaders = false
   const method = (init.method ?? 'GET').toUpperCase()
   // 只读页面仍需下载完整正文，弱网下可能在收到响应头后多等几秒。
-  const defaultTimeout = method === 'GET' || method === 'HEAD' ? READ_TIMEOUT_MS : OTHER_REQUEST_TIMEOUT_MS
+  const defaultTimeout = method === 'GET' || method === 'HEAD' ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS
   const timeout = setTimeout(() => controller.abort(), timeoutMs ?? defaultTimeout)
+  const version = contextVersion
+  const action = timingAction(method, path)
+  const start = performance.now()
   let requestId: string | null = null
+  let writeRequestId: string | undefined
+  let response: Response | undefined
   try {
-    const response = await fetch(API_BASE_URL + path, {
+    response = await fetch(API_BASE_URL + path, {
       ...init,
       credentials: 'include',
       signal: init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal,
@@ -76,13 +103,19 @@ async function requestAttempt(path: string, init: RequestInit, timeoutMs: number
     requestId = response.headers.get('X-Request-ID')
     if (!response.ok) throw await responseError(response, path)
     if (response.status === 204) return null
-    return await response.json() as unknown
+    const data: unknown = await response.json()
+    // 原响应可能连响应头都未送达，只从本人回执取原写请求的诊断编号。
+    if (action && method === 'GET' && data && typeof data === 'object' && 'write_request_id' in data
+      && typeof data.write_request_id === 'string' && /^[0-9a-f]{32}$/.test(data.write_request_id)) {
+      writeRequestId = data.write_request_id
+    }
+    return data
   } catch (error) {
     if (init.signal?.aborted) throw error
     // 短时断链仅补发一次默认只读请求，避免跨会话读取或重复提交审批。
     if (allowRetry && (method === 'GET' || method === 'HEAD') && !receivedHeaders
       && (controller.signal.aborted || error instanceof TypeError)
-      && JSON.stringify(context) === JSON.stringify(securityHeaders())) {
+      && version === contextVersion && JSON.stringify(context) === JSON.stringify(securityHeaders())) {
       return requestAttempt(path, init, timeoutMs, false)
     }
     if (controller.signal.aborted) throw new ApiError('网络响应超时，请稍后重试', HTTP_TIMEOUT_STATUS, requestId)
@@ -90,6 +123,10 @@ async function requestAttempt(path: string, init: RequestInit, timeoutMs: number
     throw new ApiError('无法连接服务，请稍后重试', 0, requestId)
   } finally {
     clearTimeout(timeout)
+    const viaReceipt = init.signal?.reason === WRITE_CONFIRMED
+    if (action && version === contextVersion && (!init.signal?.aborted || viaReceipt)) {
+      recordTiming(action, start, response, controller.signal.aborted, writeRequestId, viaReceipt)
+    }
   }
 }
 

@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
+import { requestTimings } from '../api/requestTimings'
 import {
   getSystemLog, listSystemLogs, logComponents, logLevels,
   type LogComponent, type LogDays, type LogLevel, type LogOutcome, type SystemLogDetail, type SystemLogPage,
@@ -193,7 +194,10 @@ function closeDetail(restoreFocus = true): void {
 
 function showRelated(): void {
   const id = relatedId.value
-  if (!id) return
+  if (id) showRequests(id)
+}
+
+function showRequests(id: string): void {
   clearLinkedEvent()
   resetFilters()
   days.value = 30
@@ -245,6 +249,48 @@ onBeforeUnmount(() => {
       仅当前工作空间的管理员可访问此页面。
     </p>
     <template v-else>
+      <details
+        v-if="requestTimings.length"
+        class="system-logs__timings"
+      >
+        <summary>本标签页的文档请求耗时 · 最近 {{ requestTimings.length }} 次</summary>
+        <p>其余等待包含浏览器排队、网络传输和网关处理。未收到应用计时的请求显示为「—」。刷新本页后清空。</p>
+        <div>
+          <table aria-label="文档请求耗时（毫秒）">
+            <thead>
+              <tr>
+                <th>本地时间</th><th>操作</th><th>响应</th><th>总耗时 (ms)</th>
+                <th>应用处理 (ms)</th><th>其余等待 (ms)</th><th>请求编号</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(sample, index) in requestTimings"
+                :key="index"
+              >
+                <td>{{ new Date(sample.time).toLocaleTimeString('zh-CN', { hour12: false }) }}</td>
+                <td>{{ sample.action }}</td>
+                <td>{{ sample.viaReceipt ? '回执已确认' : sample.timedOut ? '超时' : sample.status || '未收到响应' }}</td>
+                <td>{{ sample.totalMs }}</td>
+                <td>{{ sample.serverMs ?? '—' }}</td>
+                <td>{{ sample.serverMs === null ? '—' : Math.max(0, sample.totalMs - sample.serverMs) }}</td>
+                <td>
+                  <button
+                    v-if="sample.writeRequestId"
+                    class="system-logs__button"
+                    type="button"
+                    :title="sample.writeRequestId"
+                    @click="showRequests(sample.writeRequestId)"
+                  >
+                    查看原写入日志
+                  </button>
+                  <code v-else>{{ sample.requestId ?? '—' }}</code>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
       <div
         class="system-logs__summary"
         role="group"
