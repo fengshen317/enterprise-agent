@@ -69,7 +69,7 @@ onBeforeUnmount(() => dialog.value?.close?.())
 
   &::backdrop { background: rgb(21 37 29 / 55%); }
   &__header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px clamp(15px, 3vw, 26px); border-bottom: 1px solid $line; background: $surface; }
-  &__header h2 { margin: 0; font-size: 18px; }
+  &__header h2 { flex: 1; margin: 0; font-size: 18px; }
   &__close { @include knowledge.row-action; justify-content: center; width: 42px; font-size: 22px; }
   &__body { padding: clamp(15px, 3vw, 26px); }
 }

@@ -14,7 +14,7 @@ const sections = {
   tools: { label: '工具', description: '查看 Agent 可调用的工具、审批要求和空间启用状态。' },
   skills: { label: '技能', description: '维护版本化的 Markdown / SOP，让 Agent 按工作流程执行。' },
   agents: { label: '智能体', description: '' },
-  connectors: { label: '连接器', description: '查看可用插件，在当前工作空间绑定个人账号。' },
+  connectors: { label: '插件', description: '查看可用插件，在当前工作空间绑定个人账号。' },
   management: { label: '插件管理', description: '面向成员启用插件，管理应用的授权方式和启停状态。' },
 }
 type CapabilityTab = keyof typeof sections
@@ -30,6 +30,9 @@ const tab = computed<CapabilityTab>(() => {
 const source = computed(() => typeof route.query.source === 'string' ? route.query.source : '')
 const tools = ref<Tool[]>([])
 const skills = ref<Skill[]>([])
+const keyword = ref('')
+const matchingSkills = computed(() => skills.value.filter(skill =>
+  [skill.name, skill.description, skill.key].some(text => text?.toLowerCase().includes(keyword.value.trim().toLowerCase()))))
 const connectorNames = ref<Record<string, string>>({})
 const loading = ref(false)
 const error = ref('')
@@ -86,8 +89,15 @@ watch([tab, () => auth.selectedWorkspaceId], ([value]) => { void load(value) }, 
   <section class="capabilities">
     <header class="capabilities__heading">
       <div>
-        <h1>{{ tab === 'management' ? '插件管理' : tab === 'tools' ? '工具目录' : '能力中心' }}</h1>
+        <h1>{{ tab === 'management' ? '插件管理' : tab === 'tools' ? '工具目录' : '插件' }}</h1>
       </div>
+      <input
+        v-if="tab === 'skills'"
+        v-model="keyword"
+        type="search"
+        placeholder="搜索技能"
+        aria-label="搜索技能"
+      />
     </header>
     <nav
       class="capabilities__tabs"
@@ -207,7 +217,7 @@ watch([tab, () => auth.selectedWorkspaceId], ([value]) => { void load(value) }, 
       class="capabilities__table-wrap"
     >
       <article
-        v-for="skill in skills"
+        v-for="skill in matchingSkills"
         :key="skill.id"
         class="capabilities__item"
       >
@@ -228,6 +238,9 @@ watch([tab, () => auth.selectedWorkspaceId], ([value]) => { void load(value) }, 
       >
         还没有技能。先创建一份 Markdown/SOP，再发布并绑定到 Agent。
       </p>
+      <p v-else-if="!matchingSkills.length">
+        没有匹配的技能
+      </p>
     </div>
   </section>
 </template>
@@ -243,14 +256,16 @@ watch([tab, () => auth.selectedWorkspaceId], ([value]) => { void load(value) }, 
     p { margin: .45rem 0 0; color: $muted; }
   }
   &__heading--section { margin: 22px 0 16px; h2 { font-size: 20px; } }
+  input[type='search'] { padding: 9px 14px; background: $paper; border: 1px solid $line; border-radius: 24px; }
+  &.capabilities { max-width: 920px; }
   &__primary { text-decoration: none; background: $green; color: $on-green; border: 0; border-radius: $control-radius; padding: 10px 15px; font-size: 13px; white-space: nowrap; }
   &__tabs {
     display: flex; flex-wrap: wrap; gap: 4px; margin: 1.1rem 0 .65rem; border-bottom: 1px solid $line;
     button {
-      border: 0; background: none; color: $muted; font-size: 13px; padding: 9px clamp(8px, 2vw, 16px);
+      border: 0; border-radius: 22px; background: none; color: $muted; font-size: 13px; padding: 9px clamp(8px, 2vw, 16px);
       border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0;
       &:hover { background: $sidebar; }
-      &[aria-current='page'] { color: $green; border-bottom-color: $green; font-weight: 650; }
+      &[aria-current='page'] { color: $green; background: $selection; font-weight: 650; }
     }
   }
   &__section-description { margin: 0 0 16px; color: $muted; font-size: 13px; line-height: 1.7; }

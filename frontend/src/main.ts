@@ -10,6 +10,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 import App from './App.vue'
 import SystemStatusView from './views/SystemStatusView.vue'
 import ChatView from './views/ChatView.vue'
+import ConversationLibraryView from './views/ConversationLibraryView.vue'
 import AdminView from './views/AdminView.vue'
 import AdminDashboardView from './views/AdminDashboardView.vue'
 import RagflowAdminView from './views/knowledge/RagflowAdminView.vue'
@@ -36,13 +37,15 @@ const router = createRouter({
     { path: '/account/models', component: PersonalModelsView, meta: { title: '模型配置' } },
     { path: '/account/connections', component: PersonalConnectionsView, meta: { title: '我的账号' } },
     { path: '/chat/:conversationId?', name: 'chat', component: ChatView, meta: { title: '问答' } },
+    { path: '/conversations', component: ConversationLibraryView, meta: { title: '全部对话' } },
+    { path: '/conversation-projects/:projectId', component: ConversationLibraryView, meta: { title: '项目对话' } },
     { path: '/agents', redirect: to => ({ path: '/capabilities', query: { ...to.query, tab: 'agents' } }) },
     { path: '/agents/new', component: AgentEditorView, meta: { title: '智能体' } },
     { path: '/agents/:agentId', component: AgentEditorView, meta: { title: '智能体' } },
-    { path: '/capabilities', component: CapabilityCenterView, meta: { title: '能力中心' } },
+    { path: '/capabilities', component: CapabilityCenterView, meta: { title: '插件' } },
     legacyPluginsRoute,
-    { path: '/capabilities/skills/new', component: SkillEditorView, meta: { title: '能力中心' } },
-    { path: '/capabilities/skills/:skillId', component: SkillEditorView, meta: { title: '能力中心' } },
+    { path: '/capabilities/skills/new', component: SkillEditorView, meta: { title: '插件' } },
+    { path: '/capabilities/skills/:skillId', component: SkillEditorView, meta: { title: '插件' } },
     legacyConnectorsRoute,
     { path: '/system', component: SystemStatusView, meta: { title: '系统概览' } },
     { path: '/knowledge', redirect: { name: 'document-control' } },

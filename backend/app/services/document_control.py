@@ -49,6 +49,7 @@ from app.schemas.document_control import (
     DocumentControlSettings,
     DocumentControlSettingsUpdate,
     DocumentControlWorkflow,
+    DocumentTimelineEntry,
     ReviewDecision,
 )
 from app.schemas.knowledge import KnowledgeLibraryAction
@@ -629,6 +630,87 @@ class DocumentControlService:
             kb.document_control_config = {**saved_settings, "_version": current_version + 1}
             kb.updated_at = datetime.now(UTC)
             return DocumentControlSettings.model_validate(saved_settings)
+
+    async def document_timeline(
+        self, scope: ResourceScope, kb_id: UUID, document_id: UUID,
+    ) -> list[DocumentTimelineEntry]:
+        """合并版本事件和逐人决策，避免丢失会签、或签及重提之前的意见。"""
+        async with self.factory() as session:
+            kb = await self._controlled_library(session, scope, kb_id)
+            role = await self.knowledge._role(session, scope)
+            actions = await library_actions(session, kb, scope.user_id, role)
+            query = (
+                select(KnowledgeDocument)
+                .outerjoin(DocumentControlRevision, DocumentControlRevision.document_id == KnowledgeDocument.id)
+                .where(
+                    KnowledgeDocument.id == document_id, KnowledgeDocument.kb_id == kb_id,
+                    self._source_filter(scope), self._revision_filter(),
+                    self.knowledge.controlled_version_visible(scope, actions),
+                )
+            )
+            privileged = bool({"manage", "publish"}.intersection(actions))
+            if not privileged:
+                own = and_(
+                    KnowledgeDocument.published_at.is_(None),
+                    or_(
+                        KnowledgeDocument.uploaded_by_user_id == scope.user_id,
+                        KnowledgeDocument.editor_user_ids.contains([str(scope.user_id)]),
+                    ),
+                )
+                query = query.where(or_(
+                    own if "contribute" in actions else false(),
+                    self._pending_review(scope) if "review" in actions else false(),
+                ))
+            doc = await session.scalar(query)
+            if doc is None:
+                raise ApplicationError("DOCUMENT_NOT_FOUND", "未找到该文件流程", 404)
+            runs = list(await session.scalars(
+                select(DocumentControlApprovalRun).where(
+                    DocumentControlApprovalRun.workspace_id == scope.workspace_id,
+                    DocumentControlApprovalRun.document_id == document_id,
+                ).order_by(DocumentControlApprovalRun.round_number.desc())
+            ))
+            rounds = {run.id: run.round_number for run in runs}
+            decisions = await session.execute(
+                select(DocumentControlApprovalTask, User.display_name)
+                .join(User, User.id == DocumentControlApprovalTask.assignee_id)
+                .where(
+                    DocumentControlApprovalTask.workspace_id == scope.workspace_id,
+                    DocumentControlApprovalTask.document_id == document_id,
+                    DocumentControlApprovalTask.status.in_(("approved", "returned")),
+                )
+            )
+            entries: list[DocumentTimelineEntry] = []
+            seen: set[tuple[UUID, str, datetime]] = set()
+            for task, name in decisions:
+                if task.decided_at is None:
+                    continue
+                seen.add((task.assignee_id, task.status, task.decided_at))
+                entries.append(DocumentTimelineEntry(
+                    id=task.id, document_id=doc.id, document_name=doc.name, version_number=doc.version_number,
+                    actor_name=name, event_type=task.status, occurred_at=task.decided_at, comment=task.comment,
+                    node_name=task.node_name, approval_round=rounds.get(task.run_id),
+                ))
+            events = await session.execute(
+                select(DocumentControlEvent, User.display_name).join(User, User.id == DocumentControlEvent.actor_id)
+                .where(DocumentControlEvent.workspace_id == scope.workspace_id,
+                       DocumentControlEvent.document_id == document_id)
+            )
+            for event, actor in events:
+                if not privileged and event.event_type not in ("submitted", "approved", "returned"):
+                    continue
+                # 最后一位签批人同时产生版本状态事件，时间与任务决策共用同一事务时间戳。
+                if (event.actor_id, event.event_type, event.occurred_at) in seen:
+                    continue
+                number = next((run.round_number for run in runs if run.submitted_at <= event.occurred_at), None)
+                entries.append(DocumentTimelineEntry(
+                    id=event.id, document_id=doc.id, document_name=doc.name, version_number=doc.version_number,
+                    actor_name=actor, event_type=event.event_type, occurred_at=event.occurred_at,
+                    comment=event.comment, approval_round=number,
+                ))
+            return sorted(
+                entries, key=lambda row: (row.occurred_at, row.event_type == "released", row.id), reverse=True
+            )
 
     async def library_events(
         self,

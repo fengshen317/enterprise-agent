@@ -458,7 +458,10 @@ it('对解析完成的草稿发起重解析后留在详情中查看待处理状�
     await view.findAll('button').find(button => button.text().startsWith('待处理版本'))!.trigger('click')
     await view.findAll('tbody button').find(button => button.text() === '查看原文')!.trigger('click')
     await flushPromises()
+    expect(view.get('dialog').text()).not.toContain('提交审批')
+    await view.findAll('dialog button').find(button => button.text() === '审批流程')!.trigger('click')
     expect(view.get('dialog').text()).toContain('提交审批')
+    await view.findAll('dialog button').find(button => button.text() === '查看文档')!.trigger('click')
     await view.findAll('dialog button').find(button => button.text() === '重新解析')!.trigger('click')
     await flushPromises()
     expect(knowledge.parseKnowledgeDocument).toHaveBeenCalledExactlyOnceWith('v3')
@@ -470,6 +473,7 @@ it('对解析完成的草稿发起重解析后留在详情中查看待处理状�
     latest = draft
     await vi.advanceTimersByTimeAsync(5000)
     expect(view.get('dialog progress').attributes('value')).toBe('1')
+    await view.findAll('dialog button').find(button => button.text() === '审批流程')!.trigger('click')
     expect(view.get('dialog').text()).toContain('提交审批')
   } finally {
     view.unmount()

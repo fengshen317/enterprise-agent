@@ -8,7 +8,7 @@ import { useChunkComparison } from './useChunkComparison'
 const props = defineProps<{ document: KnowledgeDocument }>()
 const emit = defineEmits<{ close: [] }>()
 const {
-  sourcePage, pageText, selectedChunk, selectedChunkNumber, mobilePane,
+  selectedChunk, selectedChunkNumber, mobilePane,
   selectChunk, clearSelectedChunk, resetComparison, syncSource,
 } = useChunkComparison('chunks')
 
@@ -76,8 +76,6 @@ watch(() => props.document.id, resetComparison)
           :document-id="document.id"
           :version-number="document.version_number ?? 1"
           :selected-number="selectedChunkNumber"
-          :source-page="sourcePage"
-          :page-text="pageText"
           @select="selectChunk"
           @clear="clearSelectedChunk"
         />

@@ -114,7 +114,7 @@ const parseError = ref('')
 const loading = ref(false)
 const error = ref('')
 const notice = ref('')
-const selection = ref<{ id: string; page?: number }>()
+const selection = ref<{ id: string; page?: number; view?: 'document' | 'workflow' }>()
 const upload = ref<{ parent?: KnowledgeDocument }>()
 const readersDocument = ref<KnowledgeDocument>()
 const reviewDocumentId = ref<string>()
@@ -237,7 +237,7 @@ function publishAction(file: KnowledgeDocument): keyof typeof publishLabels {
 async function publishFromList(file: KnowledgeDocument): Promise<void> {
   const action = publishAction(file)
   if (action === 'none' || !canPublish.value || reviewBusy.value || loading.value) return
-  if (action !== 'direct') return openVersion(file.id)
+  if (action !== 'direct') return openWorkflow(file.id)
   publishRecovery.stop()
   publishingId.value = file.id
   reviewBusy.value = true
@@ -922,6 +922,10 @@ function openVersion(id: string, page?: number): void {
   selection.value = { id, page }
 }
 
+function openWorkflow(id: string): void {
+  selection.value = { id, view: 'workflow' }
+}
+
 function canSubmitReview(file: KnowledgeDocument): boolean {
   const revision = revisions.value.get(file.id)
   return file.original_available !== false && (revision?.can_submit ?? canContribute.value)
@@ -944,7 +948,7 @@ function openReview(file: KnowledgeDocument): void {
   reviewError.value = ''
   if (revisions.value.get(file.id)?.can_reassign) {
     // 改派需要挑选具体的失效待办并填写原因，因此在版本流程详情内操作。
-    openVersion(file.id)
+    openWorkflow(file.id)
     return
   }
   reviewDocumentId.value = file.id
@@ -2572,6 +2576,12 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
                 >
                   查看原文
                 </button>
+                <button
+                  type="button"
+                  @click="openWorkflow(file.id)"
+                >
+                  审批流程
+                </button>
                 <div v-if="publishAction(file) !== 'none'">
                   <button
                     class="document-control__primary document-control__publish"
@@ -2776,6 +2786,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     :key="selection.id"
     :document-id="selection.id"
     :initial-page="selection.page"
+    :initial-view="selection.view"
     :workflow="workflow"
     :can-manage="canManage"
     :can-contribute="canContribute"

@@ -372,19 +372,19 @@ defineExpose({ focus, appendDraft })
 
 .chat-composer {
   background: $surface;
-  border: 1px solid #adbcae;
-  border-radius: 14px;
-  box-shadow: 0 4px 18px rgba($ink, .06);
-  padding: 17px 17px 12px;
+  border: 1px solid $line;
+  border-radius: 26px;
+  box-shadow: 0 4px 18px rgb(0 0 0 / 6%);
+  padding: 10px 12px 7px;
 
-  &:focus-within { border-color: $green; box-shadow: 0 0 0 3px rgba($green, .09), 0 4px 18px rgba($ink, .06); }
+  &:focus-within { border-color: $green; box-shadow: 0 0 0 3px color-mix(in srgb, $green 9%, transparent), 0 4px 18px rgb(0 0 0 / 6%); }
   :is(button, select):focus-visible { outline: 2px solid $green; outline-offset: 2px; }
   button:disabled { opacity: 1; cursor: not-allowed; }
 
   &__editor {
     display: block;
     width: 100%;
-    min-height: 3.35em;
+    min-height: 2.4em;
     max-height: max(3.35em, min(13em, 32dvh));
     padding: 6px 8px;
     border: 0;
@@ -471,7 +471,7 @@ defineExpose({ focus, appendDraft })
     background: $surface;
     border: 1px solid $line;
     border-radius: 9px;
-    box-shadow: 0 8px 26px rgba($ink, .13);
+    box-shadow: 0 8px 26px rgb(0 0 0 / 13%);
     p { padding: 6px 8px 2px; color: $muted; font-size: 11px; }
     :deep(button) { font-size: 12px; border: 0; border-radius: 5px; text-align: left; padding: 8px; color: $ink; background: transparent; }
     :deep(button:hover:not(:disabled)) { background: $selection; }
@@ -488,6 +488,7 @@ defineExpose({ focus, appendDraft })
     font-size: 11px;
     &:hover { background: $sidebar; color: $ink; }
   }
+  &__primary { border-radius: 24px; }
   &__limit { margin: 5px 4px 0; color: $log-error; font-size: 12px; text-align: end; }
   &__sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }

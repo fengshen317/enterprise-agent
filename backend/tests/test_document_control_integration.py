@@ -117,12 +117,20 @@ async def test_concurrent_release_preserves_review_audit(
             "settings": None, "settings_version": 0,
         }
         assert len((await reviewer.get(workflow_url)).json()["revisions"]) == 1
+        timeline = f"{API}/libraries/{kb_id}/timeline/{first}"
+        assert (await recipient.get(timeline)).status_code == 404
+        assert [row["event_type"] for row in (await reviewer.get(timeline)).json()] == ["submitted"]
         assert (await recipient.post(f"{first_url}/decide", json={"decision": "approve"})).status_code == 404
         returned = {"decision": "return", "comment": "核对现行版本"}
         assert (await reviewer.post(f"{first_url}/decide", json=returned)).status_code == 204
         assert (await reviewer.post(f"{first_url}/decide", json=returned)).status_code == 204
         assert (await admin.post(f"{first_url}/submit", json=submit)).status_code == 204
         assert (await reviewer.post(f"{first_url}/decide", json={"decision": "approve"})).status_code == 204
+        assert (await reviewer.get(timeline)).status_code == 404
+        history = (await admin.get(timeline)).json()
+        assert [row["event_type"] for row in history] == ["approved", "submitted", "returned", "submitted"]
+        assert history[2]["comment"] == "核对现行版本"
+        assert all(row["actor_name"] and row["document_id"] == str(first) for row in history)
         assert (await admin.post(f"{first_url}/release", json=audience)).status_code == 204
         assert (await admin.post(f"{first_url}/release", json=audience)).status_code == 204
         first_issue = (await recipient.get(f"{API}/inbox")).json()["receipts"][0]["issue_id"]

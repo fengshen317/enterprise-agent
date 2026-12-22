@@ -265,6 +265,13 @@ class DocumentControlEventView(BaseModel):
     comment: str | None = None
 
 
+class DocumentTimelineEntry(DocumentControlEventView):
+    """单一文件版本上的操作，旧事件没有节点快照时保留空值。"""
+
+    approval_round: int | None = None
+    node_name: str | None = None
+
+
 class DocumentControlActivityView(BaseModel):
     """裁剪后的文控、授权与索引统一管理时间线。"""
 

@@ -3,12 +3,19 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import ConnectorNotice from './components/ConnectorNotice.vue'
 import NavigationIcon from './components/NavigationIcon.vue'
+import WorkbenchTheme from './components/WorkbenchTheme.vue'
+import ConversationSidebar from './components/ConversationSidebar.vue'
 import { useAuthStore } from './stores/auth'
 
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const menuOpen = ref(false)
+const collapsed = ref(false)
+watch(() => route.name, name => {
+  document.documentElement.toggleAttribute('data-workbench', name !== 'login' && name !== 'change-password')
+}, { immediate: true })
+onUnmounted(() => document.documentElement.removeAttribute('data-workbench'))
 const menuButton = ref<HTMLButtonElement | null>(null)
 const workspaceSelect = ref<HTMLSelectElement | null>(null)
 const workspaceAdmin = computed(() => auth.activeWorkspace?.role === 'admin' && auth.activeWorkspace.status === 'active')
@@ -18,10 +25,11 @@ const fixedViewport = computed(() => route.name === 'controlled-library'
   || (route.name === 'chat' && Boolean(route.params.conversationId)))
 const links = [
   { path: '/chat', title: '问答', icon: 'chat' },
+  { path: '/conversations', title: '全部对话', icon: 'chat' },
   { path: '/document-control', title: '知识库', icon: 'documentControl' },
   { path: '/materials', title: '我的材料', icon: 'materials' },
   { path: '/schedules', title: '定时任务', icon: 'schedules' },
-  { path: '/capabilities', title: '能力中心', icon: 'capabilities' },
+  { path: '/capabilities', title: '插件', icon: 'capabilities' },
   { path: '/channels', title: '通讯通道', icon: 'channels' },
 ] as const
 
@@ -29,7 +37,7 @@ const adminArea = computed(() => route.path.startsWith('/admin') || route.path =
 const parent = computed(() => {
   if (adminArea.value && canManage.value && route.path !== '/admin') return { title: '管理后台', path: '/admin' }
   if (route.path.startsWith('/channels/')) return { title: '通讯通道', path: '/channels' }
-  if (route.path.startsWith('/agents/')) return { title: '能力中心', path: '/capabilities?tab=agents' }
+  if (route.path.startsWith('/agents/')) return { title: '插件', path: '/capabilities?tab=agents' }
   return null
 })
 const viewKey = computed(() => [
@@ -50,6 +58,15 @@ function closeDesktopDrawer(): void {
 }
 onMounted(() => narrowViewport.addEventListener('change', closeDesktopDrawer))
 onUnmounted(() => narrowViewport.removeEventListener('change', closeDesktopDrawer))
+
+function searchConversations(event: KeyboardEvent): void {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    void router.push('/conversations?search=1')
+  }
+}
+onMounted(() => window.addEventListener('keydown', searchConversations))
+onUnmounted(() => window.removeEventListener('keydown', searchConversations))
 
 async function toggleMenu(): Promise<void> {
   menuOpen.value = !menuOpen.value
@@ -73,6 +90,7 @@ async function changeWorkspace(event: Event): Promise<void> {
     :class="{
       'workspace--menu-open': menuOpen,
       'workspace--fixed': fixedViewport,
+      'workspace--collapsed': collapsed,
     }"
     @keydown.esc="menuOpen && toggleMenu()"
   >
@@ -142,6 +160,7 @@ async function changeWorkspace(event: Event): Promise<void> {
           <NavigationIcon icon="admin" />系统概览
         </RouterLink>
       </nav>
+      <ConversationSidebar />
       <div class="workspace__personal">
         <RouterLink
           to="/account/models"
@@ -178,6 +197,33 @@ async function changeWorkspace(event: Event): Promise<void> {
     >
       <header class="workspace__header">
         <button
+          type="button"
+          class="workspace__collapse"
+          :aria-label="collapsed ? '展开侧栏' : '收起侧栏'"
+          :aria-expanded="!collapsed"
+          aria-controls="workspace-navigation"
+          @click="collapsed = !collapsed"
+        >
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            aria-hidden="true"
+          >
+            <rect
+              x="3"
+              y="4"
+              width="18"
+              height="16"
+              rx="3"
+            />
+            <path d="M9 4v16" />
+          </svg>
+        </button>
+        <button
           ref="menuButton"
           type="button"
           class="workspace__menu-toggle"
@@ -198,6 +244,7 @@ async function changeWorkspace(event: Event): Promise<void> {
         </span>
         <strong>{{ title }}</strong>
         <div class="workspace__actions">
+          <WorkbenchTheme />
           <template v-if="route.name === 'chat'">
             <div id="chat-agent-target" />
             <RouterLink :to="{ path: route.path, query: { ...route.query, history: '1' } }">历史对话</RouterLink>

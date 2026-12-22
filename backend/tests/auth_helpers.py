@@ -8,7 +8,7 @@ from sqlalchemy import delete, select
 
 from app.core.security import COOKIE_NAME
 from app.models.agent import AgentProfile, WorkspaceToolPolicy
-from app.models.conversation import Conversation, Message, Run
+from app.models.conversation import Conversation, ConversationOrganization, ConversationProject, Message, Run
 from app.models.document_control import DocumentControlRevision
 from app.models.identity import AuthSession, User, Workspace, WorkspaceMembership
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument
@@ -82,6 +82,10 @@ async def cleanup_identities(app: FastAPI) -> None:
         await session.execute(delete(Skill).where(Skill.workspace_id.in_(spaces)))
         await session.execute(delete(WorkspaceToolPolicy).where(WorkspaceToolPolicy.workspace_id.in_(spaces)))
         conversations = select(Conversation.id).where(Conversation.workspace_id.in_(spaces))
+        await session.execute(delete(ConversationOrganization).where(
+            ConversationOrganization.conversation_id.in_(conversations),
+        ))
+        await session.execute(delete(ConversationProject).where(ConversationProject.workspace_id.in_(spaces)))
         await session.execute(delete(Message).where(Message.conversation_id.in_(conversations)))
         await session.execute(delete(Run).where(Run.conversation_id.in_(conversations)))
         await session.execute(delete(Conversation).where(Conversation.id.in_(conversations)))

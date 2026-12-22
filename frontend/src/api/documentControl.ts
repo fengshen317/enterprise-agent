@@ -119,6 +119,22 @@ export interface ControlEvent {
   comment: string | null
 }
 
+export interface TimelineEntry extends ControlEvent {
+  approval_round: number | null
+  node_name: string | null
+}
+
+export async function getDocumentTimeline(kbId: string, documentId: string): Promise<TimelineEntry[]> {
+  const data = await requestJson('/api/document-control/libraries/' + encodeURIComponent(kbId)
+    + '/timeline/' + encodeURIComponent(documentId))
+  if (!Array.isArray(data) || !data.every(row => record(row) && row.document_id === documentId
+    && typeof row.id === 'string' && typeof row.actor_name === 'string' && typeof row.event_type === 'string'
+    && typeof row.document_name === 'string' && typeof row.version_number === 'number'
+    && typeof row.occurred_at === 'string' && nullableText(row.comment) && nullableText(row.node_name)
+    && (row.approval_round === null || Number.isInteger(row.approval_round)))) return invalid()
+  return data as TimelineEntry[]
+}
+
 export interface ControlActivity {
   id: string
   category: 'control' | 'permission' | 'index'

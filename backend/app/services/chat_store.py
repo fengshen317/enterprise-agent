@@ -12,7 +12,15 @@ from app.connectors.catalog import PERSONAL_WRITE_TOOL_KEYS
 from app.core.errors import ApplicationError
 from app.models.approval import Approval, ApprovalEvent
 from app.models.browser import BrowserRecord
-from app.models.conversation import ChatAttachment, ChatReport, Conversation, Message, Run
+from app.models.conversation import (
+    ChatAttachment,
+    ChatReport,
+    Conversation,
+    ConversationOrganization,
+    ConversationProject,
+    Message,
+    Run,
+)
 from app.models.identity import User, Workspace, WorkspaceMembership
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument
 from app.models.schedule import ScheduledTask
@@ -113,7 +121,7 @@ class ChatStore:
         self.factory = factory
 
     async def create_conversation(
-        self, title: str, scope: ResourceScope, agent_profile_id: UUID | None = None
+        self, title: str, scope: ResourceScope, agent_profile_id: UUID | None = None, project_id: UUID | None = None,
     ) -> ConversationView:
         """创建对话。
 
@@ -121,13 +129,24 @@ class ChatStore:
             title: 已校验标题。
             scope: 可信用户与工作空间。
             agent_profile_id: 可选绑定的 Agent。
+            project_id: 可选的当前成员私有项目。
 
         Returns:
             持久化对话。
         """
         async with self.factory.begin() as session:
             await require_membership(session, scope, write=True)
+            if project_id is not None:
+                project = await session.scalar(select(ConversationProject).where(
+                    ConversationProject.id == project_id,
+                    ConversationProject.workspace_id == scope.workspace_id,
+                    ConversationProject.user_id == scope.user_id,
+                ))
+                if project is None:
+                    raise ApplicationError("PROJECT_NOT_FOUND", "项目不存在或无权访问", 404)
             conversation = await self.create_conversation_in_session(session, title, scope, agent_profile_id)
+            if project_id is not None:
+                session.add(ConversationOrganization(conversation_id=conversation.id, project_id=project_id))
             return ConversationView.model_validate(conversation)
 
     @staticmethod

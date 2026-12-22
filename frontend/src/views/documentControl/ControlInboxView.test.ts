@@ -56,9 +56,15 @@ it('审核对比使用送审时冻结的基线，批准不触发发布', async (
   await view.findAll('button').find(button => button.text() === '打开审批')!.trigger('click')
   await flushPromises()
   expect(knowledge.getDocumentVersionDiff).toHaveBeenCalledWith('v3', 'v1')
+  expect(view.find('[aria-label="并排正文差异"]').exists()).toBe(false)
+  await view.findAll('button').find(button => button.text() === '查看文档')!.trigger('click')
+  await flushPromises()
   expect(view.text()).toContain('+当天复核')
-  expect(view.text()).toContain('质量复核 · 待 王敏')
+  expect(view.find('[aria-label="文件发布流程"]').exists()).toBe(false)
   expect(view.find('[aria-label="并排正文差异"]').exists()).toBe(true)
+  await view.findAll('button').find(button => button.text() === '审批流程')!.trigger('click')
+  await flushPromises()
+  expect(view.text()).toContain('质量复核 · 待 王敏')
   expect(view.text()).not.toContain('发布并发放')
   await view.findAll('button').find(button => button.text() === '批准待发布')!.trigger('click')
   await flushPromises()
@@ -85,12 +91,32 @@ it('打开收文只读原文，确认操作才写入签收', async () => {
   view.unmount()
 })
 
+it('文件阅读与审批流程分别展示，切换流程不挂载原文预览', async () => {
+  const view = mount(ControlVersion, {
+    props: { documentId: 'v3', canManage: true },
+    global: { stubs: { DocumentPreview: true } },
+  })
+  await flushPromises()
+  expect(view.findComponent(DocumentPreview).exists()).toBe(true)
+  expect(view.find('[aria-label="文件发布流程"]').exists()).toBe(false)
+  expect(view.find('.document-control__decision').exists()).toBe(false)
+  await view.findAll('button').find(button => button.text() === '审批流程')!.trigger('click')
+  expect(view.findComponent(DocumentPreview).exists()).toBe(false)
+  expect(view.find('[aria-label="文件发布流程"]').exists()).toBe(true)
+  expect(view.find('[aria-label="解析诊断"]').exists()).toBe(false)
+  expect(view.find('[aria-label="文件详情视图"]').exists()).toBe(false)
+  await view.findAll('button').find(button => button.text() === '查看文档')!.trigger('click')
+  expect(view.findComponent(DocumentPreview).exists()).toBe(true)
+  expect(view.find('[aria-label="文件发布流程"]').exists()).toBe(false)
+  view.unmount()
+})
+
 it('详情中的草稿解析完毕后可直接送审', async () => {
   vi.useFakeTimers()
   vi.mocked(knowledge.getKnowledgeDocument).mockResolvedValueOnce({ ...revision, status: 'parsing' }).mockResolvedValueOnce(revision)
   const view = mount(ControlVersion, {
     props: {
-      documentId: 'v3', canManage: true,
+      documentId: 'v3', canManage: true, initialView: 'workflow',
       workflow: {
         revisions: [{ document_id: 'v3', status: 'draft', reviewer_id: null, reviewer_name: null, comment: '', expected_current_id: null }],
         members: [{ user_id: 'owner', display_name: '文控员' }, { user_id: 'reviewer', display_name: '审核人' }],
@@ -118,7 +144,7 @@ it('全文回到跨页分块时保持当前批次与原文序号', async () => {
   }))
   vi.mocked(knowledge.readParsedDocument).mockResolvedValue({ chunks, run: 'r3' })
   vi.mocked(knowledge.listDocumentChunks).mockResolvedValue({
-    chunks: chunks.slice(20), index_run_id: 'r3', total: 25, limit: 20, offset: 20,
+    chunks, index_run_id: 'r3', total: 25, limit: 100, offset: 0,
   })
   const view = mount(ControlVersion, {
     props: { documentId: 'v3', canManage: true },
@@ -131,7 +157,8 @@ it('全文回到跨页分块时保持当前批次与原文序号', async () => {
   }
   await click('解析全文')
   await click('查看分块 24')
-  expect(knowledge.listDocumentChunks).toHaveBeenCalledWith('v3', 20, 20, 'r3', expect.any(AbortSignal))
+  expect(knowledge.listDocumentChunks).toHaveBeenCalledWith('v3', 0, 100, 'r3', expect.any(AbortSignal))
+  expect(view.findAll('.control-chunks__item')).toHaveLength(25)
   expect(view.getComponent(DocumentPreview).props('selectedNumber')).toBe(24)
   await click('解析全文')
   expect(knowledge.readParsedDocument).toHaveBeenLastCalledWith('v3', expect.any(AbortSignal), 'r3')
@@ -154,7 +181,7 @@ it('分块用选中版本读取，并在切换版本时忽略仍在加载的旧�
   const openChunks = () => view.findAll('button').find(button => button.text() === '查看分块明细')!.trigger('click')
   await openChunks()
   expect(view.get('dialog').classes()).toContain('control-dialog--reader')
-  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(1, 'v3', 0, 20, undefined, expect.any(AbortSignal))
+  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(1, 'v3', 0, 100, undefined, expect.any(AbortSignal))
   await view.get('select').setValue('v2')
   expect(view.get('dialog').classes()).not.toContain('control-dialog--reader')
   expect(view.find('[aria-label="分块明细"]').exists()).toBe(false)
@@ -162,11 +189,11 @@ it('分块用选中版本读取，并在切换版本时忽略仍在加载的旧�
   resolveOldPage({ total: 1, offset: 0, limit: 20, chunks: [{ content: '旧版块正文', available: true }] })
   await flushPromises()
 
-  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(2, 'v2', 0, 20, undefined, expect.any(AbortSignal))
+  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(2, 'v2', 0, 100, undefined, expect.any(AbortSignal))
   const panel = view.get('[aria-label="分块明细"]')
   expect(panel.text()).toContain('V2')
   expect(panel.text()).toContain('此版本暂无已索引的分块')
-  expect(panel.text()).toContain('单块上限1500 字符')
+  expect(panel.get('.control-chunks__header').findAll('button')).toHaveLength(0)
   expect(panel.text()).not.toContain('旧版块正文')
   view.unmount()
 })
@@ -235,7 +262,8 @@ it('并排原文核对两版实际预览页数，并取消已关闭的请求', a
   }
 })
 
-it('分块展示原文、位置和字符数，翻页遇到索引更新后可刷新回第一页', async () => {
+it('分块展示原文、位置和字符数，自动追加遇到索引更新可重新加载', async () => {
+  let rejectNext!: (reason: unknown) => void
   vi.mocked(knowledge.listDocumentChunks)
     .mockResolvedValueOnce({
       total: 21, offset: 0, limit: 20, version_number: 3, index_run_id: 'batch-1', strategy,
@@ -244,8 +272,7 @@ it('分块展示原文、位置和字符数，翻页遇到索引更新后可刷�
         positions: [{ kind: 'pdf', page: 2 }, { paragraph_start: 5, paragraph_end: 6 }],
       }],
     })
-    .mockResolvedValueOnce({ total: 21, offset: 20, limit: 20, index_run_id: 'batch-1', chunks: [] })
-    .mockRejectedValueOnce(new ApiError('批次冲突', 409))
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectNext = reject }))
     .mockResolvedValueOnce({
       total: 1, offset: 0, limit: 20, index_run_id: 'batch-2',
       chunks: [{ content: '新批次正文', available: true }],
@@ -264,16 +291,14 @@ it('分块展示原文、位置和字符数，翻页遇到索引更新后可刷�
   expect(panel.text()).toContain('第 2 页 · 第 5–6 段')
   expect(panel.text()).toContain('4 字符')
   expect(panel.text()).toContain('验收记录')
-  await click('下一页')
+  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(2, 'v3', 1, 100, 'batch-1', expect.any(AbortSignal))
+  rejectNext(new ApiError('批次冲突', 409))
   await flushPromises()
-  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(2, 'v3', 20, 20, 'batch-1', expect.any(AbortSignal))
-  await click('上一页')
-  await flushPromises()
-  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(3, 'v3', 0, 20, 'batch-1', expect.any(AbortSignal))
   expect(panel.get('[role="alert"]').text()).toContain('分块索引批次已变化')
-  await click('刷新并返回第一页')
+  expect(panel.text()).not.toContain('验收记录')
+  await click('重新加载分块')
   await flushPromises()
-  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(4, 'v3', 0, 20, undefined, expect.any(AbortSignal))
+  expect(knowledge.listDocumentChunks).toHaveBeenNthCalledWith(3, 'v3', 0, 100, undefined, expect.any(AbortSignal))
   expect(panel.text()).toContain('新批次正文')
   view.unmount()
 })
@@ -315,9 +340,10 @@ it('文件详情双栏点击分块后联动同一版本原文并在换版时清�
 })
 
 it('分块读取权限被撤销后清除旧内容与原文选中状态', async () => {
+  let rejectNext!: (reason: unknown) => void
   vi.mocked(knowledge.listDocumentChunks)
-    .mockResolvedValueOnce({ total: 1, offset: 0, limit: 20, chunks: [{ content: '受限内容', available: true }] })
-    .mockRejectedValueOnce(new ApiError('无权读取', 403))
+    .mockResolvedValueOnce({ total: 2, offset: 0, limit: 20, index_run_id: 'batch', chunks: [{ content: '受限内容', available: true }] })
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectNext = reject }))
   const view = mount(ControlVersion, {
     props: { documentId: 'v3' }, global: { stubs: { DocumentPreview: true } },
   })
@@ -326,7 +352,7 @@ it('分块读取权限被撤销后清除旧内容与原文选中状态', async (
     await view.findAll('button').find(button => button.text() === '查看分块明细')!.trigger('click')
     await flushPromises()
     await view.get('[aria-label="定位第 1 块原文"]').trigger('click')
-    await view.findAll('button').find(button => button.text() === '刷新分块')!.trigger('click')
+    rejectNext(new ApiError('无权读取', 403))
     await flushPromises()
     expect(view.find('[aria-label="定位第 1 块原文"]').exists()).toBe(false)
     expect(view.getComponent(DocumentPreview).props('selectedChunk')).toBeUndefined()

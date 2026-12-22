@@ -196,7 +196,7 @@ async def create_conversation(
     """
     if body.agent_profile_id is not None:
         await agent_service(request).ensure_usable_scope(scope, body.agent_profile_id)
-    return await runtime.store.create_conversation(body.title, scope, body.agent_profile_id)
+    return await runtime.store.create_conversation(body.title, scope, body.agent_profile_id, body.project_id)
 
 
 @router.post("/conversations/{conversation_id}/agent", response_model=ConversationView)

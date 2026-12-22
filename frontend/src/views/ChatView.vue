@@ -518,7 +518,9 @@ async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
   let id = currentId.value
   try {
     if (!id) {
-      const conversation = await createConversation('新对话', selectedAgentId.value)
+      const projectId = typeof route.query.project_id === 'string' ? route.query.project_id : null
+      const conversation = await createConversation('新对话', selectedAgentId.value, projectId)
+      window.dispatchEvent(new Event('conversation-library-changed'))
       if (!alive || id !== currentId.value || submissionKey !== draftKey.value) return
       conversations.value.unshift(conversation)
       const nextKey = getDraftKey(conversation.id)
@@ -1497,11 +1499,13 @@ onBeforeUnmount(() => {
   }
   &__stage { flex: 1; display: flex; min-height: 0; min-width: 0; }
   &__transcript { overflow-y: auto; overscroll-behavior-y: contain; flex: 1; min-width: 0; scrollbar-width: thin; padding: 4px 3px 24px; }
-  &__welcome { padding-top: clamp(44px, 8.6vh, 87px); }
-  &__symbol { color: $green; display: block; margin-bottom: 14px; }
-  &__welcome h1 { margin: 0 0 27px; font-family: 'SimSun', 'Songti SC', serif; font-weight: 600; font-size: clamp(32px, 4vw, 49px); letter-spacing: -.035em; line-height: 1.35; }
+  &__welcome { text-align: center; padding-top: clamp(48px, 25dvh, 320px); }
+  &__symbol { display: none; }
+  &__welcome h1 { margin: 0 0 27px; font-family: inherit; font-weight: 500; font-size: clamp(24px, 3vw, 30px); letter-spacing: -.035em; line-height: 1.35; }
   &__prompts, &__chips { display: flex; flex-wrap: wrap; gap: 8px; }
-  &__prompts { margin-top: 16px; }
+  &__prompts { margin-top: 16px; flex-direction: column; align-items: stretch; }
+  &--home &__prompts button { padding: 12px 14px; border: none; text-align: left; background: transparent; color: $muted; }
+  &--home &__prompts button:hover { background: $surface; color: $ink; }
   &__prompts button, &__chips button { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border: 1px solid $line;
     border-radius: 999px; color: $muted; background: $surface; font-size: 12px; }
   &__prompts svg { width: 15px; height: 15px; }
@@ -1516,7 +1520,7 @@ onBeforeUnmount(() => {
   &__material-link { padding: 8px; color: $green; font-size: 12px; }
   &__composer { padding: 6px 0 20px; }
   &__recent { margin-top: clamp(38px, 7vh, 68px); padding-bottom: 35px; }
-  &__recent header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 14px; border-bottom: 1px solid #bec8bb; }
+  &__recent header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 14px; border-bottom: 1px solid $line; }
   &__recent h2 { font-size: 17px; }
   &__recent header button, &__model-pick, &__knowledge-pick, &__meter { border: 0; background: transparent; color: $muted; font-size: 13px; padding: 5px 7px; }
   &__model-pick, &__knowledge-pick { max-width: min(43vw, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: $green; }
@@ -1543,11 +1547,26 @@ onBeforeUnmount(() => {
   &__run { color: $log-error; font-size: 12px; margin-bottom: 8px; overflow-wrap: anywhere; }
   &__connection, &__hint { font-size: 12px; color: $muted; line-height: 1.9; margin: 8px 0; }
   &__link { background: none; border: 0; color: $green; text-decoration: underline; padding: 5px; font-size: 12px; }
-  &--home { max-width: 840px; }
+  &--home { max-width: 816px; }
   &--home &__stage { flex: none; }
   &--home &__top:has(.chat__top-actions:only-child) { padding: 0; }
   &--home &__transcript { overflow: visible; padding: 0; }
   &--home &__composer { padding: 0; }
+  // 空白首页把工具与输入框排成一行，添加资料或输入长文后恢复多行布局。
+  @media (min-width: 1040px) {
+    &--home :deep(.chat-composer:has(.chat-composer__editor:placeholder-shown):not(:has(.chat__chips, .chat__files))) {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto auto auto auto;
+      align-items: center;
+      padding: 7px 10px;
+      gap: 4px;
+      .chat-composer__toolbar { display: contents; }
+      .chat-composer__tools { grid-column: 1; grid-row: 1; border: 0; padding: 0; }
+      .chat-composer__editor { grid-column: 2; grid-row: 1; height: 36px; min-height: 36px; overflow: hidden; }
+      .chat__knowledge-pick, .chat__model-pick { max-width: 135px; }
+      .chat-composer__limit { grid-column: 1 / -1; }
+    }
+  }
 }
 @media (max-width: 700px) {
   .chat { padding: 0 18px; }

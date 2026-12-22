@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { listWeChatAccounts, loadEnterpriseBinding, type EnterpriseChannel } from '../../api/channels'
 import { useAuthStore } from '../../stores/auth'
@@ -38,6 +38,15 @@ watch([() => auth.selectedWorkspaceId, revision], (_scope, _previous, onCleanup)
     }
   })
 }, { immediate: true })
+const search = ref('')
+const boundOnly = ref(false)
+const filtered = computed(() => channels.filter(item => (!boundOnly.value || states.value[item.key]?.bound) && (item.name + item.description + item.key).toLowerCase().includes(search.value.trim().toLowerCase())))
+
+const groups = computed(() => [
+  { name: '个人通讯', items: filtered.value.filter(item => ['wechat', 'qq'].includes(item.key)) },
+  { name: '企业协作', items: filtered.value.filter(item => ['feishu', 'dingtalk'].includes(item.key)) },
+].filter(group => group.items.length))
+
 function label(key: Channel): string {
   const status = states.value[key]
   if (!status) return errors.value[key] ? '状态读取失败' : '读取中…'
@@ -59,10 +68,32 @@ function destination(key: Channel): string {
 
 <template>
   <section class="channel-directory">
-    <header><h1>通讯通道</h1><p>连接常用聊天应用，在单聊中向智能体提问、接收定时任务结果。</p></header>
-    <div class="channel-directory__grid">
+    <header>
+      <h1>通讯通道</h1><input
+        v-model="search"
+        type="search"
+        aria-label="搜索通道"
+        placeholder="搜索通道"
+      />
+      <label><input
+        v-model="boundOnly"
+        type="checkbox"
+      /> 已绑定</label>
+      <p>连接常用聊天应用，在单聊中向智能体提问、接收定时任务结果。</p>
+    </header>
+    <p v-if="!filtered.length">
+      没有匹配的通道
+    </p>
+    <div
+      v-for="group in groups"
+      :key="group.name"
+      class="channel-directory__grid"
+    >
+      <h2 class="channel-directory__group">
+        {{ group.name }}
+      </h2>
       <article
-        v-for="channel in channels"
+        v-for="channel in group.items"
         :key="channel.key"
         class="channel-directory__tile"
       >
@@ -100,17 +131,20 @@ function destination(key: Channel): string {
 <style scoped lang="scss">
 @use '../../styles/variables' as *;
 .channel-directory {
-  max-width: 1080px; margin: auto; padding: clamp(24px, 4vw, 52px) clamp(18px, 4.3vw, 58px) 44px;
+  max-width: 920px; margin: auto; padding: clamp(24px, 4vw, 52px) clamp(18px, 4.3vw, 58px) 44px;
   h1 { @include page-title; margin: 0; }
-  header p { margin: 8px 0 24px; color: $muted; }
+  header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  &__group { grid-column: 1 / -1; margin-top: 16px; }
+  input[type='search'] { margin-left: auto; width: min(100%, 220px); border-radius: 24px; background: $paper; border: 1px solid $line; padding: 9px 14px; }
+  header p { width: 100%; margin: 8px 0 24px; color: $muted; }
   &__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-  &__tile { display: flex; flex-direction: column; min-width: 0; padding: 20px; border: 1px solid $line; border-radius: 17px; background: $surface; }
+  &__tile { display: flex; flex-direction: column; min-width: 0; padding: 14px; border-radius: 12px; &:hover { background: $surface; } }
   &__top, &__footer { display: flex; align-items: center; gap: 10px; }
   &__top svg { flex: none; }
   h2 { font-size: 17px; line-height: 1.4; margin: 0; }
   &__action { margin-left: auto; white-space: nowrap; background: $green; color: $on-green; text-decoration: none; border: 1px solid $green; border-radius: $control-radius; padding: 7px 12px; font-size: 13px; }
   &__action--bound { background: $surface; color: $green; border-color: $line; }
-  &__tile p { margin: 15px 0 18px; color: $muted; font-size: 14px; line-height: 1.7; }
+  &__tile p { margin: 5px 0 8px 46px; color: $muted; font-size: 14px; line-height: 1.7; }
   &__footer { margin-top: auto; justify-content: space-between; min-height: 24px; color: $muted; font-size: 12px; }
   &__footer span::before { display: inline-block; content: ''; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: #a1ada2; }
   &__footer span.channel-directory__bound::before { background: #1da562; }

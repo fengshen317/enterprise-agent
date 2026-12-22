@@ -253,7 +253,7 @@ onMounted(load)
             v-if="!skills.length"
             class="agent-editor__hint"
           >
-            还没有已发布技能，请先在能力中心创建。
+            还没有已发布技能，请先在插件页创建。
           </div>
           <div
             v-for="skill in skills"

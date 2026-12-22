@@ -360,7 +360,10 @@ def create_app(
     app.include_router(browser_router)
     app.include_router(initial_setup_router)
     app.include_router(admin_router)
+    from app.api.conversation_library import router as conversation_library_router
+
     app.include_router(chat_router)
+    app.include_router(conversation_library_router)
     app.include_router(connector_router)
     app.include_router(task_router)
     app.include_router(schedule_router)

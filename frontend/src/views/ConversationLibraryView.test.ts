@@ -1,0 +1,53 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { beforeEach, expect, it, vi } from 'vitest'
+import ConversationLibraryView from './ConversationLibraryView.vue'
+import { listProjects, searchConversations, updateConversation, saveProject } from '../api/conversationLibrary'
+
+vi.mock('../stores/auth', () => ({ useAuthStore: () => ({ session: { user: { id: 'u1' } }, selectedWorkspaceId: 'w1' }) }))
+vi.mock('../api/conversationLibrary', () => ({
+  listProjects: vi.fn(), searchConversations: vi.fn(), updateConversation: vi.fn(), saveProject: vi.fn(),
+}))
+beforeEach(() => {
+  vi.clearAllMocks()
+  setActivePinia(createPinia())
+  vi.mocked(listProjects).mockResolvedValue([{ id: 'p1', name: '文档项目', description: '项目说明' }])
+  vi.mocked(searchConversations).mockResolvedValue({
+    items: [{ id: 'c1', title: '检索验收', status: 'active', project_id: null, pinned: false, updated_at: '2026-12-22T08:00:00Z' }],
+    total: 1,
+  })
+})
+async function render(path = '/conversations') {
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/conversations', component: ConversationLibraryView },
+    { path: '/conversation-projects/:projectId', component: ConversationLibraryView },
+    { path: '/chat/:id?', component: { template: '<div />' } },
+  ] })
+  await router.push(path)
+  await router.isReady()
+  const wrapper = mount(ConversationLibraryView, { global: { plugins: [router] } })
+  await flushPromises()
+  return { wrapper, router }
+}
+it('项目页的新对话携带项目，归档操作调用实际更新接口', async () => {
+  const { wrapper } = await render('/conversation-projects/p1')
+  expect(wrapper.find('a[href="/chat?project_id=p1"]').exists()).toBe(true)
+  expect(searchConversations).toHaveBeenCalledWith(expect.objectContaining({ project_id: 'p1' }))
+  await wrapper.get('button[aria-label="管理 检索验收"]').trigger('click')
+  const archive = wrapper.findAll('button').find(button => button.text() === '归档对话')!
+  await archive.trigger('click')
+  await flushPromises()
+  expect(updateConversation).toHaveBeenCalledWith('c1', { status: 'archived' })
+  wrapper.unmount()
+})
+it('新建项目使用服务端返回标识进入项目页', async () => {
+  vi.mocked(saveProject).mockResolvedValue({ id: 'p2', name: '新项目', description: '' })
+  const { wrapper, router } = await render('/conversations?new_project=1')
+  await wrapper.get('input[maxlength="100"]').setValue('新项目')
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(saveProject).toHaveBeenCalledWith({ name: '新项目', description: '' }, undefined)
+  expect(router.currentRoute.value.path).toBe('/conversation-projects/p2')
+  wrapper.unmount()
+})

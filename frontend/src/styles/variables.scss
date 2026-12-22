@@ -1,20 +1,20 @@
-$ink: #25352a;
-$muted: #566b60;
-$green: #285e46;
-$green-hover: #12543f;
-$on-green: #fff;
-$line: #dbe4d9;
-$paper: #fcfbf7;
-$surface: #fff;
-$sidebar: #edf1e9;
-$selection: #dfeade;
-$hero: #e4eee3;
-$hero-glow: #f0f5e8;
+$ink: var(--ink, #25352a);
+$muted: var(--muted, #566b60);
+$green: var(--accent, #285e46);
+$green-hover: var(--accent-hover, #12543f);
+$on-green: var(--accent-ink, #fff);
+$line: var(--line, #dbe4d9);
+$paper: var(--canvas, #fcfbf7);
+$surface: var(--surface, #fff);
+$sidebar: var(--raised, #edf1e9);
+$selection: var(--selected, #dfeade);
+$hero: var(--selected, #e4eee3);
+$hero-glow: var(--surface, #f0f5e8);
 $control-radius: 7px;
 $panel-radius: 11px;
 $header-height: 66px;
 $header-mobile-height: 54px;
-$sidebar-width: 244px;
+$sidebar-width: 274px;
 $plugin-content-width: 1180px;
 $plugin-content-gutter: clamp(1rem, 3.4vw, 2.25rem);
 $knowledge-stack-width: 900px;
@@ -22,17 +22,17 @@ $library-stack-width: 1100px;
 $library-directory-width: 224px;
 $library-topbar-height: 61px;
 $library-folder-height: 54px;
-$library-background: #f7f9f6;
+$library-background: var(--canvas, #f7f9f6);
 $knowledge-canvas: $paper;
 $knowledge-tint: $hero;
 $knowledge-divider: $line;
 $log-muted: $muted;
-$log-success: #246347;
-$log-success-bg: #e8f1eb;
-$log-warning: #795816;
-$log-warning-bg: #faf2da;
-$log-error: #a13932;
-$log-error-bg: #fcf1e9;
+$log-success: var(--log-success, #246347);
+$log-success-bg: var(--log-success-bg, #e8f1eb);
+$log-warning: var(--log-warning, #795816);
+$log-warning-bg: var(--log-warning-bg, #faf2da);
+$log-error: var(--log-error, #a13932);
+$log-error-bg: var(--log-error-bg, #fcf1e9);
 $log-mono: 'Cascadia Mono', 'IBM Plex Mono', Consolas, monospace;
 $code-comment: #abc6b8;
 $code-keyword: #ffb9aa;
@@ -40,19 +40,19 @@ $code-string: #c8eaa2;
 $code-value: #b7dbfc;
 
 @mixin page-title {
-  font-family: 'SimSun', 'Songti SC', 'Noto Serif CJK SC', serif;
-  font-size: clamp(27px, 3.2vw, 39px);
+  font-family: inherit;
+  font-size: clamp(23px, 2vw, 28px);
   line-height: 1.25;
   font-weight: 600;
   letter-spacing: -.035em;
 }
 
-$rail: #193e34;
-$rail-selected: #335a49;
-$rail-text: #edf5ec;
-$rail-muted: #bed1c4;
-$rail-line: #496959;
-$rail-focus: #c1dcad;
+$rail: var(--sidebar, #193e34);
+$rail-selected: var(--selected, #335a49);
+$rail-text: var(--ink, #edf5ec);
+$rail-muted: var(--muted, #bed1c4);
+$rail-line: var(--line, #496959);
+$rail-focus: var(--accent, #c1dcad);
 $avatar-bg: #e8d9bd;
 $avatar-ink: #644e34;
 
@@ -79,7 +79,7 @@ $avatar-ink: #644e34;
 
 @mixin plugin-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: clamp(.35rem, 1.4vw, .85rem);
 }
 
@@ -93,4 +93,58 @@ $avatar-ink: #644e34;
   border: 1px solid $line;
   border-radius: $panel-radius;
   background: $surface;
+}
+
+@mixin workbench-theme {
+  :root[data-workbench] {
+    color-scheme: dark;
+    --accent-hover: #cbe5be;
+    --log-success: #b4d3a4;
+    --log-success-bg: #26382d;
+    --log-warning: #efcd92;
+    --log-warning-bg: #3c3121;
+    --log-error: #f2bd97;
+    --log-error-bg: #402c25;
+    --canvas: #151918;
+    --sidebar: #101614;
+    --surface: #1e2522;
+    --raised: #272e2a;
+    --hover: #26302b;
+    --line: #303a34;
+    --ink: #edf1ec;
+    --muted: #9da9a1;
+    --dim: #7a8980;
+    --accent: #b4d3a4;
+    --accent-ink: #18271b;
+    --selected: #26382d;
+    --selection-line: #7caa88;
+    --shadow: 0 12px 44px rgb(0 0 0 / 24%);
+    --sidebar-width: 274px;
+    font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    font-size: 14px;
+  }
+  :root[data-workbench][data-theme="light"] {
+    color-scheme: light;
+    --accent-hover: #12543f;
+    --log-success: #246347;
+    --log-success-bg: #e8f1eb;
+    --log-warning: #795816;
+    --log-warning-bg: #faf2da;
+    --log-error: #a13932;
+    --log-error-bg: #fcf1e9;
+    --canvas: #fafaf7;
+    --sidebar: #eeefea;
+    --surface: #fff;
+    --raised: #f1f3ed;
+    --hover: #e7ece4;
+    --line: #d9dfd6;
+    --ink: #202a23;
+    --muted: #657368;
+    --dim: #77847a;
+    --accent: #285b46;
+    --accent-ink: #fff;
+    --selected: #dce9dc;
+    --selection-line: #285b46;
+    --shadow: 0 12px 44px rgb(31 52 37 / 12%);
+  }
 }

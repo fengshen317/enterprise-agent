@@ -80,6 +80,7 @@ class ConversationCreate(BaseModel):
 
     title: str = Field(default="新对话", min_length=1, max_length=200)
     agent_profile_id: UUID | None = None
+    project_id: UUID | None = None
 
     @field_validator("title")
     @classmethod

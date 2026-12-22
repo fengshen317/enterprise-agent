@@ -22,6 +22,7 @@ from app.schemas.document_control import (
     DocumentControlSubmit,
     DocumentControlWaiver,
     DocumentControlWorkflow,
+    DocumentTimelineEntry,
 )
 from app.services.document_control import DocumentControlService
 
@@ -48,6 +49,14 @@ async def update_library_settings(
 ) -> DocumentControlSettings:
     """知识库管理员更新流程模板，已送审实例稍后固定自己的快照。"""
     return await service(request).set_settings(scope, kb_id, body)
+
+
+@router.get("/libraries/{kb_id}/timeline/{document_id}")
+async def get_document_timeline(
+    kb_id: UUID, document_id: UUID, request: Request, scope: ScopeDependency,
+) -> list[DocumentTimelineEntry]:
+    """按版本读取当前用户有权查看的流转历史。"""
+    return await service(request).document_timeline(scope, kb_id, document_id)
 
 
 @router.get("/libraries/{kb_id}/events", response_model=list[DocumentControlEventView])

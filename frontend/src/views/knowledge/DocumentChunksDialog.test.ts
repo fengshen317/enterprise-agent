@@ -13,13 +13,13 @@ it('普通知识库分块入口也显示原文对照并在点击后切回原文'
   const document: knowledge.KnowledgeDocument = {
     id: 'doc-1', kb_id: 'kb-1', name: '操作规程.pdf', mime: 'application/pdf', size: 1024,
     sha256: '', status: 'ready', error_code: null, error_message: null, progress: 1,
-    chunk_count: 1, token_count: 10, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
+    chunk_count: 2, token_count: 10, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-01T00:00:00Z',
   }
   vi.mocked(knowledge.listDocumentChunks).mockResolvedValue({
-    total: 1, offset: 0, limit: 20, chunks: [{ content: '第一页操作', available: true, positions: [{
+    total: 2, offset: 0, limit: 20, chunks: [{ content: '第一页操作', available: true, positions: [{
       kind: 'pdf', page: 1, panel: 3, ocr: true, ocr_source: 'vision',
       confidence: 0.87, visual_model: 'PP-OCRv5_mobile+panel-v1',
-    }] }],
+    }] }, { content: '第二页操作', available: true, positions: [{ kind: 'pdf', page: 2 }] }],
   })
   const view = mount(DocumentChunksDialog, { props: { document }, global: { stubs: { DocumentPreview: true } } })
   try {
@@ -37,7 +37,9 @@ it('普通知识库分块入口也显示原文对照并在点击后切回原文'
     preview.vm.$emit('sourcePage', 2)
     await flushPromises()
     expect(preview.props('selectedChunk')).toBeUndefined()
-    expect(view.find('[aria-label="全部分块"]').exists()).toBe(true)
+    expect(view.find('[aria-label="全部分块"]').exists()).toBe(false)
+    expect(view.find('[aria-label="定位第 1 块原文"]').exists()).toBe(true)
+    expect(view.find('[aria-label="定位第 2 块原文"]').exists()).toBe(true)
   } finally {
     view.unmount()
   }

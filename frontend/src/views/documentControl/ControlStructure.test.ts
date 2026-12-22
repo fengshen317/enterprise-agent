@@ -6,20 +6,19 @@ import ControlStructure from './ControlStructure.vue'
 
 vi.mock('../../api/knowledge', () => ({ listDocumentChunks: vi.fn() }))
 
-it('按索引批次跨分页读取同一个父块', async () => {
+it('同一父块跨批次时自动完整显示在分块列表中', async () => {
   const chunks = ['前文', '后文'].map((content, ordinal) => ({
     content, ordinal, available: true, positions: [{ parent_id: 1, page: 1 }],
   }))
   const page = { index_run_id: 'batch', total: 2, offset: 0, limit: 1, chunks: chunks.slice(0, 1) }
-  vi.mocked(listDocumentChunks).mockResolvedValueOnce(page).mockResolvedValueOnce(page)
+  vi.mocked(listDocumentChunks).mockResolvedValueOnce(page)
     .mockResolvedValueOnce({ ...page, offset: 1, chunks: chunks.slice(1) })
   const view = mount(ControlChunks, { props: { documentId: 'doc', versionNumber: 1 } })
   await flushPromises()
-  await view.findAll('button').find(button => button.text() === '文档结构')!.trigger('click')
-  await flushPromises()
   expect(listDocumentChunks).toHaveBeenLastCalledWith('doc', 1, 100, 'batch', expect.any(AbortSignal))
-  expect(view.get('details').text()).toContain('后文')
-  expect(view.findAll('details')).toHaveLength(1)
+  expect(view.findAll('li button').map(row => row.text())).toEqual(['前文', '后文'])
+  expect(view.findAll('details')).toHaveLength(0)
+  view.unmount()
 })
 
 it('按父块归组，点击子块沿用原文位置和全局序号', async () => {

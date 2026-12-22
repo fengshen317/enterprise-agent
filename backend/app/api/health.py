@@ -13,7 +13,7 @@ from app.core.errors import ApplicationError
 from app.models.system import SystemMetadata
 
 router = APIRouter(prefix="/api/health", tags=["系统健康"])
-SCHEMA_VERSION = "59"
+SCHEMA_VERSION = "61"
 
 
 class HealthResponse(BaseModel):

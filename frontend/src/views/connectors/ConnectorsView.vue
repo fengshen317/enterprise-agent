@@ -29,6 +29,7 @@ function refreshVisibleBindings(): void {
   if (document.visibilityState === 'visible') visibilityRevision.value++
 }
 const search = ref('')
+const availableOnly = ref(false)
 const selectedKey = ref('')
 const bindingFirst = ref(false)
 const browserKey = 'browser'
@@ -38,6 +39,7 @@ const browserLoading = ref(false)
 const browserStatusError = ref('')
 let browserRevision = 0
 const browserVisible = computed(() => {
+  if (availableOnly.value && !browserDevices.value?.length && !browserCapabilities.value?.cloud_enabled) return false
   const query = search.value.trim().toLocaleLowerCase()
   return ['序列浏览器', '浏览器扩展', '本机扩展', '云端浏览器', 'chrome', 'edge', browserKey]
     .some(text => text.includes(query))
@@ -58,9 +60,14 @@ function available(card: ConnectorView): boolean {
 const visibleCards = computed(() => {
   const query = search.value.trim().toLocaleLowerCase()
   return cards.value.filter(card =>
-    [card.name, card.description, card.key].some(text => text.toLocaleLowerCase().includes(query)),
+    (!availableOnly.value || available(card)) && [card.name, card.description, card.key].some(text => text.toLocaleLowerCase().includes(query)),
   )
 })
+
+const groups = computed(() => [
+  { title: '个人连接', items: visibleCards.value.filter(card => isPersonalConnector(card.key)) },
+  { title: '工作空间', items: visibleCards.value.filter(card => !isPersonalConnector(card.key)) },
+].filter(group => group.items.length))
 
 function status(card: ConnectorView): string {
   if (store.error) return '待确认'
@@ -178,6 +185,10 @@ onUnmounted(() => {
     </header>
 
     <div class="connectors__toolbar">
+      <label><input
+        v-model="availableOnly"
+        type="checkbox"
+      /> 仅可用</label>
       <h2>全部连接器</h2>
       <input
         v-model="search"
@@ -222,56 +233,65 @@ onUnmounted(() => {
       v-if="visibleCards.length || browserVisible"
       class="connectors__grid"
     >
-      <article
-        v-for="card in visibleCards"
-        :key="card.key"
-        class="connectors__card"
-        :data-connector="card.key"
+      <template
+        v-for="group in groups"
+        :key="group.title"
       >
-        <div class="connectors__top">
-          <span
-            class="connectors__icon"
-            aria-hidden="true"
-          >{{ card.icon || '⬡' }}</span>
+        <h2>{{ group.title }}</h2>
+        <article
+          v-for="card in group.items"
+          :key="card.key"
+          class="connectors__card"
+          :data-connector="card.key"
+        >
+          <div class="connectors__top">
+            <span
+              class="connectors__icon"
+              aria-hidden="true"
+            >{{ card.icon || '⬡' }}</span>
+            <button
+              v-if="available(card)"
+              type="button"
+              class="connectors__dot"
+              :aria-label="card.name + '已连接，查看详情'"
+              title="已连接，查看详情"
+              @click="openDetails(card)"
+            >
+              <i aria-hidden="true" />
+            </button>
+            <button
+              v-else
+              type="button"
+              class="connectors__action"
+              :aria-label="(isPersonalConnector(card.key) ? '添加' : '查看') + card.name"
+              @click="openDetails(card, isPersonalConnector(card.key))"
+            >
+              ＋
+            </button>
+          </div>
           <button
-            v-if="available(card)"
             type="button"
-            class="connectors__dot"
-            :aria-label="card.name + '已连接，查看详情'"
-            title="已连接，查看详情"
+            class="connectors__main"
+            :aria-label="'查看' + card.name + '详情，' + status(card)"
             @click="openDetails(card)"
           >
-            <i aria-hidden="true" />
+            <strong>{{ card.name }}</strong>
+            <span>{{ card.description }}</span>
           </button>
-          <button
-            v-else
-            type="button"
-            class="connectors__action"
-            :aria-label="(isPersonalConnector(card.key) ? '添加' : '查看') + card.name"
-            @click="openDetails(card, isPersonalConnector(card.key))"
-          >
-            ＋
-          </button>
-        </div>
-        <button
-          type="button"
-          class="connectors__main"
-          :aria-label="'查看' + card.name + '详情，' + status(card)"
-          @click="openDetails(card)"
-        >
-          <strong>{{ card.name }}</strong>
-          <span>{{ card.description }}</span>
-        </button>
-        <footer class="connectors__footer">
-          <span>{{ status(card) }}</span>
-          <RouterLink
-            v-if="available(card)"
-            class="connectors__ask"
-            :to="connectorChat(card.key, card.name)"
-            :aria-label="'使用' + card.name + '去问问'"
-          >去问问 ↗</RouterLink>
-        </footer>
-      </article>
+          <footer class="connectors__footer">
+            <span>{{ status(card) }}</span>
+            <RouterLink
+              v-if="available(card)"
+              class="connectors__ask"
+              :to="connectorChat(card.key, card.name)"
+              :aria-label="'使用' + card.name + '去问问'"
+            >去问问 ↗</RouterLink>
+          </footer>
+        </article>
+      </template>
+      <h2 v-if="browserVisible">
+        浏览器
+      </h2>
       <article
         v-if="browserVisible"
         class="connectors__card"
@@ -308,7 +328,7 @@ onUnmounted(() => {
       v-else-if="!store.error && !store.loading"
       class="connectors__empty"
     >
-      {{ search.trim() ? '没有找到匹配的连接器' : '暂无已启动的连接器' }}
+      {{ search.trim() || availableOnly ? '没有找到匹配的连接器' : '暂无已启动的连接器' }}
     </p>
     <BrowserConnectorSetup
       v-if="selectedKey === browserKey"
@@ -368,10 +388,20 @@ onUnmounted(() => {
   &__toolbar { display: flex; flex-wrap: wrap; justify-content: flex-start; align-items: center; gap: .65rem; margin-block: 1rem .65rem; }
   &__toolbar h2 { margin: 0 auto 0 0; font-size: 1.1rem; }
   &__directory { color: $green; font-size: 13px; text-decoration: none; padding: 8px; }
-  &__search { min-width: 0; width: min(100%, 15rem); min-height: 2.2rem; padding: .35rem .7rem; border: 1px solid $line; border-radius: 7px; background: $surface; color: inherit; font: inherit; }
+  &__search { min-width: 0; width: min(100%, 15rem); min-height: 2.2rem; padding: .35rem .7rem; border: 1px solid $line; border-radius: 24px; background: $paper; color: inherit; font: inherit; }
   &__search::placeholder { color: $muted; }
-  &__grid { @include plugin-grid; }
-  &__card { @include plugin-card; }
+  &__grid { @include plugin-grid; h2 { grid-column: 1 / -1; margin-top: 14px; font-size: 17px; } }
+  &__card {
+    @include plugin-card;
+    display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: center;
+    background: transparent; border-color: transparent;
+    &:hover { background: $surface; }
+  }
+  &__top { display: contents; }
+  &__top > :last-child:not(&__icon) { grid-area: 1 / 3; }
+  &__main { grid-area: 1 / 2; }
+  &__footer { grid-column: 2 / -1; border: 0; padding: 0; }
+  @media (max-width: 820px) { &__grid { grid-template-columns: 1fr; } }
   &__icon { display: grid; place-items: center; width: clamp(24px, 4vw, 36px); height: clamp(24px, 4vw, 36px); border-radius: 12px; font-size: 22px; background: $selection; color: $green; }
   &__icon--browser i { width: 18px; height: 14px; border: 1px solid $green; border-radius: 3px; box-shadow: inset 0 4px $sidebar, inset 0 5px $green; }
   &__browser-action { @include secondary-action; padding: 5px 8px; font-size: 12px; }

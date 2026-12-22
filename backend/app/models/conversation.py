@@ -24,6 +24,28 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.models.base import Base
 
 
+class ConversationProject(Base):
+    """当前成员私有的对话项目。"""
+
+    __tablename__ = "conversation_projects"
+    __table_args__ = (Index("ix_conversation_projects_owner", "workspace_id", "user_id"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("workspaces.id"))
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
+    name: Mapped[str] = mapped_column(String(100))
+    description: Mapped[str] = mapped_column(String(1000), default="", server_default="")
+
+
+class ConversationOrganization(Base):
+    """独立保存归类信息，兼容已有会话的创建入口。"""
+
+    __tablename__ = "conversation_organization"
+    __table_args__ = (Index("ix_conversation_organization_project", "project_id"),)
+    conversation_id: Mapped[UUID] = mapped_column(ForeignKey("conversations.id"), primary_key=True)
+    project_id: Mapped[UUID | None] = mapped_column(ForeignKey("conversation_projects.id"))
+    pinned: Mapped[bool] = mapped_column(default=False, server_default="false")
+
+
 class Conversation(Base):
     """交流容器；普通问答不会隐式创建业务任务。"""
 

@@ -63,7 +63,7 @@ const configuredEndpoint = computed(() => configuredProvider.value === 'deepseek
 const sections = computed(() => [
   { key: 'llm' as const, title: '语言模型', note: '用于问答、子 Agent、摘要和定时任务。',
     fields: [...providerFields[provider.value], ...modelOptions] },
-  { key: 'search' as const, title: '联网搜索', note: '每位成员在能力中心绑定自己的 Tavily Key，此处配置公共调用限制。', fields: searchFields },
+  { key: 'search' as const, title: '联网搜索', note: '每位成员在插件页绑定自己的 Tavily Key，此处配置公共调用限制。', fields: searchFields },
 ])
 
 function apply(items: ConfigItem[]): void {

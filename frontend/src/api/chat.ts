@@ -114,10 +114,10 @@ export async function listConversations(offset = 0): Promise<Conversation[]> {
   if (!Array.isArray(body)) return invalid()
   return body.map(parseConversation)
 }
-export async function createConversation(title = '新对话', agentProfileId: string | null = null): Promise<Conversation> {
+export async function createConversation(title = '新对话', agentProfileId: string | null = null, projectId: string | null = null): Promise<Conversation> {
   return parseConversation(await requestJson('/api/conversations', {
     method: 'POST',
-    body: JSON.stringify({ title, agent_profile_id: agentProfileId }),
+    body: JSON.stringify({ title, agent_profile_id: agentProfileId, project_id: projectId }),
   }))
 }
 export async function bindConversationAgent(id: string, agentProfileId: string | null): Promise<Conversation> {

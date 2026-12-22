@@ -17,12 +17,15 @@ import { progressLabel, timeLabel } from '../knowledge/knowledgeUi'
 import ControlChunks from './ControlChunks.vue'
 import ParsedText from './ParsedText.vue'
 import ControlDialog from './ControlDialog.vue'
+import WorkbenchTheme from '../../components/WorkbenchTheme.vue'
+import ControlTimeline from './ControlTimeline.vue'
 import ControlReviewForm from './ControlReviewForm.vue'
 import OfficeEditor from './OfficeEditor.vue'
 import { documentProcessing, originalSaveFailed, parseStage } from './controlParsing'
 
 const props = withDefaults(defineProps<{
   documentId: string
+  initialView?: 'document' | 'workflow'
   initialPage?: number
   canManage?: boolean
   canContribute?: boolean
@@ -35,10 +38,11 @@ const props = withDefaults(defineProps<{
   review?: ReviewTask
   receipt?: ReceiptTask
 }>(), {
-  initialPage: undefined, canContribute: undefined, canPublish: undefined, editorError: '',
+  initialView: undefined, initialPage: undefined, canContribute: undefined, canPublish: undefined, editorError: '',
   actorId: undefined, workflow: undefined, review: undefined, receipt: undefined,
 })
 const emit = defineEmits<{ close: []; updated: [message: string]; revise: [parent: KnowledgeDocument]; edit: [source: KnowledgeDocument]; parseRetried: [] }>()
+const view = ref<'document' | 'workflow'>(props.initialView ?? (props.review || props.receipt ? 'workflow' : 'document'))
 const versions = ref<KnowledgeDocument[]>([])
 const selected = ref<KnowledgeDocument>()
 const current = computed(() => versions.value.find(item => item.is_current))
@@ -140,9 +144,9 @@ const tab = ref<'original' | 'diff'>(props.review?.expected_current_id ? 'diff' 
 const showChunks = ref(false)
 const full = ref(false)
 const anchor = ref<{ index: number; run: string }>()
-const reading = computed(() => (full.value || showChunks.value) && tab.value === 'original')
+const reading = computed(() => view.value === 'document' && (full.value || showChunks.value) && tab.value === 'original')
 const {
-  sourcePage, pageText, selectedChunk, selectedChunkNumber, mobilePane,
+  selectedChunk, selectedChunkNumber, mobilePane,
   selectChunk, clearSelectedChunk, resetComparison, syncSource,
 } = useChunkComparison('original')
 
@@ -614,13 +618,23 @@ onBeforeUnmount(() => { alive = false })
 
 <template>
   <ControlDialog
-    :class="{ 'control-dialog--reader': reading }"
-    :title="reading ? (full ? '解析全文 · ' : '原文与分块 · ') + selected?.name : review ? '审批工作单' : receipt ? '收文详情' : '文件详情'"
+    :class="{ 'control-dialog--reader': reading, 'control-dialog--workflow': view === 'workflow' }"
+    :title="view === 'workflow' ? receipt ? '收文签收' : '审批流程' : reading ? (full ? '解析全文 · ' : '原文与分块 · ') + selected?.name : '文件阅读'"
     :busy="busy"
     wide
     @close="emit('close')"
   >
     <template #actions>
+      <WorkbenchTheme v-if="view === 'workflow'" />
+      <button
+        v-if="selected"
+        type="button"
+        class="document-control__leave-reader"
+        :disabled="busy"
+        @click="view = view === 'document' ? 'workflow' : 'document'"
+      >
+        {{ view === 'document' ? '审批流程' : '查看文档' }}
+      </button>
       <template v-if="reading">
         <button
           type="button"
@@ -684,7 +698,10 @@ onBeforeUnmount(() => { alive = false })
             <span v-if="revision?.reviewer_name">审批人 {{ revision.reviewer_name }}</span>
           </div>
         </div>
-        <div class="document-control__actions">
+        <div
+          v-if="view === 'workflow'"
+          class="document-control__actions"
+        >
           <button
             v-if="canEdit"
             type="button"
@@ -704,23 +721,22 @@ onBeforeUnmount(() => { alive = false })
         </div>
       </div>
       <section
-        v-show="!reading"
+        v-if="view === 'workflow'"
         class="document-control__flow"
         aria-label="文件发布流程"
       >
         <div class="document-control__flow-current">
-          <strong>当前节点：{{ currentNode }}</strong>
           <span v-if="current">现行 V{{ current.version_number ?? 1 }} · {{ current.searchable ? '可检索' : '检索未就绪' }}</span>
           <span v-if="revision?.approval_round">第 {{ revision.approval_round }} 轮</span>
           <span v-if="nodeSince && !['released', 'superseded'].includes(activeStatus)">{{ elapsedSince(nodeSince) }}</span>
         </div>
         <ol>
           <li
-            v-for="step in processSteps"
+            v-for="(step, index) in processSteps"
             :key="step.label"
             :data-state="step.current ? 'current' : step.done ? 'done' : 'pending'"
           >
-            <span>{{ step.done ? '✓' : step.current ? '●' : '○' }}</span>
+            <span>{{ step.done ? '✓' : index + 1 }}</span>
             {{ step.label }}
           </li>
         </ol>
@@ -904,19 +920,19 @@ onBeforeUnmount(() => { alive = false })
         {{ historyError }}
       </p>
       <p
-        v-if="!reading && revision?.comment"
+        v-if="view === 'workflow' && revision?.comment"
         class="document-control__comment"
       >
         {{ activeStatus === 'returned' ? '退回理由' : '审批意见' }} · {{ revision.comment }}
       </p>
       <p
-        v-if="!reading && selected.change_summary"
+        v-if="view === 'workflow' && selected.change_summary"
         class="document-control__comment"
       >
         变更说明 · {{ selected.change_summary }}
       </p>
       <details
-        v-if="canManage"
+        v-if="view === 'document' && canManage"
         v-show="!reading"
         :open="selected.status === 'failed'"
         class="document-control__parsing"
@@ -1003,9 +1019,17 @@ onBeforeUnmount(() => { alive = false })
       <div
         class="document-control__workspace"
         :data-reading="reading"
-        :class="{ 'document-control__workspace--action': !reading && (canReview || canSubmit || receipt || (canPublish && activeStatus === 'approved')) }"
+        :class="{ 'document-control__workspace--workflow': view === 'workflow' }"
       >
-        <div class="document-control__reading">
+        <ControlTimeline
+          v-if="view === 'workflow' && !receipt && (canManage || canPublish || review || revision)"
+          :kb-id="selected.kb_id"
+          :document-id="selected.id"
+        />
+        <div
+          v-if="view === 'document'"
+          class="document-control__reading"
+        >
           <div
             v-show="!reading"
             class="document-control__toolbar document-control__toolbar--version"
@@ -1122,8 +1146,6 @@ onBeforeUnmount(() => { alive = false })
               :version-number="selected.version_number ?? 1"
               :anchor="anchor"
               :selected-number="selectedChunkNumber"
-              :source-page="sourcePage"
-              :page-text="pageText"
               @anchor="(index, run) => anchor = { index, run }"
               @select="selectChunk"
               @clear="clearSelectedChunk"
@@ -1321,9 +1343,13 @@ onBeforeUnmount(() => { alive = false })
           </p>
         </div>
         <div
-          v-show="!reading"
+          v-if="view === 'workflow'"
           class="document-control__decision"
         >
+          <p class="document-control__muted">
+            当前节点
+          </p>
+          <strong>{{ currentNode }}</strong>
           <h3 v-if="canReview || canSubmit || receipt || (canPublish && activeStatus === 'approved')">
             {{ receipt ? '收文确认' : canReview ? '处理审批' : canSubmit ? '提交版本' : '发布与发放' }}
           </h3>
@@ -1499,20 +1525,24 @@ onBeforeUnmount(() => { alive = false })
 
 .document-control__workspace {
   min-width: 0;
-  &--action {
+  &--workflow {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(276px, 29%);
-    gap: 18px;
+    gap: 24px;
     align-items: start;
-    @media (max-width: 960px) { grid-template-columns: 1fr; }
+    @media (min-width: 801px) {
+      &:has(.timeline) { grid-template-columns: minmax(0, 1fr) minmax(300px, 35%); }
+    }
     .document-control__decision {
-      position: sticky;
-      top: 76px;
+      min-width: 0;
+      overflow-wrap: anywhere;
       border: 1px solid $line;
       padding: 16px;
-      border-radius: 12px;
-      background: $paper;
-      @media (max-width: 960px) { position: static; }
+      border-radius: 16px;
+      background: $surface;
+      > strong { display: block; margin: 6px 0; font-size: 18px; }
+      .document-control__form--workflow { background: transparent; border: 0; padding: 0; }
+      textarea { background: $paper; border-radius: 12px; min-height: 90px; }
+      .document-control__actions button { border-radius: 22px; flex: 1; justify-content: center; }
     }
   }
 }
@@ -1531,6 +1561,16 @@ onBeforeUnmount(() => { alive = false })
   [data-kind='removed'] { color: #963b2b; background: #ffefeb; }
   [data-kind='added'] { color: #155d41; background: #e6f6e9; }
 }
+.control-dialog.control-dialog--workflow {
+  width: min(1080px, 96vw);
+  background: $paper;
+  border-radius: 18px;
+  :deep(.control-dialog__header) { background: $paper; gap: 8px; }
+  :deep(.workspace__theme) { background: transparent; border: 0; color: $muted; display: inline-flex; align-items: center; gap: 6px; }
+  @media (max-width: 540px) {
+    :deep(.workspace__theme) { font-size: 0; gap: 0; padding: 5px; }
+  }
+}
 .document-control__flow {
   margin: 12px 0 16px;
   padding: 12px 14px;
@@ -1544,10 +1584,15 @@ onBeforeUnmount(() => { alive = false })
   ol { display: flex; gap: 6px; padding: 6px 0; margin: 12px 0 0; overflow-x: auto; list-style: none; }
   li { flex: 1 0 100px; display: grid; justify-items: center; gap: 6px; color: $muted; text-align: center; font-size: 13px; }
   li span { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: $paper; }
+  @media (min-width: 801px) {
+    ol > li { display: flex; align-items: center; flex: 1 0 auto; }
+    ol > li:last-child { flex: 0 0 auto; }
+    ol > li:not(:last-child)::after { content: ''; flex: 1; min-width: 16px; margin-inline: 8px; height: 1px; background: $line; }
+  }
   li[data-state='done'] { color: $green; }
-  li[data-state='done'] span { background: #e4f3e9; }
+  li[data-state='done'] span { background: $selection; }
   li[data-state='current'] { color: $green; font-weight: 700; }
-  li[data-state='current'] span { background: $green; color: white; box-shadow: 0 0 0 4px #e6f2e9; }
+  li[data-state='current'] span { background: $green; color: $on-green; box-shadow: 0 0 0 4px $selection; }
   p { margin: 10px 0 0; }
 }
 
