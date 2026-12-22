@@ -8,8 +8,13 @@ import ControlStructure from './ControlStructure.vue'
 
 const props = defineProps<{
   documentId: string; versionNumber: number; selectedNumber?: number | null; sourcePage?: number; pageText?: string
+  anchor?: { index: number; run: string }
 }>()
-const emit = defineEmits<{ select: [chunk: KnowledgeChunkItem, number: number]; clear: [] }>()
+const emit = defineEmits<{ select: [chunk: KnowledgeChunkItem, number: number]; clear: []; anchor: [index: number, run: string] }>()
+function choose(item: KnowledgeChunkItem, number: number) {
+  if (page.value?.index_run_id) emit('anchor', number - 1, page.value.index_run_id)
+  emit('select', item, number)
+}
 const PAGE_SIZE = 20
 const HTTP_CONFLICT = 409
 const page = ref<KnowledgeChunkPage>()
@@ -273,7 +278,20 @@ async function turnPage(direction: -1 | 1): Promise<void> {
   }
 }
 
-void load()
+async function openAtAnchor() {
+  const target = props.anchor
+  if (!target) return load()
+  follow.value = false
+  const offset = Math.floor(target.index / PAGE_SIZE) * PAGE_SIZE
+  await load(offset, target.run)
+  const item = page.value?.chunks[target.index - offset]
+  if (!alive || !item || item.ordinal !== target.index || page.value?.index_run_id !== target.run) return
+  choose(item, target.index + 1)
+  const el = list.value
+  const row = el?.children[target.index - offset] as HTMLElement | undefined
+  if (el && row) el.scrollTop = row.offsetTop - (el.firstElementChild as HTMLElement).offsetTop
+}
+void openAtAnchor()
 onBeforeUnmount(() => {
   alive = false
   requests.abort()
@@ -398,7 +416,7 @@ onBeforeUnmount(() => {
       :chunks="tree"
       :raw="raw"
       :selected-number="selectedNumber"
-      @select="(item, number) => emit('select', item, number)"
+      @select="choose"
     />
     <ol
       v-else-if="rows.length"
@@ -455,7 +473,7 @@ onBeforeUnmount(() => {
           class="control-chunks__content"
           :aria-pressed="selectedNumber === row.number"
           :aria-label="`定位第 ${row.number} 块原文`"
-          @click="emit('select', row.original, row.number)"
+          @click="choose(row.original, row.number)"
         >
           <ChunkReading
             :item="row.original"

@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import subprocess
+from collections import Counter
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from contextvars import ContextVar
@@ -14,11 +15,12 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from html.parser import HTMLParser
 from io import BytesIO, StringIO
+from itertools import count, groupby
 from os import environ
 from pathlib import Path, PurePath
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Final, cast
+from typing import Any, Final, cast
 from unicodedata import normalize
 from urllib.parse import unquote, urljoin
 from xml.etree.ElementTree import Element, ParseError
@@ -30,14 +32,17 @@ from openpyxl import load_workbook  # type: ignore[import-untyped]
 from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter, range_boundaries  # type: ignore[import-untyped]
 from openpyxl.utils.exceptions import InvalidFileException  # type: ignore[import-untyped]
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula  # type: ignore[import-untyped]
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageDraw, UnidentifiedImageError
 from pypdf import PdfReader, apply_configuration
 from pypdf.errors import PyPdfError
 
 from app.core.errors import ApplicationError
 from app.schemas.knowledge import KnowledgeChunkStrategy
+from app.services import knowledge_deepdoc as deepdoc
+from app.services import knowledge_general as general
 from app.services.image_understanding import ImageRuntime, Transcription, review_reason, understand
 from app.services.knowledge_figures import FigureStore, figure_notes, flow_scope
+from app.services.knowledge_ir import DocumentBlock, DocumentIR
 from app.services.knowledge_layout import PageLayout, read_layout
 from app.services.knowledge_panels import panel_count, read_panel
 from app.services.knowledge_regions import PdfBounds, RelativeBox, parallel_images, screen_rows, screen_scale
@@ -45,6 +50,7 @@ from app.services.knowledge_resume import ResumeSection, resume_sections
 from app.services.knowledge_review import ReviewQueue, Ticket, markdown_tables, regional_review
 from app.services.knowledge_review_batch import ReviewSession
 from app.services.knowledge_strategy import ChunkOptions, new_unit
+from app.services.knowledge_table_continuation import link_pdf_tables
 from app.services.knowledge_text import screen_evidence
 from app.services.knowledge_visual import VisualPage, VisualParsingError, recognize_visual_page
 from app.services.model_discovery import MediaDraft, image_generator
@@ -58,7 +64,9 @@ _MAX_OCR_PAGES = 20
 _MAX_MIXED_OCR_PAGES = 40
 _MAX_WORD_OCR_IMAGES = 150
 _MAX_VISUAL_FAILURES = 2
-_SMART_VISUAL_SECONDS = 90
+# 两张候选并行时限制实际墙钟时间，给慢模型留出完整的单图响应窗口。
+_SMART_VISUAL_SECONDS = 150
+_FLOW_LOCAL_SECONDS = 24
 _MIN_REVIEW_SECONDS = 8
 _SINGLE_REVIEW_SECONDS = 30
 _MAX_OCR_IMAGE_PIXELS = 24_000_000
@@ -82,6 +90,11 @@ _MAX_CONTEXT_CHARS = 128
 _CHUNK_STRATEGY_ID = "native-structure-v1"
 _chunk_characters: ContextVar[int] = ContextVar("knowledge_chunk_characters", default=_CHUNK_CHARS)
 _options: ContextVar[ChunkOptions | None] = ContextVar("chunk_options", default=None)
+_capture_fulltext: ContextVar[bool] = ContextVar("capture_fulltext", default=False)
+_ir_groups: ContextVar[Iterator[int] | None] = ContextVar("knowledge_ir_groups", default=None)
+_ir_rendering: ContextVar[bool] = ContextVar("knowledge_ir_rendering", default=False)
+_ir_step = ChunkOptions(boundary="step")
+_ir_project = ChunkOptions(boundary="project")
 _overlap_characters: ContextVar[int] = ContextVar("knowledge_overlap_characters", default=_OVERLAP_CHARS)
 _CHUNK_RULES = {
     "pdf": "按原件物理页切分。扫描页和带图页面的补充 OCR 单独记录，保留原件页码。",
@@ -169,10 +182,15 @@ def apply_strategy(chunks: list[ParsedKnowledgeChunk], options: ChunkOptions) ->
     """仅借相邻同节正文，检索线索不改变引用正文与坐标。"""
     positions = [c.positions[0] if c.positions and isinstance(c.positions[0], dict) else {} for c in chunks]
     for i, pos in enumerate(positions):
+        if options.token_target:
+            pos["token_count"] = general.tokens(chunks[i].text)
         table = pos.get("table") or pos.get("layout_type") == "image_table" or "row_start" in pos
         image = pos.get("image") or pos.get("figure_id") or pos.get("ocr") or pos.get("generated")
         count = options.table_sentences if table else options.image_sentences if image else 0
-        hints: list[str] = []
+        hints: list[str] = [pos["overlap_text"]] if pos.get("overlap_text") else []
+        if pos.get("table_row_continuation") and pos.get("table_previous_row"):
+            # 跨页上一行只补充检索线索，当前块仍只引用本页的原件坐标。
+            hints.append("上一页同行：" + " | ".join(pos["table_previous_row"])[:_MAX_CONTEXT_CHARS])
         section = str(pos.get("section") or "").strip()
         if count:
             for j, field in ((i - 1, "before"), (i + 1, "after")):
@@ -203,7 +221,9 @@ def apply_strategy(chunks: list[ParsedKnowledgeChunk], options: ChunkOptions) ->
             pos["search_hints"] = hints
 
 
-def structure_chunks(chunks: list[ParsedKnowledgeChunk], parent_limit: int = 1500) -> list[ParsedKnowledgeChunk]:
+def structure_chunks(
+    chunks: list[ParsedKnowledgeChunk], parent_limit: int = 1500, *, separate_figures: bool = False,
+) -> list[ParsedKnowledgeChunk]:
     """在同一索引批次内用连续子块表示父块，不重复写入或向量化父正文。"""
     result: list[ParsedKnowledgeChunk] = []
     previous: tuple[object, ...] = ()
@@ -212,7 +232,13 @@ def structure_chunks(chunks: list[ParsedKnowledgeChunk], parent_limit: int = 150
     for index, item in enumerate(chunks):
         first = item.positions[0] if item.positions else {}
         pos = first if isinstance(first, dict) else {}
-        key = (pos.get("page"), pos.get("panel"), pos.get("section"), flow_scope(pos))
+        group = None
+        if separate_figures:
+            if pos.get("figure_id") or pos.get("image") or pos.get("ocr") or pos.get("generated"):
+                group = ("image", pos.get("figure_id") or index)
+            elif pos.get("table") or "row_start" in pos or pos.get("table_source"):
+                group = ("table", pos.get("table") or index)
+        key = (pos.get("page"), pos.get("panel"), pos.get("section"), flow_scope(pos), group)
         if previous != key or size + reserve.get(index, len(item.text)) > parent_limit:
             parent += 1
             size = 0
@@ -256,6 +282,12 @@ class _OcrCommands:
     fallback: set[str] = field(default_factory=set)
     visual_seconds: float = 0.0
     figures: FigureStore | None = None
+    deepdoc_remaining: float = 100.0
+    metrics: Counter[str] = field(default_factory=Counter)
+    deepdoc: bool = False
+    image_ocr: bool = True
+    page_vision: bool = False
+    small: RelativeBox | None = None
     layout_enabled: bool = False
     layout: PageLayout | None = None
     queue: ReviewQueue | None = None
@@ -274,7 +306,8 @@ def _review_image(
 ) -> tuple[Transcription, str]:
     """服务失败时保留已有 OCR，避免空转录覆盖可检索的原文。"""
     runtime = commands.runtime
-    if runtime and (model := runtime.choose(text, mixed, context, table_detected=bool(ticket and ticket.grid))):
+    if runtime and (model := runtime.choose(text, mixed, context, table_detected=bool(ticket and ticket.grid),
+                                            diagram_detected=bool(ticket and ticket.panels))):
         if image_generator(model.model) and runtime.policy.mode == "deep":
             raise KnowledgeParsingError("当前配置为绘图模型，请改选支持图片输入和文本输出的模型，或仅本次使用基础解析")
         # 失败计数仅在本次文档中有效，避免同一不可用服务耗尽整份文档的 OCR 时间。
@@ -330,27 +363,30 @@ def _run_reviews(commands: _OcrCommands, queue: ReviewQueue) -> None:
     if queue.skipped:
         commands.fallback.add("capacity")
     items = sorted((t for t in queue.items.values() if t.size), key=lambda item: -item.priority)
-    if queue.runtime.policy.mode == "precise":
-        def read(ticket: Ticket, model: MediaDraft, deadline: float) -> Transcription:
-            """同一批次仅共享只读策略，每张图独立验证结果。"""
-            if ticket.panels or ticket.grid or ticket.marks:
-                return regional_review(ticket, model, deadline)
-            return understand(ticket.path, queue.runtime.policy, model, deadline, ticket.context)
+    def read(ticket: Ticket, model: MediaDraft, deadline: float) -> Transcription:
+        """同一批次仅共享只读策略，每张图独立验证结果。"""
+        if ticket.panels or ticket.grid or ticket.marks:
+            return regional_review(ticket, model, deadline)
+        return understand(ticket.path, queue.runtime.policy, model, deadline, ticket.context)
 
-        if items:
-            commands.reviews.run(items, queue.runtime, read)
-        if commands.reviews.failed or commands.reviews.stopped:
-            commands.fallback.add("vision")
-    else:
-        for ticket in items:
-            if _SMART_VISUAL_SECONDS - commands.visual_seconds < _MIN_REVIEW_SECONDS:
-                commands.fallback.add("budget")
-                break
-            ticket.result, ticket.model = _review_image(
-                commands, ticket.path, ticket.text, ticket.mixed, monotonic() + _SMART_VISUAL_SECONDS,
-                ticket.context, ticket,
-            )
+    started = monotonic()
+    if queue.runtime.policy.mode != "precise":
+        limit = started + max(0, _SMART_VISUAL_SECONDS - commands.visual_seconds)
+        commands.reviews.deadline = min(commands.reviews.deadline or limit, limit)
+    if items:
+        commands.reviews.run(items, queue.runtime, read)
+    commands.visual_seconds += monotonic() - started
+    if commands.reviews.failed or commands.reviews.stopped:
+        commands.fallback.add("vision")
+    if commands.reviews.budget_reached:
+        commands.fallback.add("budget")
+    local_deadline = monotonic() + _FLOW_LOCAL_SECONDS
     for ticket in items:
+        if ticket.panels:
+            _read_flow_local(commands, ticket, local_deadline)
+            if not ticket.nodes or not all(all(row) for row in ticket.nodes):
+                commands.metrics["flow_partial"] += 1
+                commands.fallback.add("vision")
         if ticket.model and ticket.fragments and commands.figures:
             with Image.open(ticket.path) as image:
                 for index, box in enumerate(ticket.marks, 1):
@@ -358,11 +394,61 @@ def _run_reviews(commands: _OcrCommands, queue: ReviewQueue) -> None:
                         target = image.crop(box)
                         target = target.resize((target.width * 2, target.height * 2))
                         commands.figures.capture_pixels(f"{ticket.key}-mark-{index}", target)
-        if ticket.model and ticket.nodes and commands.figures:
-            commands.figures.discard(ticket.key)
+        if ticket.nodes and (ticket.model or any(ticket.local_panels)) and commands.figures:
+            if all(all(row) for row in ticket.nodes):
+                commands.figures.discard(ticket.key)
             with Image.open(ticket.path) as image:
                 for index, panel in enumerate(ticket.panels, 1):
                     commands.figures.capture_pixels(f"{ticket.key}-part-{index}", image.crop(panel.box))
+
+
+def _read_flow_local(commands: _OcrCommands, ticket: Ticket, deadline: float) -> None:
+    """对视觉未完整复核的分图重新 OCR，保留局部来源，不拼接其他分图。"""
+    if not commands.recognizer or not ticket.panels:
+        return
+    if not ticket.nodes:
+        ticket.nodes = [[""] * len(panel.nodes) for panel in ticket.panels]
+    if not ticket.annotations:
+        ticket.annotations = [""] * len(ticket.panels)
+    if not ticket.panel_notes:
+        ticket.panel_notes = [""] * len(ticket.panels)
+    ticket.local_panels = [""] * len(ticket.panels)
+    with Image.open(ticket.path) as image:
+        for i, panel in enumerate(ticket.panels):
+            if commands.reviews.cancelled.is_set() or monotonic() >= deadline:
+                break
+            if all(ticket.nodes[i]) and ticket.annotations[i] and ticket.panel_notes[i]:
+                continue
+            crop = image.crop(panel.box).convert("RGB")
+            if all(ticket.nodes[i]):
+                # 已得到框中文字，只在 OCR 副本遮住这些框，减少说明文字被节点打断。
+                draw = ImageDraw.Draw(crop)
+                x, y = panel.box[:2]
+                for a, b, c, d in panel.nodes:
+                    draw.rectangle((a - x, b - y, c - x, d - y), fill="white")
+            scale = min(2.0, 2400 / max(crop.size))
+            crop = crop.resize((max(1, round(crop.width * scale)), max(1, round(crop.height * scale))),
+                               Image.Resampling.LANCZOS)
+            path = ticket.path.with_name(f"{ticket.path.stem}-flow-{i}.png")
+            prefix = path.with_suffix("")
+            output = path.with_suffix(".txt")
+            try:
+                crop.save(path)
+                _run_ocr_program(
+                    [commands.recognizer, str(path), str(prefix), "-l", commands.language, "--psm", "11"],
+                    "流程分图补读", deadline, 6,
+                )
+                if output.stat().st_size <= _MAX_OCR_TEXT_BYTES:
+                    text = _OCR_CJK_SPACES.sub("", output.read_text(encoding="utf-8"))
+                    lines = [line.strip() for line in text.splitlines() if re.search(r"[\u3400-\u9fff]", line)]
+                    if lines:
+                        ticket.local_panels[i] = "\n".join(lines)
+                        commands.metrics["flow_local"] += 1
+            except (KnowledgeParsingError, OSError, ValueError):
+                continue
+            finally:
+                path.unlink(missing_ok=True)
+                output.unlink(missing_ok=True)
 
 
 @dataclass
@@ -409,11 +495,28 @@ def _run_ocr_program(argv: list[str], label: str, deadline: float, limit: int) -
 
 def _recognize_image(commands: _OcrCommands, image: Path, label: str, deadline: float) -> str:
     """读取识别器写出的有限文本，保留图片没有文字这一正常结果。"""
+    if not commands.image_ocr:
+        commands.layout = None
+        return ""
     prefix = image.with_suffix("")
     result = image.with_suffix(".txt")
     tsv = image.with_suffix(".tsv")
     options = ["-c", "tessedit_create_tsv=1", "-c", "tessedit_create_txt=1"] if commands.layout_enabled else []
     commands.layout = None
+    if commands.deepdoc and commands.deepdoc_remaining > 0 and monotonic() < deadline:
+        started = monotonic()
+        try:
+            with Image.open(image) as pixels:
+                local = deepdoc.recognize(pixels.convert("RGB"), deadline)
+            if local:
+                text, commands.layout = local
+                commands.metrics["ocr"] += 1
+                return _OCR_CJK_SPACES.sub("", text)
+        except (OSError, ImportError, ValueError, RuntimeError):
+            commands.metrics["fallback"] += 1
+        finally:
+            commands.deepdoc_remaining -= monotonic() - started
+        commands.metrics["tesseract"] += 1
     try:
         _run_ocr_program([commands.recognizer, str(image), str(prefix), "-l", commands.language, *options],
                          label, deadline, _OCR_RECOGNITION_SECONDS)
@@ -456,7 +559,7 @@ def native_chunk_strategy(
     )
 
 
-def _decode_text(content: bytes) -> str:
+def decode_document_text(content: bytes) -> str:
     """优先识别 BOM 和 UTF-8，兼容中文 Windows 导出的 GB18030。"""
     if content.startswith((b"\xff\xfe", b"\xfe\xff")):
         encoding = "utf-32" if content.startswith(b"\xff\xfe\x00\x00") else "utf-16"
@@ -474,6 +577,12 @@ def _decode_text(content: bytes) -> str:
 
 
 def _split_long_text(text: str, limit: int) -> Iterator[str]:
+    """保留仅需要检索内容的调用方式。"""
+    for start, end in _text_windows(text, limit):
+        yield text[start:end].strip()
+
+
+def _text_windows(text: str, limit: int) -> Iterator[tuple[int, int]]:
     """先合并完整句，长句才按行或分句拆分；重叠预算不能制造半句开头。"""
     offset = 0
     overlap = min(_overlap_characters.get(), limit // 2)
@@ -494,10 +603,10 @@ def _split_long_text(text: str, limit: int) -> Iterator[str]:
             end = line + 1 if line >= 0 else soft[-1] if soft else cap
             # 无自然边界的连续长串仍按字符兜底，保留原有跨块检索能力。
             start = end if line >= 0 or soft else end - overlap
-        yield text[offset:end].strip()
+        yield offset, end
         offset = start
-    if remainder := text[offset:].strip():
-        yield remainder
+    if text[offset:].strip():
+        yield offset, len(text)
 
 
 def _pack_spans(
@@ -509,14 +618,40 @@ def _pack_spans(
     heading_paragraph: int | None = None,
 ) -> Iterator[ParsedKnowledgeChunk]:
     """合并相邻小单元，保持章节、页面与非连续表格行的边界。"""
+    if (groups := _ir_groups.get()) is not None:
+        group = next(groups)
+        for span in spans:
+            if not span.text.strip():
+                continue
+            position = dict(location)
+            if range_key:
+                position.update({f"{range_key}_start": span.first, f"{range_key}_end": span.last})
+            if span.last_column:
+                position.update(column_start=1, column_end=span.last_column)
+            position["_ir"] = {"group": group, "context": context, "range_key": range_key,
+                               "heading": heading_paragraph}
+            yield ParsedKnowledgeChunk(span.text.strip(), [position])
+        return
     prefix = f"{context[:_MAX_CONTEXT_CHARS]}\n" if context else ""
     limit = _chunk_characters.get() - len(prefix)
+    options = _options.get()
+    target = options.token_target if options else None
+    budget = max(1, target - general.tokens(prefix)) if target else 0
+    token_size = 0
+    previous_body = ""
     pieces: list[str] = []
     size = first = last = last_column = 0
 
     def chunk(body: str, start: int, end: int, column_end: int) -> ParsedKnowledgeChunk:
         """按闭区间生成独立的位置对象，供引用及原件导航使用。"""
+        nonlocal previous_body
         position = dict(location)
+        # 重叠只补充同一次合并内的检索文本，不能把上一段标成当前段的原文。
+        if previous_body and target and options and options.overlap_percent and range_key != "row":
+            tail = general.suffix(previous_body, target * options.overlap_percent // 100)
+            if tail and not body.startswith(tail):
+                position["overlap_text"] = tail
+        previous_body = body
         if range_key:
             position.update({f"{range_key}_start": start, f"{range_key}_end": end})
         if column_end:
@@ -528,8 +663,10 @@ def _pack_spans(
                 body = body.partition("\n")[2]
                 if not body:
                     return ParsedKnowledgeChunk(prefix.rstrip(), [position])
-        return ParsedKnowledgeChunk(body if prefix and (body == prefix.strip() or body.startswith(prefix))
-                                    else prefix + body, [position])
+        added = "" if prefix and (body == prefix.strip() or body.startswith(prefix)) else prefix
+        if added and _capture_fulltext.get():
+            position["fulltext_prefix"] = added
+        return ParsedKnowledgeChunk(added + body, [position])
 
     for span in spans:
         body = span.text.strip()
@@ -537,19 +674,46 @@ def _pack_spans(
             continue
         keep_title = first == heading_paragraph and len(pieces) == 1
         boundary = range_key != "row" and not keep_title and new_unit(_options.get(), body)
-        if pieces and (boundary or size + len(body) + 1 > limit or (range_key == "row" and span.first > last + 1)):
+        # 巨型无标点输入先按原有限额切开，避免整串送入 BPE。
+        cost = general.tokens(body) if budget and len(body) <= limit else 0
+        # 对齐 General：先看到完整自然单元，再判断当前块是否到达软目标。
+        full = budget and not keep_title and (
+            token_size >= budget * (100 - (options.overlap_percent if options else 0)) / 100
+            if _ir_rendering.get() else token_size + cost + 1 > budget
+        )
+        if pieces and (full or boundary or size + len(body) + 1 > limit
+                       or (range_key == "row" and span.first > last + 1)):
             yield chunk("\n".join(pieces), first, last, last_column)
             pieces.clear()
-            size = last_column = 0
-        if len(body) > limit:
-            for part in _split_long_text(body, limit):
-                if part:
-                    yield chunk(part, span.first, span.last, span.last_column)
+            size = last_column = token_size = 0
+        if boundary:
+            previous_body = ""
+        if len(body) > limit or (cost > budget and range_key != "row" and not pieces):
+            consumed = 0
+            for start, end in _text_windows(body, limit):
+                window = body[start:end]
+                part = window.strip()
+                cursor = start + len(window) - len(window.lstrip())
+                for unit in general.sentences(part, budget) if budget and range_key != "row" else [part]:
+                    cursor += len(unit)
+                    if unit.strip():
+                        item = chunk(unit.strip(), span.first, span.last, span.last_column)
+                        if _capture_fulltext.get():
+                            # 同一原始长段只输出新增字符，保留原有空格及真实重复句。
+                            pos = cast(dict[str, object], item.positions[0])
+                            if consumed:
+                                pos["fulltext_continue"] = True
+                            stop = max(consumed, cursor)
+                            if body[consumed:stop] != unit.strip():
+                                pos["fulltext_body"] = body[consumed:stop]
+                            consumed = stop
+                        yield item
             continue
         if not pieces:
             first = span.first
         else:
             size += 1
+        token_size += cost + int(bool(pieces))
         pieces.append(body)
         size += len(body)
         last = span.last
@@ -573,7 +737,12 @@ def _prose_spans(lines: Sequence[str]) -> Iterator[_Span]:
     for index, line in enumerate(lines, 1):
         if line.strip():
             options = _options.get()
-            if start and options and options.boundary in {"step", "project"} and new_unit(options, line.strip()):
+            if start and (
+                options and options.boundary in {"step", "project"} and new_unit(options, line.strip())
+                or _ir_groups.get() is not None and (
+                    new_unit(_ir_step, line.strip()) or new_unit(_ir_project, line.strip())
+                )
+            ):
                 yield _Span(start, index - 1, "\n".join(lines[start - 1 : index - 1]))
                 start = 0
             start = start or index
@@ -925,6 +1094,21 @@ def _ocr_pdf_page(
     image = source.parent / "page.png"
     try:
         image = _render_pdf_page(commands, source, page, deadline)
+        if commands.small:
+            # 只有小图时整页转录会把可复制的正文再索引一遍。
+            a, b, c, d = commands.small
+            with Image.open(image) as pixels:
+                cropped = pixels.crop((a*pixels.width, b*pixels.height, c*pixels.width, d*pixels.height))
+            if min(cropped.size) >= 48:
+                path = image.with_name("inset.png")
+                cropped.save(path)
+                if commands.figures:
+                    commands.figures.capture_pixels(f"page-{page}", cropped)
+                commands.metrics["insets"] += 1
+                result = _recognize_image(commands, path, f"PDF 第 {page} 页插图", deadline)
+                commands.layout = None
+                return result
+            commands.small = None
         if commands.figures:
             commands.figures.capture(f"page-{page}", image)
         return _recognize_image(commands, image, f"PDF 第 {page} 页", deadline)
@@ -951,6 +1135,8 @@ def _visual_pdf_chunks(
                "image", "figure", "chart"}
     headings = {"doc_title", "paragraph_title", "section_header", "title"}
     pieces: list[str] = []
+    visible: list[str] = []
+    continued = False
     positions: list[object] = []
     panel = 0
     section = ""
@@ -960,7 +1146,16 @@ def _visual_pdf_chunks(
         """只提交同一标题和逻辑区域内的文字，避免目录混入正文。"""
         if not pieces:
             return None
-        return ParsedKnowledgeChunk("\n".join(pieces), list(positions))
+        text = "\n".join(pieces)
+        source = list(positions)
+        if _capture_fulltext.get():
+            first = dict(cast(dict[str, object], positions[0]))
+            if continued:
+                first["fulltext_continue"] = True
+            if (body := "\n".join(visible)) != text:
+                first["fulltext_body"] = body
+            source[0] = first
+        return ParsedKnowledgeChunk(text, source)
 
     for region in sorted(page.regions, key=lambda item: (item.panel, item.order)):
         if region.label in ignored:
@@ -988,15 +1183,25 @@ def _visual_pdf_chunks(
                     "image_width": page.width, "image_height": page.height, "visual_model": page.model,
                     **({"confidence": region.confidence} if region.confidence is not None else {})}
         limit = _chunk_characters.get() - (len(section) + 1 if not heading and section else 0)
-        for part in _split_long_text(body, limit):
+        consumed = 0
+        for start, end in _text_windows(body, limit):
+            part = body[start:end].strip()
             if pieces and size + len(part) + 1 > _chunk_characters.get():
                 if current := flush():
                     yield current
                 pieces, positions, size = [], [], 0
+            if not pieces:
+                visible.clear()
+                continued = consumed > 0
             if not pieces and not heading and section:
                 pieces.append(section)
                 size = len(section)
             pieces.append(part)
+            if consumed and visible:
+                visible[-1] += body[consumed:end]
+            else:
+                visible.append(body[consumed:end])
+            consumed = end
             size += len(part) + (1 if len(pieces) > 1 else 0)
             positions.append(position)
     if current := flush():
@@ -1045,6 +1250,99 @@ def _pdf_margins(text: str, number: int, total: int, location: dict[str, object]
         return body.strip()
     titles.add(title)
     return first.strip() + "\n" + body.strip()
+
+
+def _deep_blocks(
+    commands: _OcrCommands, image: Path, layout: PageLayout | None, source_text: str,
+    location: dict[str, object], *, preserve: bool = False,
+) -> tuple[list[ParsedKnowledgeChunk], list[deepdoc.Region]]:
+    """原生文字一一对应时才改变顺序，已有简历栏目与目录结构优先。"""
+    if commands.deepdoc_remaining <= 0:
+        commands.metrics["budget_skips"] += 1
+        return [], []
+    started = monotonic()
+    try:
+        with Image.open(image) as original:
+            pixels = original.convert("RGB")
+        regions = deepdoc.detect(pixels)
+        commands.metrics["pages"] += 1
+        if preserve or not layout or not source_text:
+            return [], regions
+        blocks = deepdoc.arrange(pixels, regions, layout, source_text)
+    except (OSError, RuntimeError, ValueError, ImportError):
+        commands.metrics["fallback"] += 1
+        return [], []
+    finally:
+        commands.deepdoc_remaining -= monotonic() - started
+    if not blocks:
+        return [], regions
+    commands.metrics["ordered"] += 1
+    result: list[ParsedKnowledgeChunk] = []
+    pending: list[str] = []
+    heading = ""
+
+    def flush() -> None:
+        """相邻正文共用软预算，避免把每个检测框当成独立片段。"""
+        if pending:
+            origin = {**location, "section": heading} if heading else location
+            result.extend(_located(_pack_spans(_prose_spans(pending), origin, context=heading), layout))
+            pending.clear()
+
+    for block in blocks:
+        body = _OCR_CJK_SPACES.sub("", block.text)
+        if block.table:
+            flush()
+            commands.metrics["tables"] += 1
+            result.extend(_table_reading(block.table, {
+                **location, "boxes": [list(block.region.box)], "coordinate_system": "page_ratio",
+                "table_source": "deepdoc",
+                **({"table_columns": block.table_layout.columns, "table_header_rows": block.table_layout.header_rows,
+                    "table_row_boxes": block.table_layout.row_boxes} if block.table_layout else {}),
+            }, heading))
+        else:
+            if block.region.kind == 0 and len(body) <= _MAX_CONTEXT_CHARS:
+                flush()
+                heading = body
+            pending.extend(body.splitlines())
+    flush()
+    return result, regions
+
+
+def _region_reviews(
+    commands: _OcrCommands, image: Path, regions: list[deepdoc.Region], number: int,
+    text: str, recognized: str,
+) -> list[_ReviewSlot]:
+    """局部复核只补充新证据，不得以局部转录替换页外正文或其他图。"""
+    queue = commands.queue
+    if not queue or not commands.layout:
+        return []
+    slots: list[_ReviewSlot] = []
+    with Image.open(image) as pixels:
+        for region in deepdoc.reading_order(regions):
+            a, b, c, d = region.box
+            if region.kind != 3 or (c-a)*(d-b) < .035 or min((c-a)*pixels.width, (d-b)*pixels.height) < 50:
+                continue
+            inside: list[str] = []
+            nearby: list[tuple[float, str]] = []
+            for word, x, y, end, bottom in commands.layout.raw:
+                if a <= (x+end)/2 <= c and b <= (y+bottom)/2 <= d:
+                    inside.append(word)
+                elif a <= (x+end)/2 <= c and min(abs(bottom-b), abs(y-d)) < .08:
+                    nearby.append((min(abs(bottom-b), abs(y-d)), word))
+            hint = (" ".join(w for _, w in sorted(nearby, key=lambda pair: pair[0])) or text)[:_MAX_CONTEXT_CHARS]
+            key = f"page-{number}-figure-{len(slots)+1}"
+            ticket = queue.add(key, image, " ".join(inside), True, hint, [region.box])
+            if not ticket:
+                continue
+            if commands.figures:
+                commands.figures.capture_pixels(key, pixels.crop((
+                    a*pixels.width, b*pixels.height, c*pixels.width, d*pixels.height,
+                )))
+            slots.append(_ReviewSlot(ticket, {"kind": "pdf", "page": number, "figure_id": key,
+                                              "image_context": hint}, [], text + "\n" + recognized))
+            if len(slots) >= 4:
+                break
+    return slots
 
 
 def _pdf_chunks(
@@ -1114,8 +1412,27 @@ def _pdf_chunks(
                     uncovered.append(number)
                     continue
             elif ocr is not None:
-                needs_ocr = bool(page.images)
+                needs_ocr = ocr.page_vision or (bool(ocr.image_ocr or ocr.runtime) and bool(page.images))
+            if scan and needs_ocr and ocr and not ocr.image_ocr and not ocr.runtime:
+                uncovered.append(number)
+                continue
             if not needs_ocr or ocr is None:
+                if ocr and ocr.deepdoc and source and layout and layout_remaining > 0:
+                    started = monotonic()
+                    try:
+                        rendered = _render_pdf_page(ocr, source, number, started + layout_remaining)
+                        blocks, _ = _deep_blocks(ocr, rendered, layout, text, location,
+                                                 preserve=bool(sections or _toc_groups(text)))
+                        if blocks:
+                            yield from blocks
+                            continue
+                    except KnowledgeParsingError:
+                        ocr.metrics["fallback"] += 1
+                    finally:
+                        elapsed = monotonic() - started
+                        layout_remaining -= elapsed
+                        if deadline:
+                            deadline += elapsed
                 yield from _located(_pdf_sections(text, location, sections), layout)
                 continue
             if scan:
@@ -1135,23 +1452,48 @@ def _pdf_chunks(
             if not deadline:
                 deadline = monotonic() + _OCR_DOCUMENT_SECONDS
             visual_chunks: list[ParsedKnowledgeChunk] = []
-            if visual_service_url:
+            if visual_service_url and not ocr.deepdoc and not ocr.page_vision:
                 try:
                     visual_page = _visual_pdf_page(ocr, source, number, deadline, visual_service_url)
                     visual_chunks = list(_visual_pdf_chunks(visual_page, location, "" if scan else text))
                 except VisualParsingError:
                     visual_chunks = []
             ratio = float(page.cropbox.height) / max(float(page.cropbox.width), 1)
-            if (scan and not visual_chunks and 2 <= round(ratio * 16 / 9) <= 6
+            if (ocr.image_ocr and scan and not visual_chunks and 2 <= round(ratio * 16 / 9) <= 6
                     and abs(ratio * 16 / 9 - round(ratio * 16 / 9)) < 0.03):
                 visual_chunks = _slide_chunks(ocr, source, number, deadline)
             screens = bool(
-                regions and len(regions.regions) >= 2 and ocr.layout_enabled and ocr.screen_remaining > 0
+                ocr.image_ocr and regions and len(regions.regions) >= 2 and ocr.layout_enabled
+                and ocr.screen_remaining > 0
                 and (scan or _PDF_MARGIN.fullmatch(text)) and (not ocr.runtime or ocr.runtime.policy.mode != "deep")
             )
+            ocr.small = None
+            if (ocr.deepdoc and not scan and not ocr.page_vision and layout and regions
+                    and not regions.regions and len(regions.small) == 1 and len(page.images) == 1
+                    and (not ocr.runtime or ocr.runtime.policy.mode != "deep")):
+                ocr.small = regions.small[0]
             recognized = ("\n".join(c.text for c in visual_chunks) if visual_chunks
-                          else _ocr_pdf_page(ocr, source, number, deadline, screens))
+                          else _ocr_pdf_page(ocr, source, number, deadline, screens or ocr.deepdoc))
+            blocks = []
+            reviews: list[_ReviewSlot] = []
+            if ocr.deepdoc and not visual_chunks:
+                image = source.parent / "page.png"
+                remaining_local = ocr.deepdoc_remaining
+                blocks, detected = _deep_blocks(
+                    ocr, image, ocr.layout if scan else layout, recognized if scan else text,
+                    {**location, "ocr": True, "figure_id": f"page-{number}"} if scan else location,
+                    preserve=bool(sections or _toc_groups(text)),
+                )
+                deadline += remaining_local - ocr.deepdoc_remaining
+                # 原件中单张流程图可能有多条泳道，先按原图识别整体连线，避免局部框割断箭头。
+                diagram = bool(regions and len(regions.regions) == 1 and review_reason(recognized, text) == "diagram")
+                if not screens and not diagram:
+                    reviews = _region_reviews(ocr, image, detected, number, text, recognized)
+                if not ocr.queue and not screens:
+                    image.unlink(missing_ok=True)
             supplement = dict(location)
+            if ocr.small:
+                supplement.update(coordinate_system="page_ratio", boxes=[list(ocr.small)])
             if ocr.figures:
                 supplement["figure_id"] = f"page-{number}"
                 body_lines = [line.strip() for line in text.splitlines()
@@ -1177,9 +1519,9 @@ def _pdf_chunks(
                             if local_rows:
                                 ocr.queue.add(f"page-{number}-screen-{index}", image,
                                               "\n".join(row.text for row in local_rows), True, text, [rect])
-                    elif ocr.queue and not panels:
-                        ticket = ocr.queue.add(f"page-{number}", image, recognized, not scan, text,
-                                               regions.regions if regions and not scan else None)
+                    elif ocr.queue and not panels and not reviews:
+                        areas = [ocr.small] if ocr.small else (regions.regions if regions and not scan else None)
+                        ticket = ocr.queue.add(f"page-{number}", image, recognized, not scan, text, areas)
                 finally:
                     image.unlink(missing_ok=True)
             candidate = not ocr.queue and ocr.runtime and ocr.runtime.choose(recognized, not scan, text)
@@ -1201,9 +1543,15 @@ def _pdf_chunks(
                     if not supplement.get("image_context") and result.text.strip():
                         supplement["image_excerpt"] = result.text.strip().splitlines()[0][:_MAX_CONTEXT_CHARS]
                     yield from _descriptions(result, supplement, name)
-                    if result.text.strip():
+                    if ocr.page_vision:
+                        ocr.metrics["page_reviews"] += 1
+                    # 整页服务有时只抄录文字层，不能因此丢掉本地已经读出的图中标注。
+                    redundant = ocr.page_vision and not scan and not _ocr_new_lines(result.text, text)
+                    if result.text.strip() and not redundant:
                         visual_chunks = []
                         recognized = result.text
+                        if scan:
+                            blocks = []
                         supplement = {**supplement, "visual_model": name, "ocr_source": "vision"}
                     elif not recognized and scan:
                         continue
@@ -1231,13 +1579,14 @@ def _pdf_chunks(
             elif scan:
                 if not recognized and not ticket:
                     raise KnowledgeParsingError(f"PDF 第 {number} 页 OCR 未识别到正文")
-                local = _located(_pdf_sections(recognized, {**supplement, "ocr": True}), ocr.layout)
+                local = (iter(blocks) if blocks else
+                         _located(_pdf_sections(recognized, {**supplement, "ocr": True}), ocr.layout))
             else:
                 # 仅有版权行的图片页在识别成功后无需单独索引版权行。
                 if recognized.strip() and _PDF_MARGIN.fullmatch(text):
                     supplement["running_header"] = text
                 else:
-                    yield from _located(_pdf_sections(text, location, sections), layout)
+                    yield from blocks or _located(_pdf_sections(text, location, sections), layout)
                 local = _located(_pack_spans(
                     _prose_spans(_ocr_new_lines(recognized, text)), {"ocr_source": "image", **supplement, "ocr": True},
                 ), ocr.layout)
@@ -1245,6 +1594,7 @@ def _pdf_chunks(
                 yield _ReviewSlot(ticket, supplement, list(local), text if not scan else "")
             else:
                 yield from local
+            yield from reviews
         if uncovered:
             pages = "、".join(map(str, uncovered[:12]))
             omitted = f"等 {len(uncovered)} 页" if len(uncovered) > 12 else "页"
@@ -1335,7 +1685,14 @@ def _table_chunks(table: Element, location: dict[str, object], context: str) -> 
     """仅完整物理行附加布局，长行切片仍以实际片段为准。"""
     rows = table.findall(_WORD_NS + "tr")
     merged = any(item.tag in {_WORD_NS + "gridSpan", _WORD_NS + "vMerge"} for item in table.iter())
-    for chunk in _pack_spans(_word_table_rows(table), location, range_key="row", context=context):
+    # 复杂 Word 表格先保留已有的原生网格和跨行信息，避免逐行提取丢失合并关系。
+    token = _ir_groups.set(None) if merged and _ir_groups.get() is not None else None
+    try:
+        chunks = list(_pack_spans(_word_table_rows(table), location, range_key="row", context=context))
+    finally:
+        if token is not None:
+            _ir_groups.reset(token)
+    for chunk in chunks:
         if merged:
             pos = cast(dict[str, object], chunk.positions[0])
             start, end = int(str(pos["row_start"])), int(str(pos["row_end"]))
@@ -1641,7 +1998,7 @@ def docx_comparison_lines(content: bytes) -> Iterator[str]:
 
 def text_comparison_lines(content: bytes) -> Iterator[str]:
     """以原件编码解码文本，保留行、缩进和空行。"""
-    yield from _decode_text(content).splitlines()
+    yield from decode_document_text(content).splitlines()
 
 
 def _table_rows(rows: Iterable[tuple[int, int, Sequence[object]]]) -> Iterator[_Span]:
@@ -1904,13 +2261,13 @@ def _document_chunks(
 ) -> Generator[_Part]:
     """选择与格式匹配的提取器，集中校验 Office 容器资源。"""
     if extension in {".txt", ".md", ".markdown"}:
-        yield from _text_chunks(_decode_text(content), markdown=extension != ".txt")
+        yield from _text_chunks(decode_document_text(content), markdown=extension != ".txt")
     elif extension == ".csv":
-        yield from _csv_chunks(_decode_text(content))
+        yield from _csv_chunks(decode_document_text(content))
     elif extension == ".pdf":
         yield from _pdf_chunks(content, ocr, visual_service_url)
     elif extension in {".html", ".htm"}:
-        spans = _prose_spans(_html_text(_decode_text(content)).splitlines())
+        spans = _prose_spans(_html_text(decode_document_text(content)).splitlines())
         yield from _pack_spans(spans, {"kind": "html"})
     elif extension == ".eml":
         yield from _email_chunks(content)
@@ -1935,8 +2292,17 @@ def _table_reading(
     rows: list[list[str]], position: dict[str, object], prefix: str,
 ) -> Iterator[ParsedKnowledgeChunk]:
     """按整行切分 Markdown，每个子块重复列名，超长行退回逐字段文本。"""
-    header = "| " + " | ".join(rows[0]) + " |"
-    separator = "|" + "---|" * len(rows[0])
+    if _ir_groups.get() is not None:
+        yield ParsedKnowledgeChunk("\n".join(" | ".join(row) for row in rows), [{
+            **position, "layout_type": "image_table", "_ir": {"context": prefix, "table_rows": rows},
+        }])
+        return
+    headers = cast(list[list[str]], position.get("table_render_headers") or [rows[0]])
+    physical_header = int(cast(int, position.get("table_physical_header_rows", 1)))
+    names = [" / ".join(dict.fromkeys(cell for cell in column if cell.strip()))
+             for column in zip(*headers, strict=True)]
+    header = "| " + " | ".join(names) + " |"
+    separator = "|" + "---|" * len(names)
     label = f"{prefix[:_MAX_CONTEXT_CHARS]}\n" if prefix else ""
     heading = label + header + "\n" + separator
     limit = _chunk_characters.get()
@@ -1944,23 +2310,43 @@ def _table_reading(
     body: list[str] = []
     first = 1
 
+    def row_location(start: int, end: int) -> dict[str, object]:
+        """仅提供当前物理页的行框，跨页关联使用独立逻辑行号。"""
+        pos = {k: v for k, v in position.items()
+               if k not in {"table_columns", "table_row_boxes", "table_render_headers", "table_physical_header_rows"}}
+        pos.update(image_row_start=start, image_row_end=end)
+        if "logical_table_id" in pos:
+            offset = int(cast(int, pos["logical_row_offset"]))
+            pos.update(logical_row_start=offset + start, logical_row_end=offset + end)
+            if start > 1:
+                pos.pop("table_row_continuation", None)
+                pos.pop("table_previous_row", None)
+        if isinstance(boxes := position.get("table_row_boxes"), list):
+            selected = boxes[physical_header + start - 1:physical_header + end]
+            if start == 1 and physical_header:
+                selected = boxes[:physical_header] + selected
+            if selected:
+                pos["boxes"] = selected
+        return pos
+
     def table_chunk() -> ParsedKnowledgeChunk:
         """只将通过校验的完整表行交给阅读版绘制。"""
         return ParsedKnowledgeChunk(heading + "\n" + "\n".join(body), [{
-            **position, "layout_type": "image_table", "image_row_start": first,
-            "image_row_end": first + len(body) - 1,
+            **row_location(first, first + len(body) - 1), "layout_type": "image_table",
+            **({"fulltext_prefix": label} if _capture_fulltext.get() and label else {}),
         }])
 
-    for number, cells in enumerate(rows[1:], 1):
+    for number, cells in enumerate(rows[physical_header:], 1):
         line = "| " + " | ".join(cells) + " |"
         if body and size + len(line) + 1 > limit:
             yield table_chunk()
             size = len(heading)
             body.clear()
         if len(heading) + len(line) + 1 > limit:
-            fields = [f"{title or i}：{value}" for i, (title, value) in enumerate(zip(rows[0], cells, strict=True), 1)]
-            yield from _pack_spans(_prose_spans(fields), {**position, "image_row_start": number,
-                                                          "image_row_end": number}, context=prefix)
+            fields = [f"{title or i}：{value}" for i, (title, value) in enumerate(zip(names, cells, strict=True), 1)]
+            field_position = row_location(number, number)
+            field_position.pop("layout_type", None)
+            yield from _pack_spans(_prose_spans(fields), field_position, context=prefix)
             continue
         if not body:
             first = number
@@ -1997,13 +2383,21 @@ def _panel_reading(ticket: Ticket, origin: dict[str, object]) -> Iterator[Parsed
         if "figure_id" in pos:
             pos["figure_id"] = f"{ticket.key}-part-{index}"
         annotation = ticket.annotations[index - 1] if ticket.annotations else ""
+        note = ticket.panel_notes[index - 1] if ticket.panel_notes else ""
         context = f"分图 {index}"
-        text = "节点：" + "、".join(nodes)
+        text = "节点：" + "、".join(node for node in nodes if node) if any(nodes) else ""
         if annotation:
-            text += "\n标注：" + annotation
-        yield from _pack_spans(_prose_spans(text.splitlines()), {**pos, "ocr": True, "ocr_source": "vision"},
-                               context=context)
-        if panel.edges:
+            text += ("\n" if text else "") + "标注：" + annotation
+        if note:
+            text += ("\n" if text else "") + "说明：" + note
+        if text:
+            yield from _pack_spans(_prose_spans(text.splitlines()), {**pos, "ocr": True, "ocr_source": "vision"},
+                                   context=context)
+        local = ticket.local_panels[index - 1] if ticket.local_panels else ""
+        if local:
+            yield from _pack_spans(_prose_spans(local.splitlines()),
+                                   {**pos, "ocr": True, "ocr_source": "image"}, context=f"{context} · 本地识别")
+        if panel.edges and all(nodes):
             # 同名框仍是不同节点；序号只在当前分区中有效。
             labels = [f"{node}（框 {i}）" if nodes.count(node) > 1 else node for i, node in enumerate(nodes, 1)]
             lines = [f"{labels[a]} → {labels[b]}" for a, b in panel.edges]
@@ -2014,16 +2408,20 @@ def _panel_reading(ticket: Ticket, origin: dict[str, object]) -> Iterator[Parsed
 def _reviewed_chunks(slot: _ReviewSlot) -> Iterator[ParsedKnowledgeChunk]:
     """保留原生正文，转录未提供新增文字时保留已有 OCR。"""
     ticket = slot.ticket
-    if not ticket.model:
+    if not ticket.model and not any(ticket.local_panels):
         if not slot.local and not ticket.mixed:
             raise KnowledgeParsingError(f"PDF 第 {slot.origin['page']} 页 OCR 未识别到正文")
         yield from slot.local
         return
-    origin = {**slot.origin, "review_reason": ticket.reason or "precise", "visual_model": ticket.model}
+    origin = {**slot.origin, "review_reason": ticket.reason or "precise"}
+    if ticket.model:
+        origin["visual_model"] = ticket.model
     if ticket.box:
         origin.update(coordinate_system="page_ratio", boxes=[list(ticket.box)])
     if ticket.nodes:
         yield from _panel_reading(ticket, origin)
+        if not all(all(row) for row in ticket.nodes):
+            yield from slot.local
         return
     position = {**origin, "ocr": True, "ocr_source": "vision"}
     if ticket.fragments:
@@ -2103,6 +2501,79 @@ def _ordered_chunks(source: Iterable[_Part], ocr: _OcrCommands | None) -> Iterat
             yield part
 
 
+def render_document(document: DocumentIR, *, options: ChunkOptions | None = None,
+                    size: int | None = None, overlap: int | None = None) -> list[ParsedKnowledgeChunk]:
+    """仅从中间文档生成索引分块，不重新读取原件或调用模型。"""
+    options = options or (ChunkOptions.model_validate(document.options) if document.options else None)
+    chunk_token = _chunk_characters.set(size if size is not None else document.size)
+    overlap_token = _overlap_characters.set(overlap if overlap is not None else document.overlap)
+    option_token = _options.set(options)
+    fulltext_token = _capture_fulltext.set(True)
+    render_token = _ir_rendering.set(True)
+    chunks: list[ParsedKnowledgeChunk] = []
+    saved_figures: set[str] = set()
+    try:
+        for group, items in groupby(document.blocks, key=lambda block: block.group):
+            blocks = list(items)
+            if group is None:
+                for block in blocks:
+                    if block.table_rows:
+                        pos = dict(block.positions[0])
+                        rendered = list(_table_reading(block.table_rows, pos, block.context))
+                        # 整张表格共享预览图，多个行组只在第一块保存图片。
+                        for i, chunk in enumerate(rendered):
+                            if i:
+                                location = cast(dict[str, object], chunk.positions[0])
+                                location.pop("figure_jpeg", None)
+                                location.pop("has_figure", None)
+                        chunks.extend(rendered)
+                    else:
+                        chunks.append(ParsedKnowledgeChunk(block.text, [dict(p) for p in block.positions]))
+                continue
+            first = blocks[0]
+            key = first.range_key or "_source"
+            spans = []
+            for i, block in enumerate(blocks, 1):
+                pos = block.positions[0]
+                spans.append(_Span(pos.get(key + "_start", i), pos.get(key + "_end", i),
+                                   block.text, pos.get("column_end", 0)))
+            location = {k: v for k, v in first.positions[0].items()
+                        if k not in {key + "_start", key + "_end", "boxes", "cells", "figure_jpeg",
+                                     "has_figure", "column_start", "column_end"}}
+            for chunk in _pack_spans(spans, location, range_key=key, context=first.context,
+                                     heading_paragraph=first.heading):
+                pos = cast(dict[str, Any], chunk.positions[0])
+                selected = [b.positions[0] for span, b in zip(spans, blocks, strict=True)
+                            if span.first <= pos[key + "_end"] and span.last >= pos[key + "_start"]]
+                # 合并位置仅采用当前自然单元的坐标，不跨图片或版面。
+                boxes = [box for source in selected for box in source.get("boxes", [])]
+                if boxes and len(boxes) <= 128 and all(source.get("boxes") for source in selected):
+                    pos["boxes"] = boxes
+                if key == "_source":
+                    pos.pop("_source_start")
+                    pos.pop("_source_end")
+                figure = str(pos.get("figure_id") or "")
+                if first.positions[0].get("figure_jpeg") and figure not in saved_figures:
+                    pos.update(figure_jpeg=first.positions[0]["figure_jpeg"], has_figure=True)
+                    saved_figures.add(figure)
+                chunks.append(chunk)
+        if not chunks or len(chunks) > _MAX_CHUNKS:
+            raise KnowledgeParsingError("中间文档没有可用正文或超过分块上限")
+        cast(dict[str, object], chunks[0].positions[0]).update(document.diagnostics, fulltext_version=1)
+        if options:
+            apply_strategy(chunks, options)
+        if document.structured and document.extension in {".pdf", ".docx"}:
+            chunks = structure_chunks(chunks, document.parent_limit,
+                                      separate_figures=bool(options and options.boundary == "figure"))
+        return chunks
+    finally:
+        _ir_rendering.reset(render_token)
+        _capture_fulltext.reset(fulltext_token)
+        _options.reset(option_token)
+        _overlap_characters.reset(overlap_token)
+        _chunk_characters.reset(chunk_token)
+
+
 def parse_knowledge_document(
     filename: str,
     content: bytes,
@@ -2118,6 +2589,8 @@ def parse_knowledge_document(
     parent_limit: int = 1500,
     reviews: ReviewSession | None = None,
     chunk_options: ChunkOptions | None = None,
+    capture_fulltext: bool = False,
+    document_ir: DocumentIR | None = None,
 ) -> list[ParsedKnowledgeChunk]:
     """从知识库原件生成文本及真实位置，遇到解析缺口时终止本次构建。
 
@@ -2130,6 +2603,8 @@ def parse_knowledge_document(
         ocr_language: 部署方已安装的 Tesseract 语言标识，支持加号连接。
         visual_service_url: 可选内部视觉解析服务地址；未配置时沿用现有 OCR。
         structured: 建立批次内的父子关系，供文控结构树读取。
+        capture_fulltext: 记录阅读所需的原段落边界，不改变向量输入。
+        document_ir: 接收可独立重放的提取结果。
 
     Returns:
         按原件阅读顺序排列的非空片段。
@@ -2150,14 +2625,23 @@ def parse_knowledge_document(
         if not re.fullmatch(r"\w+(?:\+\w+)*", ocr_language):
             raise KnowledgeParsingError("Word OCR 需要有效的语言配置")
         ocr = _OcrCommands("", tesseract_command, ocr_language, image_runtime)
+    if ocr and chunk_options:
+        ocr.deepdoc = chunk_options.use_deepdoc
+        ocr.image_ocr = chunk_options.image_ocr
+        if chunk_options.skip_layout_service(bool(image_runtime and image_runtime.policy.mode == "deep")):
+            visual_service_url = None
+        ocr.layout_enabled |= ocr.deepdoc
+        ocr.page_vision = bool(chunk_options.page_vision and image_runtime and image_runtime.policy.mode == "deep")
     if not 256 <= max_chunk_characters <= 2048 or not 0 <= long_span_overlap_characters <= 128:
         raise KnowledgeParsingError("无效的原生分块配置")
     # 解析在线程中运行；ContextVar 使不同知识库的分块配置不会相互串用。
     chunk_token = _chunk_characters.set(max_chunk_characters)
     options_token = _options.set(chunk_options)
+    fulltext_token = _capture_fulltext.set(capture_fulltext)
     overlap_token = _overlap_characters.set(long_span_overlap_characters)
+    ir_token = _ir_groups.set(count() if document_ir is not None else None)
     chunks: list[ParsedKnowledgeChunk] = []
-    if structured and ocr:
+    if (structured or capture_fulltext) and ocr:
         ocr.figures = FigureStore()
     source = _document_chunks(extension, content, ocr, visual_service_url)
     resources = ExitStack()
@@ -2189,9 +2673,15 @@ def parse_knowledge_document(
         source.close()
         _chunk_characters.reset(chunk_token)
         _options.reset(options_token)
+        _capture_fulltext.reset(fulltext_token)
         _overlap_characters.reset(overlap_token)
+        _ir_groups.reset(ir_token)
     if not chunks:
         raise KnowledgeParsingError("文件没有可用于建立索引的正文")
+    if capture_fulltext and chunks[0].positions and isinstance(chunks[0].positions[0], dict):
+        chunks[0].positions[0]["fulltext_version"] = 1
+    if ocr and ocr.deepdoc and isinstance(chunks[0].positions[0], dict):
+        chunks[0].positions[0]["deepdoc"] = dict(ocr.metrics)
     if ocr and image_runtime and image_runtime.auth_warning and isinstance(chunks[0].positions[0], dict):
         ocr.fallback.add("vision")
         chunks[0].positions[0]["visual_warning"] = image_runtime.auth_warning
@@ -2202,12 +2692,36 @@ def parse_knowledge_document(
             chunks[0].positions[0]["visual_review"] = {
                 "candidates": total, "completed": successful, "budget_reached": "budget" in ocr.fallback,
                 "focused": sum(bool(t.fragments and t.model) for t in ocr.queue.items.values()),
-                **({"reused": ocr.reviews.reused, "retries": ocr.reviews.retries, "failed": ocr.reviews.failed,
-                    "skipped": ocr.queue.skipped + ocr.reviews.stopped}
-                   if ocr.queue.runtime.policy.mode == "precise" else {}),
+                "reused": ocr.reviews.reused, "retries": ocr.reviews.retries, "failed": ocr.reviews.failed,
+                "skipped": ocr.queue.skipped + ocr.reviews.stopped,
+                "errors": ocr.reviews.error_counts,
+                "seconds": round(ocr.visual_seconds, 2),
             }
     if ocr and ocr.fallback and chunks[0].positions and isinstance(chunks[0].positions[0], dict):
         chunks[0].positions[0]["visual_fallback"] = True
+    if document_ir is not None:
+        document_ir.extension = extension
+        document_ir.structured = structured
+        document_ir.parent_limit = parent_limit
+        document_ir.size = max_chunk_characters
+        document_ir.overlap = long_span_overlap_characters
+        document_ir.options = chunk_options.model_dump() if chunk_options else None
+        document_ir.diagnostics = {}
+        document_ir.blocks = []
+        for chunk in chunks:
+            positions = [dict(p) for p in chunk.positions if isinstance(p, dict)]
+            meta = positions[0].pop("_ir", {})
+            for field_name in ("deepdoc", "visual_review", "visual_warning", "visual_fallback", "fulltext_version"):
+                if field_name in positions[0]:
+                    document_ir.diagnostics[field_name] = positions[0].pop(field_name)
+            block = DocumentBlock(text=chunk.text, positions=positions, **meta)
+            # 先统一 JSON 的坐标和表格数组表示，确保入库存取前后生成同一批分块。
+            document_ir.blocks.append(DocumentBlock.model_validate(block.model_dump(mode="json")))
+        link_pdf_tables(document_ir)
+        return render_document(document_ir)
     if chunk_options:
         apply_strategy(chunks, chunk_options)
-    return structure_chunks(chunks, parent_limit) if structured and extension in {".pdf", ".docx"} else chunks
+    if structured and extension in {".pdf", ".docx"}:
+        separate = bool(chunk_options and chunk_options.boundary == "figure")
+        return structure_chunks(chunks, parent_limit, separate_figures=separate)
+    return chunks

@@ -80,6 +80,7 @@ from app.services.auth import require_membership
 from app.services.config_service import ConfigService
 from app.services.document_operations import DocumentWrite
 from app.services.image_understanding import ImagePolicy
+from app.services.knowledge_evidence import select_complementary
 from app.services.knowledge_figures import retrieval_positions
 from app.services.knowledge_migration import (
     READ_ONLY_MIGRATION_PHASES,
@@ -106,7 +107,8 @@ from app.services.knowledge_permissions import (
     store_library_permissions,
 )
 from app.services.knowledge_previews import rendered_pdf_page_count
-from app.services.knowledge_reranker import rerank_chunks
+from app.services.knowledge_reranker import MAX_CROSS_ENCODER_CANDIDATES, is_cross_encoder, rerank_chunks
+from app.services.knowledge_strategy import ChunkOptions
 from app.services.knowledge_text import reading_override
 from app.services.knowledge_version_diff import compare_document_versions
 from app.services.model_discovery import CapabilityOptions
@@ -616,7 +618,10 @@ class KnowledgeService:
             defaults = (await self.config_service.capabilities()).defaults
             policy.resolve_defaults(defaults)
         visual_profile_id = kb.native_visual_profile_id
-        if visual_profile_id is None:
+        options = ChunkOptions.model_validate((kb.parser_config or {}).get("chunk_options") or {})
+        if options.skip_layout_service(policy.mode == "deep"):
+            visual_profile_id = None
+        elif visual_profile_id is None:
             profiles = await self._native_service().visual_profiles.view()
             if profiles.profile is not None and profiles.profile.enabled:
                 visual_profile_id = profiles.active_profile_id
@@ -759,9 +764,11 @@ class KnowledgeService:
             if self.config_service is None:
                 raise ApplicationError("KNOWLEDGE_MODEL_PROFILES_UNAVAILABLE", "知识库模型档案服务不可用", 503)
             for profile_id, already_bound in profile_ids:
-                await self.config_service.settings_for_enterprise_profile(
+                model_settings = await self.config_service.settings_for_enterprise_profile(
                     profile_id, require_available=not already_bound,
                 )
+                if profile_id == body.answer_model_profile_id and is_cross_encoder(model_settings.llm_model):
+                    raise ApplicationError("INVALID_MODEL_ROLE", "重排专用模型不能作为问答模型", 422)
         async with self.factory.begin() as session:
             kb = await self._kb(session, scope, kb_id, lock=True)
             self._require_controlled_folder(kb)
@@ -794,7 +801,11 @@ class KnowledgeService:
             self._require_content_write(kb, controlled_draft=True)
             if kb.backend != "native" or kb.status != "ready":
                 raise ApplicationError("KNOWLEDGE_NATIVE_SETTINGS_UNAVAILABLE", "仅已就绪的原生知识库支持此配置", 409)
-            if body.visual_profile_id is not None:
+            if body.visual_profile_id is not None and not (
+                body.chunk_options and body.chunk_options.skip_layout_service(
+                    bool(body.image_policy and body.image_policy.mode == "deep")
+                ) and kb.native_visual_profile_id == body.visual_profile_id
+            ):
                 options = await self._native_service().visual_profiles.view()
                 selected = next((item for item in options.profiles if item.id == body.visual_profile_id), None)
                 if selected is None or (
@@ -809,12 +820,13 @@ class KnowledgeService:
                     if not self.config_service or not body.visual_parse_enabled:
                         raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "请先启用图片识别", 422)
                     capabilities = await self.config_service.capabilities()
-                    selected_models = {"ocr": policy.ocr, "vision": policy.vision, "multimodal": policy.multimodal}
-                    for task, chosen in selected_models.items():
-                        target = chosen or capabilities.defaults.get(task)
+                    resolved = policy.model_copy()
+                    resolved.resolve_defaults(capabilities.defaults)
+                    selected_models = {"ocr": resolved.ocr, "vision": resolved.vision}
+                    for task, target in selected_models.items():
                         if target and not any(o.id == target and task in o.roles for o in capabilities.options):
                             raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "所选图片模型未开放或用途不符", 422)
-                    if not any(selected_models[k] or capabilities.defaults.get(k) for k in selected_models):
+                    if not any(selected_models.values()):
                         raise ApplicationError("IMAGE_MODEL_UNAVAILABLE", "请先配置 OCR 或视觉模型", 422)
                 kb.parser_config = {**(kb.parser_config or {}), "image_policy": policy.model_dump()}
             kb.parser_config = {**(kb.parser_config or {}), "structure_enabled": body.structure_enabled,
@@ -2894,7 +2906,10 @@ class KnowledgeService:
                 for identifier in inherited:
                     base_profiles[identifier] = UUID(hex=default)
         has_reranker = any(base_profiles.values())
-        candidate_limit = min(self.settings.knowledge_top_k, top_k * 4) if has_reranker else top_k
+        associate = controlled and top_k > 1 and all(kb.backend == "native" for kb in bases)
+        candidate_limit = min(MAX_CROSS_ENCODER_CANDIDATES, max(24, top_k * 4)) if has_reranker else top_k
+        if associate:
+            candidate_limit = min(MAX_CROSS_ENCODER_CANDIDATES, max(candidate_limit, 12, top_k * 3))
         chunks = await self._scoped_retrieval(
             scope,
             bases,
@@ -2906,32 +2921,48 @@ class KnowledgeService:
         if has_reranker and chunks:
             if self.config_service is None:
                 raise ApplicationError("KNOWLEDGE_MODEL_PROFILES_UNAVAILABLE", "知识库模型档案服务不可用", 503)
-            grouped: dict[UUID, list[KnowledgeChunk]] = {}
+            grouped: dict[UUID | None, list[KnowledgeChunk]] = {}
             for chunk in chunks:
-                grouped.setdefault(chunk.kb_id, []).append(chunk)
+                grouped.setdefault(base_profiles.get(chunk.kb_id), []).append(chunk)
             reranked_groups: list[list[KnowledgeChunk]] = []
-            resolved_profiles: dict[UUID, Settings] = {}
-
-            for kb_id, candidates in grouped.items():
-                profile_id = base_profiles.get(kb_id)
+            for profile_id, candidates in grouped.items():
                 if profile_id is not None:
-                    model_settings = resolved_profiles.get(profile_id)
-                    if model_settings is None:
+                    try:
                         model_settings = await self.config_service.settings_for_enterprise_profile(
-                            profile_id, base=self.settings, require_available=kb_id in inherited,
+                            profile_id, base=self.settings,
+                            require_available=any(chunk.kb_id in inherited for chunk in candidates),
                         )
-                        resolved_profiles[profile_id] = model_settings
-                    candidates = await rerank_chunks(model_settings, args.query, candidates)
+                        candidates = await rerank_chunks(model_settings, args.query, candidates)
+                    except ApplicationError as exc:
+                        # 模型失败不抹去已授权的混合召回。保留可追溯的降级原因。
+                        for candidate in candidates:
+                            if candidate.positions and isinstance(candidate.positions[0], dict):
+                                candidate.positions[0] = {**candidate.positions[0], "rerank_status": "fallback",
+                                                          "rerank_error": exc.code}
                 reranked_groups.append(candidates)
             chunks = [
                 chunk for group in zip_longest(*reranked_groups) for chunk in group if chunk is not None
-            ][:top_k]
+            ]
+        chunks = select_complementary(args.query, chunks, top_k) if associate else chunks[:top_k]
         remaining = self.settings.knowledge_max_context_characters
         result: list[KnowledgeChunk] = []
         for chunk in chunks:
             if remaining <= 0:
                 break
-            result.append(chunk.model_copy(update={"content": chunk.content[:remaining]}))
+            if len(chunk.content) > remaining:
+                # 总上下文不足时优先保留真正命中的子块，避免父块开头截断证据和错位引用。
+                pos = chunk.positions[0] if chunk.positions else None
+                span = pos.get("matched_span") if isinstance(pos, dict) else None
+                if (isinstance(pos, dict) and isinstance(span, list) and len(span) == 2
+                        and all(type(v) is int for v in span)
+                        and 0 <= span[0] < span[1] <= len(chunk.content)):
+                    content = chunk.content[span[0]:span[1]][:remaining]
+                    position = {**pos, "matched_span": [0, len(content)], "context_count": 1}
+                    result.append(chunk.model_copy(update={"content": content, "positions": [position]}))
+                else:
+                    result.append(chunk.model_copy(update={"content": chunk.content[:remaining]}))
+            else:
+                result.append(chunk)
             remaining -= len(result[-1].content)
         return KnowledgeSearchResult(chunks=result)
 

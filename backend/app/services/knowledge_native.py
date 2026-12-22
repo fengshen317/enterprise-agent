@@ -31,6 +31,8 @@ from app.services.config_service import ConfigService
 from app.services.embedding_profiles import EmbeddingProfiles
 from app.services.image_understanding import ImagePolicy, ImageRuntime
 from app.services.knowledge_figures import flow_scope, retrieval_positions
+from app.services.knowledge_hybrid import hybrid_scores
+from app.services.knowledge_ir import DocumentIR
 from app.services.knowledge_migration import (
     READ_ONLY_MIGRATION_PHASES,
     REPLAY_LEGACY_PHASE,
@@ -60,6 +62,8 @@ NATIVE_CONFIG_VERSION = 1
 RUN_QUERY_BATCH_SIZE = 500
 UPLOAD_RECONCILIATION_SECONDS = 120
 RRF_OFFSET = 60
+_MIN_RECALL_CANDIDATES = 64
+_MAX_RECALL_CANDIDATES = 128
 _MAX_INDEX_PAIRS = 320
 _MIN_QUESTION_PAIRS = 4
 _MIN_SHARED_PAIRS = 3
@@ -717,24 +721,29 @@ class NativeKnowledge:
         started = perf_counter()
         precise = work.image_policy and work.image_policy.mode == "precise" and not work.shadow
         reviews = await self._review_session(work) if precise else None
+        document_ir = DocumentIR() if work.chunk_options and work.chunk_options.token_target else None
         chunks = await self.parse_content(
             data, work.filename, work.max_chunk_characters, work.overlap_characters, work.structure_enabled,
             work.parent_characters, work.visual_service_url, work.image_policy, reviews=reviews,
-            chunk_options=work.chunk_options,
+            chunk_options=work.chunk_options, document_ir=document_ir,
         )
         parse_seconds = perf_counter() - started
         if not chunks:
             raise ApplicationError("KNOWLEDGE_NO_TEXT", "文件中没有可检索正文", 422)
         if not await self._record_progress(work, TEXT_EXTRACTED_PROGRESS):
             return False
-        return await self._index(work, chunks, parse_seconds)
+        return await self._index(work, chunks, parse_seconds, document_ir)
 
     async def parse_content(
         self, data: bytes, filename: str, size: int, overlap: int, structured: bool,
         parent_limit: int, visual_url: str | None, policy: ImagePolicy | None, *, reviews: ReviewSession | None = None,
         chunk_options: ChunkOptions | None = None,
+        document_ir: DocumentIR | None = None,
     ) -> list[ParsedKnowledgeChunk]:
         """试解析和正式任务共用同一个解析器。"""
+        if reviews is None and policy and policy.mode in {"smart", "custom", "precise"}:
+            # 原生异步任务取消后，复核线程通过同一个事件停止发起新请求。
+            reviews = ReviewSession()
         try:
             filename, data = await convert_legacy_office(self.settings.knowledge_preview_spool, filename, data)
         except ValueError as exc:
@@ -782,13 +791,16 @@ class NativeKnowledge:
                 max_chunk_characters=size,
                 long_span_overlap_characters=overlap,
                 reviews=reviews, chunk_options=chunk_options,
+                capture_fulltext=True,
+                document_ir=document_ir or (DocumentIR() if chunk_options and chunk_options.token_target else None),
             )
         finally:
             # asyncio 取消等待并不会终止工作线程，显式阻止超时任务继续外发下一批。
             if reviews:
                 reviews.cancelled.set()
 
-    async def _index(self, work: KnowledgeBuild, chunks: list[ParsedKnowledgeChunk], parse_seconds: float) -> bool:
+    async def _index(self, work: KnowledgeBuild, chunks: list[ParsedKnowledgeChunk], parse_seconds: float,
+                     document_ir: DocumentIR | None = None) -> bool:
         """验证候选批次完整后才能切换活动索引。"""
         started = perf_counter()
         embedding = await self.embedding_profiles.resolve(work.model, work.revision)
@@ -882,6 +894,8 @@ class NativeKnowledge:
             doc.updated_at = now
             run = await session.get(KnowledgeIndexRun, work.id)
             if run:
+                if document_ir is not None:
+                    run.document_ir = document_ir.model_dump(mode="json")
                 review = any("�" in c.text or any(isinstance(p, dict) and isinstance(p.get("confidence"), (int, float))
                              and p["confidence"] < 0.65 for p in c.positions) for c in chunks)
                 first = chunks[0].positions[0] if chunks[0].positions else {}
@@ -999,6 +1013,8 @@ class NativeKnowledge:
             source_run = await session.get(KnowledgeIndexRun, work.source_run_id)
             if source_run is None:
                 raise ApplicationError("KNOWLEDGE_VECTOR_REBUILD_SOURCE_INVALID", "源索引运行记录不存在", 409)
+            source_ir = await session.scalar(select(KnowledgeIndexRun.document_ir).where(
+                KnowledgeIndexRun.id == source_run.id))
             chunks = list(await session.scalars(
                 select(KnowledgeIndexedChunk)
                 .where(KnowledgeIndexedChunk.document_id == doc.id, KnowledgeIndexedChunk.run_id == work.source_run_id)
@@ -1016,6 +1032,7 @@ class NativeKnowledge:
                 overlap_characters=source_run.overlap_characters,
                 details={**{k: v for k, v in (source_run.details or {}).items() if k != "visual_resume"},
                          "rebuild": True},
+                document_ir=source_ir,
                 visual_service_url=source_run.visual_service_url, visual_model=source_run.visual_model,
                 visual_revision=source_run.visual_revision,
                 embedding_model=work.model, embedding_revision=work.revision,
@@ -1266,10 +1283,13 @@ class NativeKnowledge:
             if run is not None and model and revision is not None:
                 groups.setdefault((model, revision), []).append(run)
         candidates: dict[UUID, tuple[float, float | None]] = {}
+        recall_limit = min(_MAX_RECALL_CANDIDATES, max(_MIN_RECALL_CANDIDATES, top_k * 4))
+        dense_queries: list[tuple[str, list[float], list[UUID]]] = []
         for (model, revision), runs in groups.items():
             embedding = await self.embedding_profiles.resolve(model, revision)
             vector = (await self.vectors.embed(embedding, [query]))[0]
             collection = self.vectors.collection(model, revision, dimensions=embedding.dimensions)
+            dense_queries.append((collection, vector, runs))
             hits = []
             for offset in range(0, len(runs), RUN_QUERY_BATCH_SIZE):
                 hits.extend(
@@ -1278,7 +1298,7 @@ class NativeKnowledge:
                         vector,
                         scope.workspace_id,
                         runs[offset : offset + RUN_QUERY_BATCH_SIZE],
-                        top_k * 4,
+                        recall_limit,
                     )
                 )
             for rank, hit in enumerate(sorted(hits, key=lambda item: item.score, reverse=True)):
@@ -1328,7 +1348,7 @@ class NativeKnowledge:
                     .where(or_(*matches, *names))
                     .order_by(strength.desc(), case((section_hit, 1), else_=0).desc(),
                               KnowledgeIndexedChunk.ordinal, KnowledgeIndexedChunk.id)
-                    .limit(top_k * 4)
+                    .limit(recall_limit)
                 )
                 for rank, item_id in enumerate(lexical):
                     weight, similarity = candidates.get(item_id, (0.0, None))
@@ -1343,7 +1363,7 @@ class NativeKnowledge:
                     scoped_chunks.with_only_columns(KnowledgeIndexedChunk.id, strength.label("shared_pairs"))
                     .where(or_(*signals))
                     .order_by(strength.desc(), KnowledgeIndexedChunk.ordinal, KnowledgeIndexedChunk.id)
-                    .limit(top_k * 4)
+                    .limit(recall_limit)
                 )
                 for rank, (exact_id, shared) in enumerate(matched):
                     if shared < _MIN_SHARED_PAIRS:
@@ -1360,7 +1380,7 @@ class NativeKnowledge:
                     scoped_chunks.with_only_columns(KnowledgeIndexedChunk.id)
                     .where(or_(*(KnowledgeIndexedChunk.identifier_terms.contains([term]) for term in terms)))
                     .order_by(KnowledgeIndexedChunk.id)
-                    .limit(top_k * 4)
+                    .limit(recall_limit)
                 )
                 for rank, exact_id in enumerate(exact_ids):
                     partial_ids.discard(exact_id)
@@ -1369,18 +1389,57 @@ class NativeKnowledge:
             if not candidates:
                 return []
             sources = (await session.execute(scoped_chunks.where(KnowledgeIndexedChunk.id.in_(candidates)))).all()
-            ranked = sorted(sources, key=lambda row: (
-                -candidates[row[0].id][0] * evidence_weight(query, row[0].positions, row[0].content),
-                row[0].ordinal, row[0].id,
-            ))
             overview = bool(topic or re.search(r"总结|摘要|概括|讲了|说了|主要内容|全文|综述", query))
+            scores_by_id: dict[UUID, tuple[float, float]] = {}
+            if overview:
+                # 概览沿用目录和文档级排序，避免少量正文词命中压过整个报告。
+                ranked = sorted(sources, key=lambda row: (
+                    -candidates[row[0].id][0] * evidence_weight(query, row[0].positions, row[0].content),
+                    row[0].ordinal, row[0].id,
+                ))
+            else:
+                # 只给已通过数据库权限筛选的词项候选补算真实余弦，不能把词项命中当作向量得分。
+                semantic: dict[UUID, float] = {item_id: score for item_id, (_, score) in candidates.items()
+                                               if score is not None}
+                for collection, vector, runs in dense_queries:
+                    matched_runs = set(runs)
+                    missing = [(chunk.id, chunk.run_id) for chunk, _ in sources
+                               if chunk.run_id in matched_runs and chunk.id not in semantic]
+                    if missing:
+                        missing_runs = list(dict.fromkeys(run_id for _, run_id in missing))
+                        for offset in range(0, len(missing_runs), RUN_QUERY_BATCH_SIZE):
+                            run_batch = missing_runs[offset:offset + RUN_QUERY_BATCH_SIZE]
+                            batch_set = set(run_batch)
+                            missing_ids = {chunk_id for chunk_id, run_id in missing if run_id in batch_set}
+                            for hit in await self.vectors.query(
+                                collection, vector, scope.workspace_id, run_batch, len(missing_ids),
+                                candidate_ids=list(missing_ids),
+                            ):
+                                if hit.chunk_id in missing_ids:
+                                    semantic[hit.chunk_id] = hit.score
+                texts = [reading_text(chunk.content, chunk.positions) for chunk, _ in sources]
+                scores = hybrid_scores(
+                    query, texts, [semantic.get(chunk.id) for chunk, _ in sources],
+                    [candidates[chunk.id][0] for chunk, _ in sources],
+                    [evidence_weight(query, chunk.positions, chunk.content) for chunk, _ in sources],
+                )
+                scores_by_id = {chunk.id: (score.combined, score.lexical)
+                                for (chunk, _), score in zip(sources, scores, strict=True)}
+                exact = set(terms)
+                ranked = sorted(sources, key=lambda row: (
+                    -int(bool(exact) and exact.issubset(identifier_terms(row[0].content))),
+                    -scores_by_id[row[0].id][0], row[0].ordinal, row[0].id,
+                ))
             results: list[KnowledgeChunk] = []
             seen: set[tuple[UUID, str, tuple[str, int] | None]] = set()
             for chunk, doc in ranked:
                 first = chunk.positions[0] if chunk.positions else {}
                 parent = first.get("parent_id") if isinstance(first, dict) else None
                 diagram = None if overview else flow_scope(first)
-                key = (chunk.run_id, "summary" if overview else str(parent or chunk.id), diagram)
+                figure_id = first.get("figure_id") if isinstance(first, dict) else None
+                panel_identity = diagram is not None and isinstance(figure_id, str) and bool(figure_id)
+                key = (chunk.run_id, "summary" if overview else "diagram" if panel_identity
+                       else str(parent or chunk.id), diagram)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -1402,6 +1461,15 @@ class NativeKnowledge:
                             KnowledgeIndexedChunk.run_id == chunk.run_id,
                             KnowledgeIndexedChunk.ordinal.in_([*indices, chunk.ordinal]),
                         ).order_by(KnowledgeIndexedChunk.ordinal)))
+                elif panel_identity and diagram:
+                    # 同分图的节点、标注、说明和像素连线可能因长度分到不同父块。
+                    # 使用同一授权批次、分图标识和邻近原文位置补齐，绝不跨分图合并。
+                    related = list(await session.scalars(scoped_chunks.where(
+                        KnowledgeIndexedChunk.run_id == chunk.run_id,
+                        KnowledgeIndexedChunk.positions[0]["figure_id"].as_string() == figure_id,
+                        KnowledgeIndexedChunk.positions[0]["figure_part"].as_integer() == diagram[1],
+                        KnowledgeIndexedChunk.ordinal.between(chunk.ordinal - 8, chunk.ordinal + 8),
+                    ).order_by(KnowledgeIndexedChunk.ordinal)))
                 elif isinstance(parent, int):
                     related = list(await session.scalars(scoped_chunks.where(
                         KnowledgeIndexedChunk.run_id == chunk.run_id,
@@ -1427,9 +1495,13 @@ class NativeKnowledge:
                 positions = [*chunk.positions, *(p for item in related if item.id != chunk.id for p in item.positions)]
                 if chunk.id in partial_ids and positions and isinstance(positions[0], dict):
                     positions[0] = {**positions[0], "partial_match": True}
+                if chunk.id in scores_by_id and positions and isinstance(positions[0], dict):
+                    fused, lexical_score = scores_by_id[chunk.id]
+                    positions[0] = {**positions[0], "hybrid_score": round(fused, 6),
+                                    "keyword_similarity": round(lexical_score, 6)}
                 if positions and isinstance(positions[0], dict) and len(related) > 1:
                     positions[0] = {**positions[0], "context_kind": "outline" if overview else
-                                    "parent" if parent else "adjacent", "context_count": len(related),
+                                    "parent" if parent or panel_identity else "adjacent", "context_count": len(related),
                                     "matched_ordinal": chunk.ordinal}
                     # 首个位置为检索命中，正文仍按原件排列。历史引用需要知道它在父块中的真实偏移。
                     if not overview:

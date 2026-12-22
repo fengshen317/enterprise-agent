@@ -33,6 +33,8 @@ class PdfBounds:
     crop: RelativeBox
     regions: list[RelativeBox] = field(default_factory=list)
 
+    small: list[RelativeBox] = field(default_factory=list)
+
     def visit(self, operator: bytes, args: object, cm: Sequence[float], tm: object) -> None:
         """旋转、倾斜、退化和页外矩阵不能可靠用于定位。"""
         if operator != b"Do" or len(self.regions) >= _MAX_REGIONS or len(cm) != 6:
@@ -44,9 +46,13 @@ class PdfBounds:
             return
         x1, x2 = (x - left) / (right - left), (x + w - left) / (right - left)
         y1, y2 = (top - y - h) / (top - bottom), (top - y) / (top - bottom)
-        if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1 and (x2 - x1) * (y2 - y1) >= _MIN_FIGURE_AREA):
+        if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
             return
         box = (x1, y1, x2, y2)
+        if (x2 - x1) * (y2 - y1) < _MIN_FIGURE_AREA:
+            if len(self.small) < _MAX_REGIONS and box not in self.small:
+                self.small.append(box)
+            return
         if box not in self.regions:
             self.regions.append(box)
 
@@ -121,7 +127,7 @@ def _empty_cell(cell: Image.Image) -> bool:
     return not ink.crop(inner).getbbox()
 
 
-def detect_grid(image: Image.Image) -> Grid | None:
+def detect_grid_geometry(image: Image.Image) -> tuple[Grid, list[int], list[int]] | None:
     """至少一组完整交叉线才允许按表格请求，排除侧栏标题和合并工具行。"""
     mask = _mask(image, _RULE_LEVEL)
     horizontal = list(_strokes(mask, max(80, mask.width // 2)))
@@ -152,6 +158,15 @@ def detect_grid(image: Image.Image) -> Grid | None:
             columns, rows = [x for x, _ in xs], ys
     if not best:
         return None
+    return best, columns, rows
+
+
+def detect_grid(image: Image.Image) -> Grid | None:
+    """识别规则网格及可确认的空白格。"""
+    detected = detect_grid_geometry(image)
+    if not detected:
+        return None
+    best, columns, rows = detected
     rgb = image.convert("RGB")
     blank = tuple(
         (row, column)

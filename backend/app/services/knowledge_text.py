@@ -45,8 +45,10 @@ def reading_text(raw: str, positions: Sequence[object]) -> str:
             and pos.get("ocr_source") == "vision" and "\n标注：" in raw):
         # 分区识别协议用顿号分隔独立标注。不能把连线上的动作词拼到节点说明的句尾。
         head, _, labels = raw.partition("\n标注：")
-        if "、" in labels and "\n" not in labels:
-            return head + "\n" + "\n".join("标注：" + field for field in labels.split("、") if field)
+        actions, separator, note = labels.partition("\n说明：")
+        if "、" in actions and "\n" not in actions:
+            return (head + "\n" + "\n".join("标注：" + field for field in actions.split("、") if field)
+                    + (separator + note if separator else ""))
     if isinstance(pos, dict) and pos.get("layout_type") == "image_panel" and pos.get("ocr_source") == "vision":
         return _screen_reading(raw, pos)
     if (not isinstance(pos, dict) or not pos.get("ocr") or pos.get("generated")

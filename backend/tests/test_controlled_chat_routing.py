@@ -176,6 +176,8 @@ async def test_answer_keeps_only_used_evidence(monkeypatch: pytest.MonkeyPatch) 
     focused = other.model_copy(update={"content": text, "positions": [{"matched_span": [5, 9]}]})
     assert "【命中段落】\n目标条文" in _model_excerpt(focused, 1)
     assert focused.content == text
+    generated = focused.model_copy(update={"positions": [{"generated": True}]})
+    assert "模型图表解读，需与原文或转录互证" in _model_excerpt(generated, 1)
     broad = other.model_copy(update={"content": "培训服务，完成后平台发送提醒。"})
     details = other.model_copy(update={"content": "内部通知：通过平台。\n邮件通知：发送至用户邮箱。"})
     assert _cited_answer("支持内部通知、邮件通知 [1]", "有哪些方式", [broad, details]) is None
@@ -190,3 +192,28 @@ async def test_answer_keeps_only_used_evidence(monkeypatch: pytest.MonkeyPatch) 
         fixed = await _generate_answer(service, "技术人员需要怎样签字？", [other, guide], None)
         assert model.ainvoke.await_count == 2
         assert fixed.answer == "技术人员需三级复核并签字 [1]" and fixed.sources == [guide]
+
+
+@pytest.mark.asyncio
+async def test_native_answer_review_can_complete_omitted_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """原生问答对非逐字陈述复核一次，补齐有依据的并列事实。"""
+    from app.services.controlled_answer import _generate_answer
+
+    source = KnowledgeChunk(
+        content="通过 Redis / Celery 实现异步任务。基于 FastAPI SSE 实现流式响应。",
+        kb_id=uuid4(), document_id=uuid4(), document_name="技术方案.pdf", index_run_id=uuid4(),
+    )
+    model = SimpleNamespace(ainvoke=AsyncMock(side_effect=[
+        SimpleNamespace(content="异步任务使用 Redis 和 Celery。[1]"),
+        SimpleNamespace(content="通过 Redis / Celery 实现异步任务。[1] 基于 FastAPI SSE 实现流式响应。[1]"),
+    ]))
+    monkeypatch.setattr("app.services.controlled_answer.create_llm", lambda *_a, **_kw: model)
+    monkeypatch.setattr("app.services.controlled_answer.citation_similarities", AsyncMock(return_value=None))
+    service = SimpleNamespace(
+        native=object(),
+        settings=Settings(_env_file=None, environment="test", document_control_model_url="https://models.example/v1",
+                          document_control_model="model"),
+    )
+    result = await _generate_answer(service, "异步任务和流式响应使用哪些技术？", [source], None)
+    assert model.ainvoke.await_count == 2
+    assert "FastAPI SSE" in result.answer and result.sources == [source]

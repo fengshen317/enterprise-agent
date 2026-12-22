@@ -13,6 +13,7 @@ from app.capabilities.builtins.web_search import search_tavily
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.services.config_service import ConfigGroup
+from app.services.knowledge_reranker import cross_encoder_scores, is_cross_encoder
 from app.services.task_retry import classify_error
 
 MAX_PROBE_SECONDS = 15.0
@@ -41,7 +42,7 @@ TEST_FAILURES = {
 class ConfigCheck(BaseModel):
     """可展示的单项测试结果，省略供应商响应正文。"""
 
-    check: Literal["text", "vision", "search"]
+    check: Literal["text", "vision", "search", "rerank"]
     ok: bool
     message: str
 
@@ -86,6 +87,13 @@ async def _check_model(settings: Settings, *, vision: bool) -> ConfigCheck:
 async def probe_connections(settings: Settings, group: ConfigGroup) -> list[ConfigCheck]:
     """测试指定配置组，不写入数据库或替换当前运行配置。"""
     if group == "llm":
+        if settings.llm_provider == "openai_compatible" and is_cross_encoder(settings.llm_model):
+            try:
+                async with asyncio.timeout(min(settings.model_timeout_seconds, MAX_PROBE_SECONDS)):
+                    await cross_encoder_scores(settings, "文档检索", ["文档检索方法", "天气"])
+            except Exception as error:
+                return [ConfigCheck(check="rerank", ok=False, message=_failure_message(error))]
+            return [ConfigCheck(check="rerank", ok=True, message="重排接口调用成功")]
         results = [await _check_model(settings, vision=False)]
         if settings.llm_provider == "openai_compatible" and settings.llm_vision_model:
             results.append(await _check_model(settings, vision=True))

@@ -23,7 +23,7 @@ const emit = defineEmits<{ saved: []; activated: [ConfigItem[]], activating: [bo
 const CUSTOM_PROVIDER = 'custom'
 const SEARCH_THRESHOLD = 8
 const PROFILE_NAME_LENGTH = 100
-const labels = { text: '文本模型', vision: '图片模型', search: '联网搜索' }
+const labels = { text: '文本模型', vision: '图片模型', search: '联网搜索', rerank: '重排模型' }
 
 const profiles = ref<ModelProfile[]>([])
 const presets = ref<ModelProviderPreset[]>([])
@@ -688,10 +688,10 @@ watch(() => props.revision, load)
           <button
             type="button"
             class="model-profiles__secondary"
-            :disabled="disabled || !!activation || !!availability || !!busy || profile.active"
+            :disabled="disabled || !!activation || !!availability || !!busy || profile.active || /rerank|cross-encoder/i.test(profile.model_id)"
             @click="activate(profile)"
           >
-            {{ activation === profile.id ? '正在切换…' : profile.active ? (personal ? '我的默认' : '企业默认') : personal ? '设为我的默认' : '设为默认' }}
+            {{ /rerank|cross-encoder/i.test(profile.model_id) ? '专用重排' : activation === profile.id ? '正在切换…' : profile.active ? (personal ? '我的默认' : '企业默认') : personal ? '设为我的默认' : '设为默认' }}
           </button>
         </li>
       </ul>

@@ -15,6 +15,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from app.services import knowledge_parsing
 from app.services.image_understanding import ImagePolicy, ImageRuntime, Transcription
 from app.services.knowledge_parsing import KnowledgeParsingError, parse_knowledge_document
+from app.services.knowledge_visual import VisualPage, VisualRegion
 from app.services.model_discovery import MediaDraft
 
 
@@ -60,6 +61,45 @@ def test_markdown_keeps_hierarchy_line_locations_and_code() -> None:
     assert parse_knowledge_document("代码.md", b"## C# ##\nExample")[0].positions == [
         {"kind": "text", "section": "C#", "line_start": 1, "line_end": 2},
     ]
+
+
+@pytest.mark.parametrize("body", ["甲" * 901, ("重复句。\n另一个完整句子。 " * 100).strip(), "a" * 512 + "  b" * 200])
+def test_fulltext_preserves_long_source_without_index_overlap(body: str) -> None:
+    """切片边界由引擎提供，重复句不可通过字符串猜测删去。"""
+    raw = body.encode()
+    baseline = parse_knowledge_document("样本.txt", raw)
+    chunks = parse_knowledge_document("样本.txt", raw, capture_fulltext=True)
+    assert [c.text for c in chunks] == [c.text for c in baseline]
+    parts = []
+    for i, c in enumerate(chunks):
+        pos = c.positions[0]
+        assert isinstance(pos, dict)
+        assert bool(pos.get("fulltext_continue")) == bool(i)
+        parts.append(pos.get("fulltext_body", c.text))
+    assert "".join(parts) == body
+
+
+def test_fulltext_visual_page_preserves_source_and_single_heading() -> None:
+    """视觉转录的长段按准确边界续接，索引补充的重复标题不能混入全文。"""
+    text = "流程图节点与处理意见。 " * 109 + "结束"
+    page = VisualPage(width=600, height=800, model="test", regions=[
+        VisualRegion(label="title", text="检验步骤", order=0, bbox=(0, 0, 600, 40)),
+        VisualRegion(label="text", text=text, order=1, bbox=(0, 40, 600, 600)),
+    ])
+    token = knowledge_parsing._capture_fulltext.set(True)
+    try:
+        chunks = list(knowledge_parsing._visual_pdf_chunks(page, {"page": 1}, ""))
+    finally:
+        knowledge_parsing._capture_fulltext.reset(token)
+    assert len(chunks) > 2
+    result = ""
+    for chunk in chunks:
+        pos = chunk.positions[0]
+        assert isinstance(pos, dict)
+        if result and not pos.get("fulltext_continue"):
+            result += "\n"
+        result += pos.get("fulltext_body", chunk.text)
+    assert result == "检验步骤\n" + text
 
 
 def test_plain_text_uses_bom_fallback_and_overlapping_limits() -> None:
@@ -504,3 +544,62 @@ def test_resume_continuation_keeps_project_title() -> None:
     assert len(chunks) == 3
     assert all(c.text.startswith("Projects / Alpha") and len(c.text) <= 256 for c in chunks[:2])
     assert chunks[0].positions == chunks[1].positions
+
+
+@pytest.mark.parametrize(("mode", "enabled", "calls"), [("deep", True, 1), ("deep", False, 0), ("basic", True, 0)])
+def test_full_page_opt_in(monkeypatch: pytest.MonkeyPatch, mode: str, enabled: bool, calls: int) -> None:
+    """纯文字页必须同时选择深度模式和整页复核，原文不得被模型替换。"""
+    from app.services.knowledge_strategy import ChunkOptions
+
+    sent = []
+    runtime = _runtime()
+    runtime.policy = ImagePolicy.model_validate({"mode": mode})
+
+    def understand(*args: object) -> Transcription:
+        """独立记录实际进入视觉适配器的页数。"""
+        sent.append(args[0])
+        return Transcription(text="Normal heading\nExtra label")
+
+    monkeypatch.setattr(knowledge_parsing, "_ocr_pdf_page", lambda *_: "Normal heading")
+    monkeypatch.setattr(knowledge_parsing, "_render_pdf_page", lambda _, source, *args: source.parent / "page.png")
+    monkeypatch.setattr(knowledge_parsing, "understand", understand)
+    chunks = parse_knowledge_document(
+        "文字.pdf", _pdf(b"BT /F1 12 Tf 30 250 Td (Normal heading) Tj ET"),
+        tesseract_command="ocr", pdftoppm_command="render",
+        image_runtime=runtime, chunk_options=ChunkOptions(page_vision=enabled),
+    )
+    assert len(sent) == calls
+    assert [c.text for c in chunks] == ["Normal heading"] + ["Extra label"] * calls
+
+
+def test_native_inset_ocr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """小图 OCR 和原图预览共享同一裁剪框，不能整页重读。"""
+    commands = knowledge_parsing._OcrCommands("render", "ocr", "eng", small=(.1, .2, .3, .6))
+    source = tmp_path / "page.png"
+    Image.new("RGB", (1000, 500)).save(source)
+
+    def recognize(_: object, image: Path, *args: object) -> str:
+        """验证真实传给 OCR 的图像尺寸。"""
+        with Image.open(image) as crop:
+            assert crop.size == (200, 200)
+        return "小图标签"
+
+    monkeypatch.setattr(knowledge_parsing, "_render_pdf_page", lambda *_: source)
+    monkeypatch.setattr(knowledge_parsing, "_recognize_image", recognize)
+    assert knowledge_parsing._ocr_pdf_page(commands, source, 1, 10) == "小图标签"
+    assert commands.metrics["insets"] == 1
+
+
+def test_full_page_repeat_preserves_local_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模型只返回文字层时，仍须保留本地识别的图注。"""
+    from app.services.knowledge_strategy import ChunkOptions
+
+    monkeypatch.setattr(knowledge_parsing, "_ocr_pdf_page", lambda *_: "Title\nChart label")
+    monkeypatch.setattr(knowledge_parsing, "_render_pdf_page", lambda _, source, *args: source.parent / "page.png")
+    monkeypatch.setattr(knowledge_parsing, "understand", lambda *_: Transcription(text="Title"))
+    chunks = parse_knowledge_document(
+        "图文.pdf", _pdf(b"BT /F1 12 Tf 30 250 Td (Title) Tj ET"), tesseract_command="ocr",
+        pdftoppm_command="render", image_runtime=_runtime(), chunk_options=ChunkOptions(page_vision=True),
+    )
+    assert [c.text for c in chunks] == ["Title", "Chart label"]
+    assert "visual_model" not in chunks[1].positions[0]

@@ -1,6 +1,15 @@
 """生成终态的工具证据判定。"""
 
-from app.services.chat_runtime import missing_run_evidence, required_run_evidence
+from app.services.chat_runtime import missing_run_evidence, required_run_evidence, scheduled_rss_arguments
+
+
+def test_prefetch_only_explicit_rss_digest() -> None:
+    """只为要求本轮 RSS 数据且参数明确的定时简报预先读取。"""
+    prompt = "生成中文 RSS 每日简报。调用 rss__recent，hours=24，limit=20。仅根据本次工具结果挑选最多 5 条。"
+    assert scheduled_rss_arguments(prompt, scheduled=True) == {"hours": 24, "limit": 20}
+    assert scheduled_rss_arguments(prompt, scheduled=False) is None
+    assert scheduled_rss_arguments(prompt + ' query="AI"', scheduled=True) is None
+    assert scheduled_rss_arguments("解释 rss__recent 的用途", scheduled=True) is None
 
 
 def test_rss_brief_requires_completed_call() -> None:

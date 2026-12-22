@@ -121,19 +121,24 @@ class KnowledgeVectors:
             raise ApplicationError("KNOWLEDGE_VECTOR_WRITE_FAILED", "向量索引未完成写入", 502)
 
     async def query(
-        self, collection: str, vector: list[float], workspace_id: UUID, runs: list[UUID], limit: int
+        self, collection: str, vector: list[float], workspace_id: UUID, runs: list[UUID], limit: int,
+        *, candidate_ids: list[UUID] | None = None,
     ) -> list[VectorHit]:
         """按应用确认可读取的构建运行过滤，不向向量库索取正文。"""
-        if not runs:
+        if not runs or candidate_ids == []:
             return []
+        filters: list[dict[str, Any]] = [
+            {"key": "workspace_id", "match": {"value": str(workspace_id)}},
+            {"key": "run_id", "match": {"any": [str(run_id) for run_id in runs]}},
+        ]
+        if candidate_ids is not None:
+            filters.append({"has_id": [str(item) for item in candidate_ids]})
         response = await self._request(
             "POST", f"/collections/{collection}/points/query",
             body={
                 "query": vector, "limit": limit, "with_payload": False, "with_vector": False,
-                "filter": {"must": [
-                    {"key": "workspace_id", "match": {"value": str(workspace_id)}},
-                    {"key": "run_id", "match": {"any": [str(run_id) for run_id in runs]}},
-                ]},
+                "filter": {"must": filters},
+                **({"params": {"exact": True}} if candidate_ids is not None else {}),
             },
         )
         if response.status_code == 404:

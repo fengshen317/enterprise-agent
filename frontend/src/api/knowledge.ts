@@ -1,4 +1,4 @@
-import { ApiError, requestForm, requestJson, scopedApiUrl } from './client'
+import { ApiError, requestForm, requestJpeg, requestJson, scopedApiUrl } from './client'
 import { writeDocument } from './documentWrites'
 import type { LibraryCapability, LibraryPolicy } from './knowledgePermissions'
 
@@ -72,7 +72,13 @@ export async function previewImage(kb: string, image: File, role: string, policy
   }
 }
 export interface ChunkOptions {
-  boundary: 'section' | 'step' | 'project' | 'paragraph'
+  boundary: 'section' | 'step' | 'project' | 'paragraph' | 'figure'
+  engine?: 'native' | 'deepdoc' | 'external' | null
+  image_ocr?: boolean
+  overlap_percent?: number
+  token_target?: number | null
+  deepdoc?: boolean
+  page_vision?: boolean
   image_sentences: number
   table_sentences: number
   keywords: boolean
@@ -639,11 +645,38 @@ export function chunkFigureUrl(id: string, runId: string, ordinal: number): stri
   )
 }
 
+export async function readChunkFigure(id: string, runId: string, ordinal: number, signal: AbortSignal) {
+  const path = '/api/knowledge-documents/' + encodeURIComponent(id) + '/chunks/' + ordinal + '/figure'
+  return (await requestJpeg(path + '?' + new URLSearchParams({ index_run_id: runId }), signal)).blob
+}
+
 export async function listDocumentChunks(id: string, offset = 0, limit = 20, indexRunId?: string, signal?: AbortSignal): Promise<KnowledgeChunkPage> {
   const query = new URLSearchParams({ offset: String(offset), limit: String(limit) })
   if (indexRunId) query.set('index_run_id', indexRunId)
   const body = await requestJson('/api/knowledge-documents/' + encodeURIComponent(id) + '/chunks?' + query, { signal })
   return parseChunkPage(body)
+}
+
+export async function readParsedDocument(id: string, signal: AbortSignal, expectedRun?: string) {
+  // 必须读到同一活动批次的最后一块，禁止把残缺分页当作全文导出。
+  const size = 100
+  const chunks: KnowledgeChunkItem[] = []
+  let run = expectedRun
+  let count: number | undefined
+  do {
+    const page = await listDocumentChunks(id, chunks.length, size, run, signal)
+    if (!page.total && !run) throw new Error('还没有成功的解析结果，请先完成解析。')
+    if (!page.index_run_id) throw new Error('仅原生索引支持解析全文。')
+    run ??= page.index_run_id
+    count ??= page.total
+    if (page.index_run_id !== run || page.total !== count || page.offset !== chunks.length
+      || !page.chunks.length || page.chunks.some((item, i) => item.ordinal !== chunks.length + i)
+      || chunks.length + page.chunks.length > count) {
+      throw new Error('解析批次已变化或内容不完整，请重新加载。')
+    }
+    chunks.push(...page.chunks)
+  } while (chunks.length < count)
+  return { chunks, run }
 }
 
 export async function retrievalTest(kbId: string, input: RetrievalTestInput, shadow = false): Promise<RetrievalTestResult> {

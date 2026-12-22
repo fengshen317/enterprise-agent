@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from app.core.config import Settings
@@ -67,3 +68,52 @@ async def test_rerank_skips_model_for_single_candidate(monkeypatch: pytest.Monke
     chunks = [_chunk("唯一片段")]
 
     assert await knowledge_reranker.rerank_chunks(_settings(), "问题", chunks) == chunks
+
+
+@pytest.mark.asyncio
+async def test_cross_encoder_scores_and_matched_span(monkeypatch: pytest.MonkeyPatch) -> None:
+    """专用接口返回乱序分数时按索引还原，长父块中的命中段落仍参与重排。"""
+    import json
+
+    from pydantic import SecretStr
+
+    settings = Settings.model_construct(llm_provider="openai_compatible", llm_model="BAAI/bge-reranker-v2-m3",
+                                        llm_base_url="https://example.test/v1", llm_api_key=SecretStr("test"))
+    first = _chunk("前文" * 1300 + "检验记录")
+    first.positions = [{"matched_span": [2600, 2604]}]
+    second = _chunk("不相关")
+    actual_client = httpx.AsyncClient
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        """核对请求路径、传入证据和分数顺序。"""
+        assert request.url.path == "/v1/rerank"
+        payload = json.loads(request.content)
+        assert "检验记录" in payload["documents"][1]
+        assert payload["top_n"] == 2
+        return httpx.Response(200, json={"results": [{"index": 1, "relevance_score": 0.95},
+                                                      {"index": 0, "relevance_score": 0.1}]})
+
+    monkeypatch.setattr(knowledge_reranker.httpx, "AsyncClient",
+                        lambda **kwargs: actual_client(transport=httpx.MockTransport(respond), **kwargs))
+    result = await knowledge_reranker.rerank_chunks(settings, "检验记录", [second, first])
+    assert result[0].content == first.content and result[0].positions[0]["rerank_score"] == 0.95
+    assert result[0].positions[0]["matched_span"] == [2600, 2604]
+
+
+@pytest.mark.asyncio
+async def test_cross_encoder_preserves_evidence_quality(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模型对解读和原文评分接近时优先有原文依据的候选。"""
+    settings = Settings.model_construct(llm_provider="openai_compatible", llm_model="BAAI/bge-reranker-v2-m3")
+    description = _chunk("审批规则")
+    description.positions = [{"generated": True, "hybrid_score": 0.5}]
+    original = _chunk("审批规则")
+    original.positions = [{"hybrid_score": 0.5}]
+
+    async def scores(*_args: object) -> list[float]:
+        """模拟解读的评分略高于原文。"""
+        return [0.91, 0.88]
+
+    monkeypatch.setattr(knowledge_reranker, "cross_encoder_scores", scores)
+    result = await knowledge_reranker.rerank_chunks(settings, "审批规则", [description, original])
+    assert result[0].document_id == original.document_id
+    assert result[1].positions[0]["rerank_score"] == 0.91

@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from time import monotonic
 from typing import Annotated, cast
 from urllib.parse import quote
 from uuid import UUID
@@ -55,7 +56,8 @@ from app.services.image_understanding import ImagePolicy, Transcription, preview
 from app.services.knowledge import KnowledgeService
 from app.services.knowledge_figures import retrieval_positions
 from app.services.knowledge_objects import KnowledgeObjectRangeError, KnowledgeObjectRead
-from app.services.knowledge_parsing import KnowledgeParsingError, preview_word_blocks
+from app.services.knowledge_parsing import KnowledgeParsingError, decode_document_text, preview_word_blocks
+from app.services.knowledge_review_batch import ReviewSession
 from app.services.knowledge_text import reading_override
 from app.services.ragflow_models import RagflowModelService
 
@@ -73,6 +75,7 @@ class DocumentStreamResponse(StreamingResponse):
             await self.close_file()
 
 router = APIRouter(prefix="/api", tags=["知识库"])
+_PREVIEW_REVIEW_SECONDS = 180
 
 
 @router.get("/knowledge-permission-subjects", response_model=KnowledgePermissionSubjects)
@@ -128,7 +131,7 @@ async def knowledge_answer_model_options(request: Request, scope: ScopeDependenc
     async with knowledge.factory() as session:
         await knowledge._role(session, scope)
     config_service = cast(ConfigService, request.app.state.config_service)
-    return await config_service.list_open_enterprise_models()
+    return await config_service.list_open_enterprise_models(include_rerank=True)
 
 
 @router.post("/knowledge-permission-groups", response_model=KnowledgePermissionGroupView, status_code=201)
@@ -319,25 +322,30 @@ async def document_preview(
     except ValidationError as exc:
         raise ApplicationError("INVALID_PARSE_SETTINGS", "请检查分块和图片参数", 422) from exc
     filename = file.filename or ""
-    if Path(filename).suffix.lower() not in {".pdf", ".docx"}:
-        raise ApplicationError("INVALID_PREVIEW_TYPE", "试解析支持 PDF 和 DOCX", 422)
+    text_only = Path(filename).suffix.lower() == ".txt"
+    if not text_only and Path(filename).suffix.lower() not in {".pdf", ".docx"}:
+        raise ApplicationError("INVALID_PREVIEW_TYPE", "试解析支持 PDF、DOCX 和 TXT", 422)
     limit = min(knowledge.settings.knowledge_max_file_bytes, 20 * 1024 * 1024)
     data = await file.read(limit + 1)
     if len(data) > limit:
         raise ApplicationError("PREVIEW_TOO_LARGE", "文件超过试解析上限", 413)
     native = knowledge._native_service()
     url = None
-    image = settings.image_policy if settings.visual_parse_enabled else None
-    if settings.visual_parse_enabled:
+    image = settings.image_policy if settings.visual_parse_enabled and not text_only else None
+    local_layout = settings.chunk_options and settings.chunk_options.skip_layout_service(
+        bool(image and image.mode == "deep")
+    )
+    if not text_only and settings.visual_parse_enabled and not local_layout:
         profiles = await native.visual_profiles.view()
         selected = settings.visual_profile_id or profiles.active_profile_id
         if selected and any(p.id == selected and p.profile.enabled for p in profiles.profiles):
             url, _, _ = await native.visual_profiles.resolve(selected)
         elif settings.visual_profile_id:
             raise ApplicationError("INVALID_VISUAL_MODEL", "视觉解析档案不可用", 422)
+    reviews = None
     if image and image.mode == "precise":
-        # 同步预览没有任务租约或持久化断点，页面明确提示按智能模式限时预览。
-        image = image.model_copy(update={"mode": "smart"})
+        # 使用正式候选规则，预览不持久化断点并限制新批次的启动时间。
+        reviews = ReviewSession(deadline=monotonic() + _PREVIEW_REVIEW_SECONDS)
     if image and image.mode != "basic":
         config: ConfigService = request.app.state.config_service
         catalog = await config.capabilities()
@@ -350,7 +358,8 @@ async def document_preview(
     try:
         chunks = await native.parse_content(
             data, filename, settings.max_chunk_characters, settings.long_span_overlap_characters,
-            settings.structure_enabled, settings.parent_characters, url, image, chunk_options=settings.chunk_options,
+            settings.structure_enabled, settings.parent_characters, url, image, reviews=reviews,
+            chunk_options=settings.chunk_options,
         )
     except KnowledgeParsingError as exc:
         raise ApplicationError("KNOWLEDGE_PARSE_FAILED", str(exc)[:500], 422) from exc
@@ -360,9 +369,12 @@ async def document_preview(
             for pos in chunk.positions:
                 if isinstance(pos, dict) and pos.get("figure_jpeg"):
                     pos["preview_jpeg"] = pos["figure_jpeg"]
-    if include_source and filename.lower().endswith(".docx") and chunks and chunks[0].positions:
+    if include_source and chunks and chunks[0].positions:
         first = chunks[0].positions[0]
-        if isinstance(first, dict):
+        if isinstance(first, dict) and text_only:
+            # 浏览器默认按 UTF-8 解码，需与实际分块时识别的原件编码一致。
+            first["text_source"] = await asyncio.to_thread(decode_document_text, data)
+        elif isinstance(first, dict) and filename.lower().endswith(".docx"):
             first["word_source"] = await asyncio.to_thread(preview_word_blocks, data)
     return [KnowledgeChunkItem(content=c.text, ordinal=i, char_count=len(c.text),
                                reading_content=reading_override(c.text, c.positions),

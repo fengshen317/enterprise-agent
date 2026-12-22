@@ -114,6 +114,11 @@ def image_generator(identifier: str) -> bool:
     return bool(re.search(r"(?:^|/)(?:gpt-image|dall-e|stable-diffusion)(?:[-.:]|$)", identifier.strip(), re.I))
 
 
+def is_reranker_model(identifier: str) -> bool:
+    """区分标准重排模型与兼容语言模型。"""
+    return "rerank" in identifier.casefold() or "cross-encoder" in identifier.casefold()
+
+
 def _kind(fields: dict[str, object], identifier: str) -> tuple[str, bool]:
     """优先使用明确的模态与任务声明，仅在缺失时按名称提示。"""
     if fields.get("type") == "layout_ocr":
@@ -125,11 +130,15 @@ def _kind(fields: dict[str, object], identifier: str) -> tuple[str, bool]:
         return "图像生成", False
     if image_generator(identifier):
         return "图像生成", True
+    if is_reranker_model(identifier):
+        return "重排", True
     tags = " ".join(str(fields.get(k, "")) for k in (
         "type", "model_type", "task", "pipeline_tag", "capabilities", "input_modalities",
         "output_modalities", "modality", "modalities", "sub_type",
     )).lower()
     for text, inferred in [(tags, False), (identifier.lower(), True)]:
+        if is_reranker_model(text):
+            return "重排", inferred
         if "ocr" in text or (not inferred and "ocr" in identifier.lower() and "chat" in text):
             return "OCR", inferred or "ocr" not in text
         if re.search(r"embed|feature-extraction|\bbge-(?!rerank)", text):

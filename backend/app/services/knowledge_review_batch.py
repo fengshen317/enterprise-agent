@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from threading import Event
 from time import monotonic
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.errors import ApplicationError
 from app.services.image_understanding import ImageRuntime, Transcription
@@ -21,10 +21,12 @@ _WIDTH = 2
 _MAX_FAILURES = 4
 _ITEM_TIMEOUT = 50
 _RETRY_DELAY = 1.0
+_MIN_REQUEST_SECONDS = 5.0
+_SMART_RETRY_MAX_ELAPSED = 8.0
 _MAX_CACHE_BYTES = 2 * 1024 * 1024
 _MAX_ENTRY_BYTES = 128 * 1024
 _MAX_ENTRIES = 256
-_CACHE_VERSION = "review-v1"
+_CACHE_VERSION = "review-v3"
 _RETRYABLE = {"MODEL_TIMEOUT", "MODEL_RATE_LIMITED", "MODEL_NETWORK_ERROR", "MODEL_SERVER_ERROR"}
 
 ReadImage = Callable[[Ticket, MediaDraft, float], Transcription]
@@ -38,6 +40,7 @@ class _Reading(BaseModel):
     result: Transcription
     nodes: list[list[str]]
     annotations: list[str]
+    panel_notes: list[str] = Field(default_factory=list)
     table: list[list[str]]
     fragments: list[str]
 
@@ -47,7 +50,11 @@ class _Reading(BaseModel):
             return False
         if [len(n) for n in self.nodes] != [len(p.nodes) for p in ticket.panels]:
             return False
-        if self.annotations and len(self.annotations) != len(ticket.panels):
+        if any(not all(row) for row in self.nodes):
+            return False
+        if len(self.annotations) != len(ticket.panels):
+            return False
+        if len(self.panel_notes) != len(ticket.panels):
             return False
         if len(self.fragments) != len(ticket.marks):
             return False
@@ -90,6 +97,9 @@ class ReviewSession:
     retries: int = 0
     failed: int = 0
     stopped: int = 0
+    deadline: float | None = None
+    budget_reached: bool = False
+    error_counts: dict[str, int] = field(default_factory=dict)
     _bytes: int = 0
 
     def __post_init__(self) -> None:
@@ -112,6 +122,7 @@ class ReviewSession:
         ticket.result = reading.result
         ticket.nodes = reading.nodes
         ticket.annotations = reading.annotations
+        ticket.panel_notes = reading.panel_notes
         ticket.fragments = reading.fragments
         ticket.table = reading.table
         self.reused += 1
@@ -122,7 +133,7 @@ class ReviewSession:
         if not ticket.model or len(self.cache) >= _MAX_ENTRIES:
             return
         reading = _Reading(result=ticket.result, nodes=ticket.nodes, annotations=ticket.annotations,
-                           fragments=ticket.fragments, table=ticket.table)
+                           panel_notes=ticket.panel_notes, fragments=ticket.fragments, table=ticket.table)
         value = reading.model_dump(mode="json")
         size = _size({ref: value})
         if size <= _MAX_ENTRY_BYTES and self._bytes + size <= _MAX_CACHE_BYTES and reading.matches(ticket):
@@ -136,18 +147,27 @@ class ReviewSession:
         if self.on_batch:
             self.on_batch(done, total, self.cache)
 
-    def _read(self, ticket: Ticket, model: MediaDraft, read: ReadImage) -> _Outcome:
+    def _read(self, ticket: Ticket, model: MediaDraft, read: ReadImage, *, smart: bool = False) -> _Outcome:
         """临时网络故障限次退避，防止格式或权限错误被反复计费。"""
         retries = 0
         while not self.cancelled.is_set():
+            started = monotonic()
+            deadline = min(started + _ITEM_TIMEOUT, self.deadline or float("inf"))
+            if deadline - started < _MIN_REQUEST_SECONDS:
+                return _Outcome(False, retries, ApplicationError("MODEL_TIMEOUT", "视觉复核剩余时间不足", 504))
             try:
-                result = read(ticket, model, monotonic() + _ITEM_TIMEOUT)
+                result = read(ticket, model, deadline)
                 if not (result.text.strip() or result.description.strip() or result.relations()):
                     return _Outcome(False, retries)
                 ticket.result, ticket.model = result, model.model
                 return _Outcome(True, retries)
             except ApplicationError as exc:
                 if retries or exc.code not in _RETRYABLE:
+                    return _Outcome(False, retries, exc)
+                if self.deadline is not None and self.deadline - monotonic() < _MIN_REQUEST_SECONDS + _RETRY_DELAY:
+                    return _Outcome(False, retries, exc)
+                # 智能模式优先覆盖更多候选，一次长耗时失败不再立即占用下一批的时间。
+                if smart and monotonic() - started >= _SMART_RETRY_MAX_ELAPSED:
                     return _Outcome(False, retries, exc)
                 retries += 1
                 self.cancelled.wait(_RETRY_DELAY)
@@ -161,7 +181,8 @@ class ReviewSession:
         failures: dict[tuple[str, str], int] = {}
         restored: set[str] = set()
         for ticket in items:
-            model = runtime.choose(ticket.text, ticket.mixed, ticket.context, table_detected=bool(ticket.grid))
+            model = runtime.choose(ticket.text, ticket.mixed, ticket.context, table_detected=bool(ticket.grid),
+                                   diagram_detected=bool(ticket.panels))
             if not model:
                 self.stopped += 1
                 continue
@@ -178,6 +199,12 @@ class ReviewSession:
         self.report(total - len(pending), total)
         with ThreadPoolExecutor(max_workers=_WIDTH, thread_name_prefix="image-review") as pool:
             for start in range(0, len(pending), _WIDTH):
+                if self.cancelled.is_set() or (
+                    self.deadline is not None and self.deadline - monotonic() < _MIN_REQUEST_SECONDS
+                ):
+                    self.budget_reached = not self.cancelled.is_set()
+                    self.stopped += len(pending) - start
+                    break
                 batch = pending[start:start + _WIDTH]
                 jobs = []
                 for ticket, model, ref in batch:
@@ -185,7 +212,9 @@ class ReviewSession:
                     if failures.get(service, 0) >= _MAX_FAILURES:
                         self.stopped += 1
                         continue
-                    jobs.append((ticket, ref, service, pool.submit(self._read, ticket, model, read)))
+                    jobs.append((ticket, ref, service, pool.submit(
+                        self._read, ticket, model, read, smart=runtime.policy.mode != "precise"
+                    )))
                 for ticket, ref, service, job in jobs:
                     outcome = job.result()
                     self.retries += outcome.retries
@@ -196,10 +225,14 @@ class ReviewSession:
                         continue
                     self.failed += 1
                     if outcome.error:
+                        self.error_counts[outcome.error.code] = self.error_counts.get(outcome.error.code, 0) + 1
                         runtime.auth_warning = str(outcome.error)
                         if outcome.error.code not in _RETRYABLE:
                             failures[service] = _MAX_FAILURES
                         else:
                             failures[service] = failures.get(service, 0) + 1
+                    else:
+                        self.error_counts["INVALID_RESPONSE"] = self.error_counts.get("INVALID_RESPONSE", 0) + 1
+                        failures[service] = failures.get(service, 0) + 1
                 if jobs:
                     self.report(total - len(pending) + start + len(batch), total)

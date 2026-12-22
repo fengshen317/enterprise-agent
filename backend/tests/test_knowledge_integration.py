@@ -584,8 +584,16 @@ async def verify_structure_preview(client: AsyncClient, native: NativeKnowledge)
 
     kb = await create_kb(client, "结构化检索")
     url = f"/api/knowledge-bases/{kb['id']}"
-    policy = {"max_chunk_characters": 256, "long_span_overlap_characters": 16, "parent_characters": 1300}
+    policy = {"max_chunk_characters": 256, "long_span_overlap_characters": 16, "parent_characters": 1300,
+              "chunk_options": {"engine": "native", "boundary": "figure", "image_ocr": False}}
     assert (await client.patch(f"{url}/native-parse-settings", json=policy)).status_code == 200
+    saved_options = (await client.get(url)).json()["native_parse_settings"]["chunk_options"]
+    assert saved_options["engine"] == "native" and saved_options["image_ocr"] is False
+    assert saved_options["boundary"] == "figure"
+    pasted = await client.post(f"{url}/document-preview", data={"policy": json.dumps(policy), "include_source": "true"},
+                               files={"file": ("段落.txt", "首段。\n\n末段。".encode("gb18030"))})
+    assert pasted.status_code == 200 and "末段" in pasted.json()[0]["content"]
+    assert pasted.json()[0]["positions"][0]["text_source"] == "首段。\n\n末段。"
     xml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
     for text in ("第一章 登记", "填报岗位" * 72, "质检编号", "第二章 保存", "归档资料"):
         xml += f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
@@ -599,6 +607,9 @@ async def verify_structure_preview(client: AsyncClient, native: NativeKnowledge)
     assert await native.process_next()
     saved = await client.get(f"/api/knowledge-documents/{uploaded.json()['id']}/chunks")
     assert saved.json()["chunks"] == preview.json(), saved.text
+    first = saved.json()["chunks"][0]["positions"][0]
+    assert first["fulltext_version"] == 1
+    assert any(c["positions"][0].get("fulltext_continue") for c in saved.json()["chunks"])
     assert saved.json()["strategy"]["id"] == "native-parent-child-v1"
     assert "1300" in saved.json()["strategy"]["description"]
     result = await client.post(f"{url}/retrieval-test", json={"query": "质检编号", "threshold": 1})
@@ -606,8 +617,38 @@ async def verify_structure_preview(client: AsyncClient, native: NativeKnowledge)
     summary = await client.post(f"{url}/retrieval-test", json={"query": "总结审核记录", "threshold": 1})
     assert "归档资料" in summary.json()["chunks"][0]["content"], summary.text
 
+    # 独立验收新策略的持久化 IR，旧库的分块与检索行为继续由上面的用例覆盖。
+    from sqlalchemy import select
+
+    from app.models.knowledge import KnowledgeIndexRun
+    from app.services.knowledge_general import assets
+    from app.services.knowledge_ir import DocumentIR
+    from app.services.knowledge_parsing import render_document
+
+    if (assets() / "cl100k_base.tiktoken").is_file():
+        policy["chunk_options"] = {"engine": "native", "boundary": "section", "token_target": 64}
+        assert (await client.patch(f"{url}/native-parse-settings", json=policy)).status_code == 200
+        raw = {"file": ("中间结构.txt", "原始收料记录。\n\n归档事项。".encode())}
+        trial = await client.post(f"{url}/document-preview", data={"policy": json.dumps(policy)}, files=raw)
+        upload = await client.post(f"{url}/documents", files=raw)
+        assert trial.status_code == 200 and upload.status_code == 201
+        assert await native.process_next()
+        indexed = await client.get(f"/api/knowledge-documents/{upload.json()['id']}/chunks")
+        assert indexed.json()["chunks"] == trial.json()
+        async with native.factory() as session:
+            payload = await session.scalar(select(KnowledgeIndexRun.document_ir).where(
+                KnowledgeIndexRun.id == UUID(indexed.json()["index_run_id"])))
+        assert payload is not None
+        ir = DocumentIR.model_validate(payload)
+        assert len(ir.blocks) == 2
+        assert [c.text for c in render_document(ir)] == [c["content"] for c in indexed.json()["chunks"]]
+        policy["chunk_options"] = {"engine": "native", "boundary": "figure", "image_ocr": False}
+        assert (await client.patch(f"{url}/native-parse-settings", json=policy)).status_code == 200
+
     # 数据集不随代码分发，本地验收时传入 InduOCRBench 的彩色拼接样本。
     if sample := os.getenv("KNOWLEDGE_TEST_STRUCTURE_PDF"):
+        policy.pop("chunk_options")
+        assert (await client.patch(f"{url}/native-parse-settings", json=policy)).status_code == 200
         pdf = Path(sample)
         files = {"file": (pdf.name, await asyncio.to_thread(pdf.read_bytes))}
         trial = await client.post(f"{url}/document-preview", data={"policy": json.dumps(policy)}, files=files)

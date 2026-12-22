@@ -33,6 +33,61 @@ def _read(queue: ReviewQueue, session: ReviewSession) -> list[str]:
     return [chunk.text for chunk in parsing._ordered_chunks(slots, commands)]
 
 
+def test_preview_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """超出试解析预算后不得再发送图片，仍返回本地识别结果。"""
+    def unexpected(*args: object) -> Transcription:
+        """若发起视觉调用，立即让测试失败。"""
+        pytest.fail("超时后不应启动新批次")
+
+    monkeypatch.setattr(parsing, "understand", unexpected)
+    session = ReviewSession(deadline=0)
+    assert _read(_queue(tmp_path, 3), session) == ["保底"] * 3
+    assert session.stopped == 3
+
+
+def test_smart_review_concurrent_and_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """智能模式并发处理不同图片，每次请求均受文档剩余时限约束。"""
+    from time import monotonic
+
+    queue = _queue(tmp_path, 4)
+    queue.runtime.policy = ImagePolicy(mode="smart")
+    end = monotonic() + 20
+    barrier = Barrier(2, timeout=4)
+    calls: list[str] = []
+
+    def read(image: Path, policy: ImagePolicy, model: MediaDraft, deadline: float, context: str) -> Transcription:
+        """前两张慢图也不能阻塞其他图片启动。"""
+        assert monotonic() < deadline <= end
+        calls.append(context)
+        barrier.wait()
+        return Transcription(text="已复核" + context)
+
+    monkeypatch.setattr(parsing, "understand", read)
+    session = ReviewSession(deadline=end)
+    assert _read(queue, session) == ["已复核图" + str(i) for i in range(4)]
+    assert len(calls) == 4
+
+
+def test_retry_does_not_extend_document_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """不足一次有效请求的剩余时间不允许启动重试。"""
+    from time import monotonic
+
+    queue = _queue(tmp_path, 1)
+    calls = []
+    end = monotonic() + 6
+
+    def read(ticket: object, model: MediaDraft, deadline: float) -> Transcription:
+        """首次请求耗尽后续预算。"""
+        calls.append(deadline)
+        session.deadline = monotonic()
+        raise ApplicationError("MODEL_TIMEOUT", "超时", 504)
+
+    session = ReviewSession(deadline=end)
+    session.run(list(queue.items.values()), queue.runtime, read)
+    assert calls == [end]
+    assert session.failed == 1 and session.retries == 0
+
+
 def test_batch_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """部分完成后重启，只请求未完成的图，切换模型后不能复用。"""
     barrier = Barrier(2, timeout=4)

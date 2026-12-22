@@ -9,16 +9,20 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
 from langchain_deepseek import ChatDeepSeek
+from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 from sqlalchemy import delete, update
 
 from app.agents.provider import ChatHistory, DeepSeekProvider
+from app.connectors.base import ConnectorError
+from app.connectors.rss import FeedEntry, FeedRead
 from app.core.config import Settings
 from app.main import create_app
 from app.models.connector import Connector
@@ -269,6 +273,127 @@ async def test_rss_schedule_without_tool_receipt_fails(schedules: tuple[FastAPI,
     assert "虚构简报" not in snapshot["message"]["content"]
     calls = (await client.get(f"/api/runs/{run_id}/tool-calls")).json()
     assert not any(row["tool_name"] == "rss__recent" for row in calls)
+
+
+@pytest.mark.parametrize(("failures", "compatible", "empty"), [
+    (0, True, False), (0, True, True), (1, False, False), (2, True, False),
+])
+async def test_rss_schedule_prefetches_current_results(
+    schedules: tuple[FastAPI, AsyncClient], monkeypatch: pytest.MonkeyPatch,
+    failures: int, compatible: bool, empty: bool,
+) -> None:
+    """定时简报在首个模型请求前有本轮审计，网络失败重试且不把旧消息交给模型。"""
+    app, client = schedules
+    registry = app.state.connector_registry
+    entry = FeedEntry(
+        "guid", "今日发布", "https://example.com/article", "订阅摘要", "Official",
+        "https://example.com/feed", datetime.now(UTC).isoformat(), "pubDate",
+    )
+    feed_read = FeedRead([] if empty else [entry])
+    reply = "今日暂无更新。" if empty else entry.title
+    fetch = AsyncMock(return_value=feed_read)
+    monkeypatch.setattr("app.connectors.rss.fetch_feed", fetch)
+    runtime = app.state.chat_runtime
+    model_requests: list[dict[str, object]] = []
+
+    def model_response(request: Request) -> Response:
+        """首个模型请求直接收到实际工具数据，即使模型本身不发工具调用。"""
+        body = json.loads(request.content)
+        model_requests.append(body)
+        messages = body["messages"]
+        tool_message = next(item for item in messages if item["role"] == "tool")
+        receipt = json.loads(tool_message["content"])
+        assert receipt["ok"] and receipt["data"]["returned_count"] == int(not empty)
+        if not empty:
+            assert receipt["data"]["items"][0]["url"] == entry.url
+        assert receipt["audit_id"] == tool_message["tool_call_id"]
+        assert not any("旧简报" in str(item.get("content")) for item in messages)
+        payload = {
+            "id": "rss-schedule-test", "object": "chat.completion.chunk", "created": 1,
+            "model": "mimo-v2.6-pro" if compatible else "deepseek-chat",
+            "choices": [{"index": 0, "delta": {"content": reply},
+                                                     "finish_reason": "stop"}],
+        }
+        return Response(200, text=f"data: {json.dumps(payload)}\n\ndata: [DONE]\n\n",
+                        headers={"Content-Type": "text/event-stream"})
+
+    def model(**kwargs: object) -> ChatDeepSeek | ChatOpenAI:
+        """模拟模型网络边界，保留真实 Agent 图与执行审计。"""
+        model_class = ChatOpenAI if compatible else ChatDeepSeek
+        return model_class(**kwargs, http_async_client=AsyncClient(transport=MockTransport(model_response)))
+
+    try:
+        assert (await client.post("/api/admin/connectors/rss/install")).status_code == 200
+        assert (await client.put("/api/admin/connectors/rss/config", json={
+            "config": {"feeds": [entry.feed_url]},
+        })).status_code == 200
+        assert (await client.post("/api/admin/connectors/rss/enabled", json={"enabled": True})).status_code == 200
+        await registry.refresh("rss")
+        connector = registry.resolve("rss")
+        assert connector is not None
+        await connector.aclose()
+        fetch.reset_mock()
+        fetch.side_effect = [ConnectorError("timeout", "timeout") for _ in range(failures)] + [feed_read]
+        conversation_id = await new_conversation(client)
+        runtime.provider = ScheduledProvider("旧简报内容")
+        historical = await client.post(f"/api/conversations/{conversation_id}/runs", json={
+            "content": "旧简报", "idempotency_key": "rss-old-history",
+        })
+        assert historical.status_code == 202
+        await wait_terminal(client, historical.json()["run"]["id"])
+        monkeypatch.setattr("langchain_openai.ChatOpenAI" if compatible else "langchain_deepseek.ChatDeepSeek", model)
+        runtime.settings.llm_provider = "openai_compatible" if compatible else "deepseek"
+        runtime.settings.llm_model = "mimo-v2.6-pro"
+        runtime.settings.llm_base_url = "https://api.xiaomimimo.com/v1"
+        runtime.settings.llm_api_key = SecretStr("test-only")
+        runtime.settings.deepseek_api_key = SecretStr("test-only")
+        runtime.provider = DeepSeekProvider(runtime.settings)
+        prompt = ("生成今天的中文 RSS 每日简报。每次先实际调用 rss__recent 查询当前已配置订阅源过去 24 小时的更新，"
+                  "hours=24，limit=20。仅根据本次工具结果挑选最多 5 条。")
+        created = await client.post("/api/schedules", json=schedule_body(conversation_id, prompt=prompt))
+        assert created.status_code == 201, created.text
+        started = await client.post(f"/api/schedules/{created.json()['id']}/run")
+        assert started.status_code == 202, started.text
+        run_id = started.json()["run"]["id"]
+        snapshot = await wait_terminal(client, run_id, wait_seconds=30)
+        calls = (await client.get(f"/api/runs/{run_id}/tool-calls")).json()
+        rss_calls = [row for row in calls if row["tool_name"] == "rss__recent"]
+        assert len(rss_calls) == min(failures + 1, 2)
+        assert fetch.await_count == min(failures + 1, 2)
+        if failures == 2:
+            assert snapshot["run"]["status"] == "failed", snapshot
+            assert snapshot["run"]["error_code"] == "TOOL_TIMEOUT"
+            assert not model_requests
+            assert all(row["status"] == "failed" for row in rss_calls)
+        else:
+            assert snapshot["run"]["status"] == "completed", snapshot
+            assert snapshot["message"]["content"] == reply
+            assert len(model_requests) == 1
+            assert sum(row["status"] == "completed" for row in rss_calls) == 1
+    finally:
+        async with app.state.database.session_factory.begin() as session:
+            await session.execute(delete(Connector).where(Connector.key == "rss"))
+        await registry.refresh("rss")
+
+
+async def test_rss_schedule_requires_authorized_tool(schedules: tuple[FastAPI, AsyncClient]) -> None:
+    """缺少 RSS 工具授权时直接给出配置原因，避免模型生成虚构简报。"""
+    app, client = schedules
+    runtime = app.state.chat_runtime
+    runtime.settings.deepseek_api_key = SecretStr("test-only")
+    runtime.provider = DeepSeekProvider(runtime.settings)
+    conversation_id = await new_conversation(client)
+    prompt = "生成 RSS 简报，调用 rss__recent，hours=24，limit=20。仅根据本次工具结果总结。"
+    created = await client.post("/api/schedules", json=schedule_body(conversation_id, prompt=prompt))
+    assert created.status_code == 201, created.text
+    run = await client.post(f"/api/schedules/{created.json()['id']}/run")
+    assert run.status_code == 202, run.text
+    run_id = run.json()["run"]["id"]
+    snapshot = await wait_terminal(client, run_id)
+    assert snapshot["run"]["status"] == "failed", snapshot
+    assert snapshot["run"]["error_code"] == "RSS_TOOL_UNAVAILABLE"
+    calls = (await client.get(f"/api/runs/{run_id}/tool-calls")).json()
+    assert not any(row["tool_name"] in {"rss__recent", "model_request"} for row in calls)
 
 
 async def test_unverified_schedule_edit_and_knowledge_source_fail(schedules: tuple[FastAPI, AsyncClient]) -> None:

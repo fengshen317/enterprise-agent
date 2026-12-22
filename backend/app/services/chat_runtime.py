@@ -16,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.agents.llm import vision_model
-from app.agents.provider import DeepSeekProvider, StreamProvider
+from app.agents.provider import DeepSeekProvider, PrefetchedToolResult, StreamProvider
 from app.capabilities.registry import ToolRegistry, build_default_registry
 from app.core.config import Settings
 from app.core.database import Database
@@ -39,6 +39,7 @@ from app.services.knowledge import KnowledgeService
 from app.services.knowledge_native import overview_topic
 from app.services.knowledge_text import citation_excerpt
 from app.services.system_logs import emit_system_log, system_log_context
+from app.services.tool_budget import effective_tool_limit
 
 if TYPE_CHECKING:
     from app.services.approvals import ApprovalService
@@ -62,6 +63,60 @@ KNOWLEDGE_SOURCE_CLAIM = re.compile(
     r"(?:本次|本轮|刚才).{0,24}(?:检索到|查到|找到|附带).{0,16}知识库"
     r"|(?:根据|引用).{0,20}知识库"
 )
+RSS_TOOL = "rss__recent"
+RSS_DIGEST_ARGUMENTS = re.compile(r"\bhours\s*=\s*(\d{1,3})\s*[,，]\s*limit\s*=\s*(\d{1,2})\b")
+RSS_RETRYABLE_ERRORS = {"CONNECTOR_NETWORK_ERROR", "TOOL_TIMEOUT", "CONNECTOR_UPSTREAM_ERROR"}
+RSS_MAX_ATTEMPTS = 2
+
+
+def scheduled_rss_arguments(query: str, *, scheduled: bool) -> dict[str, object] | None:
+    """识别明确要求仅根据本轮 RSS 数据生成简报的定时任务。
+
+    Args:
+        query: 定时任务指令或普通用户问题。
+        scheduled: 当前运行是否由定时任务发起。
+
+    Returns:
+        明确给出的读取范围；其他任务仍由原有 Agent 自主执行。
+    """
+    if not scheduled or RSS_TOOL not in query or "简报" not in query or "仅根据本次工具结果" not in query:
+        return None
+    # 关键词过滤与无日期条目属于自定义查询，保留模型原有的参数选择能力。
+    if re.search(r"\b(?:query|include_undated)\s*=", query):
+        return None
+    match = RSS_DIGEST_ARGUMENTS.search(query)
+    if match is None:
+        return None
+    return {"hours": int(match[1]), "limit": int(match[2])}
+
+
+async def fetch_scheduled_rss(executor: ChatAgentExecutor, arguments: dict[str, object]) -> PrefetchedToolResult:
+    """先取得本轮真实 RSS 数据，瞬时网络故障时在已有配额内重试一次。
+
+    Args:
+        executor: 当前运行的授权工具执行器。
+        arguments: 任务指令明确指定的时间窗口和返回上限。
+
+    Returns:
+        已完成的工具调用及其数据回执。
+    """
+    spec = executor.assembly.tool_map.get(RSS_TOOL)
+    if spec is None or spec.risk != "read" or spec.approval != "never":
+        raise ApplicationError("RSS_TOOL_UNAVAILABLE", "当前 Agent 无法直接读取 RSS，请检查订阅插件及工具权限", 422)
+    attempts = min(RSS_MAX_ATTEMPTS, effective_tool_limit(spec, executor.settings),
+                   executor.settings.tool_total_calls_per_run)
+    for attempt in range(attempts):
+        raw = await executor.invoke(RSS_TOOL, arguments)
+        result = json.loads(raw)
+        if result["ok"]:
+            return PrefetchedToolResult(RSS_TOOL, arguments, result["audit_id"], raw)
+        code = result["error_code"]
+        if code not in RSS_RETRYABLE_ERRORS or attempt + 1 == attempts:
+            reason = result.get("error_message") or (
+                "订阅请求超时" if code == "TOOL_TIMEOUT" else "请检查订阅插件及执行过程"
+            )
+            raise ApplicationError(code, f"RSS 订阅读取失败，简报未生成。{reason}", 502)
+    raise ApplicationError("TOOL_CALL_LIMIT", "本轮 RSS 读取配额不足，简报未生成", 422)
 
 
 def required_run_evidence(query: str, answer: str, *, scheduled: bool) -> set[str]:
@@ -76,8 +131,8 @@ def required_run_evidence(query: str, answer: str, *, scheduled: bool) -> set[st
         需要在本轮确认的证据类型。
     """
     required: set[str] = set()
-    if scheduled and "rss__recent" in query:
-        required.add("rss__recent")
+    if scheduled and RSS_TOOL in query:
+        required.add(RSS_TOOL)
     if SCHEDULE_EDIT_REQUEST.search(query) and SCHEDULE_SUCCESS_CLAIM.search(answer[:500]):
         required.add("schedule_edit")
     if KNOWLEDGE_SOURCE_CLAIM.search(answer):
@@ -95,7 +150,7 @@ def missing_run_evidence(required: set[str], completed_tools: set[str]) -> tuple
     Returns:
         安全错误码与提示，证据齐全时为空。
     """
-    if "rss__recent" in required and "rss__recent" not in completed_tools:
+    if RSS_TOOL in required and RSS_TOOL not in completed_tools:
         return "RSS_SOURCE_NOT_VERIFIED", "本轮未成功读取 RSS 订阅，简报未生成，请查看执行过程"
     if "schedule_edit" in required and not completed_tools.intersection(SCHEDULE_EDIT_TOOLS):
         return "SCHEDULE_CHANGE_NOT_VERIFIED", "本轮没有成功修改任务，原配置未由本轮变更，请核对任务详情"
@@ -504,7 +559,8 @@ class ChatRuntime:
                     extra={"run_id": str(run_id), "request_id": request_id, "error_type": type(exc).__name__},
                 )
                 raise ApplicationError("AGENT_ASSEMBLY_FAILED", "无法加载本次运行的 Agent 能力配置", 500) from exc
-            if state.query:
+            rss_arguments = scheduled_rss_arguments(state.query or "", scheduled=scheduled)
+            if state.query and rss_arguments is None:
                 controlled_reply = await self._controlled_reply(
                     run_id, state.query, assembly.knowledge_scope,
                     assembly.snapshot.get("controlled_knowledge_base_id"),
@@ -514,6 +570,8 @@ class ChatRuntime:
                     return
             if isinstance(provider, DeepSeekProvider):
                 settings = await self.config_service.settings_for_run(run_id, base=self.settings)
+                if rss_arguments is not None and not settings.tools_enabled:
+                    raise ApplicationError("RSS_TOOL_UNAVAILABLE", "工具调用已关闭，无法读取 RSS 订阅", 422)
             choice = assembly.snapshot.get("selection")
             if isinstance(provider, DeepSeekProvider) and settings.tools_enabled:
                 executor = ChatAgentExecutor(
@@ -545,18 +603,25 @@ class ChatRuntime:
                     clarification = BrowserTaskClarification.model_validate(receipt["data"]["clarification"])
                     content = clarification.question
                     return
-                provider = DeepSeekProvider(settings, executor)
+                prefetched = await fetch_scheduled_rss(executor, rss_arguments) if rss_arguments is not None else None
+                provider = DeepSeekProvider(settings, executor, prefetched_tool=prefetched)
             elif isinstance(provider, DeepSeekProvider):
                 provider = DeepSeekProvider(settings, assembly=assembly)
             # 构建长对话上下文可能调用模型生成摘要，因此要等能力装配成功。
-            history = await ContextBuilder(self.store, provider, settings).build(state)
-            if state.work_started_at is not None and BROWSER_TASK_TOOL in assembly.tool_keys:
+            if rss_arguments is not None:
+                # 简报只需要本轮订阅数据，历史新闻和其他微信问答会干扰当前日期及事实。
+                history = [("user", state.query or "")]
+            else:
+                history = await ContextBuilder(self.store, provider, settings).build(state)
+            if rss_arguments is not None or (
+                state.work_started_at is not None and BROWSER_TASK_TOOL in assembly.tool_keys
+            ):
                 timezone: tzinfo
                 try:
                     timezone = ZoneInfo(settings.schedule_timezone)
                 except ZoneInfoNotFoundError:
                     timezone = UTC
-                date = state.work_started_at.astimezone(timezone).date().isoformat()
+                date = (state.work_started_at or datetime.now(UTC)).astimezone(timezone).date().isoformat()
                 role, question = history[-1]
                 history[-1] = (role, f"本任务开始日期为 {date}。相对日期沿用这一日期，用户明确改动的日期优先。\n\n"
                                      f"{question}")
@@ -567,7 +632,7 @@ class ChatRuntime:
                     raise ApplicationError("COMPOSER_RESOURCE_UNAVAILABLE", "所选连接器当前不可用", 409)
                 role, question = history[-1]
                 history[-1] = (role, question + "\n\n本次优先使用已选连接器工具：" + "、".join(selected_tools))
-            if isinstance(self.provider, DeepSeekProvider):
+            if isinstance(self.provider, DeepSeekProvider) and rss_arguments is None:
                 background = await self.store.agent_context(run_id)
                 if background:
                     role, question = history[-1]

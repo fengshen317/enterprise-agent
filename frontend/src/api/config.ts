@@ -19,7 +19,7 @@ export type ConfigGroup = 'llm' | 'search'
 export type ModelProvider = 'deepseek' | 'openai_compatible'
 
 export interface ConfigCheck {
-  check: 'text' | 'vision' | 'search'
+  check: 'text' | 'vision' | 'search' | 'rerank'
   ok: boolean
   message: string
 }
@@ -97,7 +97,7 @@ export async function updateConfigs(configs: ConfigUpdate[]): Promise<ConfigItem
 export function parseChecks(body: unknown): ConfigCheck[] {
   if (!Array.isArray(body) || body.length === 0) return invalid()
   return body.map((item: unknown) => {
-    if (!record(item) || (item.check !== 'text' && item.check !== 'vision' && item.check !== 'search')
+    if (!record(item) || (item.check !== 'text' && item.check !== 'vision' && item.check !== 'search' && item.check !== 'rerank')
       || typeof item.ok !== 'boolean' || typeof item.message !== 'string') return invalid()
     return { check: item.check, ok: item.ok, message: item.message }
   })

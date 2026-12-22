@@ -25,6 +25,7 @@ const threshold = ref(props.kb.retrieval_threshold ?? 0.2)
 const answerModelProfileId = ref(props.kb.answer_model_profile_id ?? '')
 const rerankerModelProfileId = ref(props.kb.inherit_reranker ? 'inherit' : props.kb.reranker_model_profile_id ?? '')
 const answerModels = ref<KnowledgeAnswerModelOption[]>([])
+const conversationModels = computed(() => answerModels.value.filter(model => !/rerank|cross-encoder/i.test(model.model_id)))
 const saving = ref(false)
 const saved = ref(false)
 const result = ref<RetrievalTestResult>()
@@ -36,6 +37,7 @@ const matches = computed(() => result.value?.chunks.map(item => ({
   version: item.version_number ?? versions.value.get(item.document_id),
   location: knowledgeLocation(item.positions),
   context: contextLabel(item.positions),
+  ranking: item.positions[0] as Record<string, unknown> | undefined,
 })) ?? [])
 watch(() => props.kb.id, () => {
   topK.value = props.kb.retrieval_top_k ?? 5
@@ -181,11 +183,11 @@ async function search(): Promise<void> {
           >
             <option value="">沿用系统文控默认模型</option>
             <option
-              v-if="answerModelProfileId && !answerModels.some(model => model.id === answerModelProfileId)"
+              v-if="answerModelProfileId && !conversationModels.some(model => model.id === answerModelProfileId)"
               :value="answerModelProfileId"
             >当前已绑定的模型已停用 · {{ answerModelProfileId }}</option>
             <option
-              v-for="model in answerModels"
+              v-for="model in conversationModels"
               :key="model.id"
               :value="model.id"
             >
@@ -267,11 +269,21 @@ async function search(): Promise<void> {
                 <span v-if="item.version">V{{ item.version }}</span>
                 <span>{{ item.location.label || '无位置标记' }}</span>
                 <span v-if="item.context">{{ item.context }}</span>
-                <span>得分
+                <span>向量
                   <span :aria-label="item.similarity === null ? '精确命中，无相似度得分' : undefined">
                     {{ item.similarity === null ? '—' : (item.similarity * 100).toFixed(1) + '%' }}
                   </span>
                 </span>
+                <span v-if="typeof item.ranking?.keyword_similarity === 'number'">
+                  词项 {{ (item.ranking.keyword_similarity * 100).toFixed(1) }}%
+                </span>
+                <span v-if="typeof item.ranking?.hybrid_score === 'number'">
+                  融合 {{ item.ranking.hybrid_score.toFixed(3) }}
+                </span>
+                <span v-if="typeof item.ranking?.rerank_score === 'number'">
+                  重排 {{ (item.ranking.rerank_score * 100).toFixed(1) }}%
+                </span>
+                <span v-if="item.ranking?.rerank_status === 'fallback'">重排失败，沿用混合排序</span>
               </div>
             </div>
             <button

@@ -55,7 +55,7 @@ const profileRevision = ref(0)
 const disabled = computed(() => busy.value !== null || profileActivating.value)
 const feedback = ref<Record<ConfigGroup, { text: string, error: boolean } | null>>({ llm: null, search: null })
 const checks = ref<Record<ConfigGroup, ConfigCheck[]>>({ llm: [], search: [] })
-const checkLabels = { text: '文本模型', vision: '图片模型', search: 'Tavily' }
+const checkLabels = { text: '文本模型', vision: '图片模型', search: 'Tavily', rerank: '重排模型' }
 const configuredProvider = computed(() => configs.value.llm_provider?.value_masked)
 const configuredModel = computed(() => configs.value[configuredProvider.value === 'deepseek' ? 'deepseek_model' : 'llm_model']?.value_masked)
 const configuredEndpoint = computed(() => configuredProvider.value === 'deepseek'

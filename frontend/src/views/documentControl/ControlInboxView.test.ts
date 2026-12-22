@@ -21,6 +21,7 @@ vi.mock('../../api/knowledge', async importOriginal => ({
   getDocumentPreviewPageCount: vi.fn(),
   getDocumentVersionDiff: vi.fn(),
   listDocumentChunks: vi.fn(),
+  readParsedDocument: vi.fn(),
 }))
 
 const revision: knowledge.KnowledgeDocument = {
@@ -109,6 +110,33 @@ it('详情中的草稿解析完毕后可直接送审', async () => {
     view.unmount()
     vi.useRealTimers()
   }
+})
+
+it('全文回到跨页分块时保持当前批次与原文序号', async () => {
+  const chunks = Array.from({ length: 25 }, (_, ordinal) => ({
+    ordinal, content: '资料' + ordinal, available: true, positions: [{ kind: 'pdf', page: ordinal + 1 }],
+  }))
+  vi.mocked(knowledge.readParsedDocument).mockResolvedValue({ chunks, run: 'r3' })
+  vi.mocked(knowledge.listDocumentChunks).mockResolvedValue({
+    chunks: chunks.slice(20), index_run_id: 'r3', total: 25, limit: 20, offset: 20,
+  })
+  const view = mount(ControlVersion, {
+    props: { documentId: 'v3', canManage: true },
+    global: { stubs: { DocumentPreview: true } },
+  })
+  await flushPromises()
+  const click = async (label: string) => {
+    await view.findAll('button').find(b => b.text() === label)!.trigger('click')
+    await flushPromises()
+  }
+  await click('解析全文')
+  await click('查看分块 24')
+  expect(knowledge.listDocumentChunks).toHaveBeenCalledWith('v3', 20, 20, 'r3', expect.any(AbortSignal))
+  expect(view.getComponent(DocumentPreview).props('selectedNumber')).toBe(24)
+  await click('解析全文')
+  expect(knowledge.readParsedDocument).toHaveBeenLastCalledWith('v3', expect.any(AbortSignal), 'r3')
+  expect(view.get('.parsed-text__catalog [aria-current=true]').text()).toContain('第 24 页')
+  view.unmount()
 })
 
 it('分块用选中版本读取，并在切换版本时忽略仍在加载的旧批次', async () => {

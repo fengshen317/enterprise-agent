@@ -161,7 +161,6 @@ it('未保存的父块参数用于试解析，修改参数后丢弃过期结果'
     await flushPromises()
     await view.findAll('button').find(button => button.text() === '库设置')!.trigger('click')
     await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
-    await view.get('.parse-config__trial').trigger('click')
     const input = view.get('[aria-label="试解析文件"]')
     const file = new File(['test'], '质量.docx')
     Object.defineProperty(input.element, 'files', { value: [file] })
@@ -193,8 +192,8 @@ it('库级解析策略保存后，日志页读取真实时间线', async () => {
     expect(view.findAll('button').some(button => button.text() === '模型与解析')).toBe(false)
     await view.findAll('button').find(button => button.text() === '库设置')!.trigger('click')
     await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
-    expect(view.get('[aria-label="解析配置"]').text()).toContain('文档识别')
-    expect(view.get('[aria-label="解析配置"]').text()).toContain('分块策略')
+    expect(view.get('[aria-label="解析配置"]').text()).toContain('解析引擎')
+    expect(view.get('[aria-label="解析配置"]').text()).toContain('分块方法')
     expect(view.findAll('button').some(button => button.text() === '上传到目录')).toBe(true)
     await view.findAll('button').find(button => button.text() === '模型配置')!.trigger('click')
     expect(view.get('[aria-label="解析配置"]').text()).toContain('暂无可选版面识别档案')
@@ -234,14 +233,12 @@ it('检索配置和索引管理分离，切回时保留待试文件与草稿', a
     const click = (text: string) => view.findAll('button').find(button => button.text() === text)!.trigger('click')
     await click('库设置')
     await click('解析与分块')
-    await view.get('[aria-label="应用策略模板"]').setValue('简历与项目')
-    await view.get('.parse-config__trial').trigger('click')
+    await view.get('[aria-label="分块方法"]').setValue('project')
     const input = view.get('[aria-label="试解析文件"]')
-    Object.defineProperty(input.element, 'files', { value: [new File(['abc'], '文件.txt')] })
+    Object.defineProperty(input.element, 'files', { value: [new File(['abc'], '文件.exe')] })
     await input.trigger('change')
-    expect(view.text()).toContain('请选择 PDF 或 DOCX 文件')
-    expect(view.get('.parse-config__sample button').attributes('disabled')).toBeDefined()
-    await click('返回解析设置')
+    expect(view.text()).toContain('请选择 PDF、DOCX 或 TXT 文件')
+    expect(view.get('.parse-config__sample .document-control__primary').attributes('disabled')).toBeDefined()
     await click('检索与问答')
     expect(view.find('.vector-rebuild').exists()).toBe(false)
     expect(view.find('.parse-config__sample').exists()).toBe(false)
@@ -251,10 +248,9 @@ it('检索配置和索引管理分离，切回时保留待试文件与草稿', a
     expect(view.get('.parse-config__index').text()).toContain('索引状态')
     await click('解析与分块')
     expect(view.find('.parse-config__nav').exists()).toBe(false)
-    expect(view.findAll('.parse-config__trial')).toHaveLength(1)
-    await view.get('.parse-config__trial').trigger('click')
-    expect(view.get('.parse-config__drop').text()).toContain('文件.txt')
-    expect(view.get('.parse-config__summary').text()).toContain('384')
+    expect(view.findAll('.parse-config__sample')).toHaveLength(1)
+    expect(view.get('.parse-config__drop').text()).toContain('文件.exe')
+    expect((view.get('[aria-label="分块方法"]').element as HTMLSelectElement).value).toBe('project')
   } finally {
     view.unmount()
   }
@@ -725,22 +721,22 @@ it('精细解析说明计费和断点续跑，明确试解析与入库处理范�
     await flushPromises()
     await view.findAll('button').find(button => button.text() === '库设置')!.trigger('click')
     await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
-    expect(view.findAll('input[name="image-mode"]')).toHaveLength(5)
+    const toggle = view.get('[aria-label="视觉增强"]')
+    await toggle.setValue(true)
     await view.get('input[value="precise"]').setValue(true)
     expect(view.find('#image-vision').exists()).toBe(true)
     expect(view.get('.parse-config__save button[type="submit"]').attributes('disabled')).toBeDefined()
     expect(view.text()).toContain('断点续跑')
     expect(view.text()).toContain('用量')
-    await view.get('.parse-config__trial').trigger('click')
-    expect(view.text()).toContain('按智能模式试解析')
-    await view.get('input[value="basic"]').setValue(true)
-    expect(view.text()).not.toContain('本次按智能模式试解析')
+    expect(view.text()).not.toContain('按智能模式试解析')
+    await toggle.setValue(false)
+    expect(view.find('#image-vision').exists()).toBe(false)
   } finally {
     view.unmount()
   }
 })
 
-it('应用简历模板并提取标题问题，试解析原文按段号与分块双向关联', async () => {
+it('选用简历与项目分块并提取标题问题，试解析原文按段号与分块双向关联', async () => {
   const source = [{ paragraph: 1, text: '原始项目甲' }, { paragraph: 2, text: '原始项目乙' }]
   vi.mocked(knowledge.previewDocument).mockResolvedValue(source.map((_, i) => ({
     available: true, content: '内容' + i, ordinal: i, positions: [{
@@ -752,10 +748,12 @@ it('应用简历模板并提取标题问题，试解析原文按段号与分块�
     await flushPromises()
     await view.findAll('button').find(button => button.text() === '库设置')!.trigger('click')
     await view.findAll('button').find(button => button.text() === '解析与分块')!.trigger('click')
-    await view.get('[aria-label="应用策略模板"]').setValue('简历与项目')
+    await view.get('[aria-label="分块方法"]').setValue('project')
     expect(view.get('.parse-config__settings').text()).toContain('信息提取')
+    await view.get('[aria-label="按 token 合并"]').setValue(true)
+    await view.get('[aria-label="解析引擎"]').setValue('deepdoc')
+    expect(view.text()).toContain('目标 Token 数')
     await view.findAll('label').find(label => label.text().includes('生成标题检索问题'))!.get('input').setValue(true)
-    await view.get('.parse-config__trial').trigger('click')
     const input = view.get('[aria-label="试解析文件"]')
     const file = new File(['demo'], '项目.docx')
     Object.defineProperty(input.element, 'files', { value: [file] })
@@ -763,10 +761,11 @@ it('应用简历模板并提取标题问题，试解析原文按段号与分块�
     await view.findAll('button').find(button => button.text() === '开始试解析')!.trigger('click')
     await flushPromises()
     expect(knowledge.previewDocument).toHaveBeenCalledWith('quality', file, expect.objectContaining({
-      max_chunk_characters: 384, long_span_overlap_characters: 0,
-      chunk_options: expect.objectContaining({ boundary: 'project', questions: true }),
+      max_chunk_characters: 512, long_span_overlap_characters: 64,
+      chunk_options: expect.objectContaining({ boundary: 'project', questions: true, token_target: 512, deepdoc: true }),
     }))
-    const buttons = view.findAll('.strategy-preview__panes button')
+    await view.get('.parse-config__trial').trigger('click')
+    const buttons = view.findAll('.strategy-preview__panes button[aria-pressed]')
     expect(buttons).toHaveLength(4)
     await buttons[3].trigger('click')
     expect(buttons[1].attributes('aria-pressed')).toBe('true')
@@ -830,9 +829,8 @@ it('库设置保持文件筛选和审批草稿，试解析在同一个弹窗展�
     await click('发布与审批')
     await view.findAll('input[name="publish-mode"]')[0].setValue(true)
     await click('解析与分块')
-    await click('试解析')
+    expect(view.findAll('[aria-label="试解析文件"]')).toHaveLength(1)
     expect(view.findAll('dialog')).toHaveLength(1)
-    await click('返回解析设置')
     await click('发布与审批')
     expect((view.get('input[name="publish-mode"]').element as HTMLInputElement).checked).toBe(true)
     await view.get('.control-dialog__close').trigger('click')
@@ -932,5 +930,43 @@ it.each(['manager', 'publisher', 'draft', 'receipt', 'scheduled', 'offline-submi
     }
     if (scenario === 'draft') expect(submitControlledVersion).toHaveBeenCalledWith('v3', '')
     expect(releaseControlledVersion).toHaveBeenCalledWith('v3', [])
+  } finally { view.unmount() }
+})
+
+it('切换分块保留引擎和整页复核，试解析与保存共用参数', async () => {
+  const id = 'b'.repeat(32)
+  vi.mocked(knowledge.getKnowledgeVisualProfileChoices).mockResolvedValue({
+    profiles: [], active_profile_id: null, capabilities: { defaults: {}, options: [
+      { id, name: '企业视觉', roles: ['vision', 'multimodal', 'ocr'] },
+    ] },
+  })
+  vi.mocked(knowledge.previewDocument).mockResolvedValue([])
+  vi.mocked(knowledge.saveNativeParseSettings).mockResolvedValue(library)
+  const view = openLibrary(true)
+  try {
+    await flushPromises()
+    for (const label of ['库设置', '解析与分块']) await view.findAll('button').find(b => b.text() === label)!.trigger('click')
+    await view.get('[aria-label="解析引擎"]').setValue('deepdoc')
+    await view.get('[aria-label="图片 OCR"]').setValue(false)
+    await view.get('[aria-label="视觉增强"]').setValue(true)
+    await view.get('#image-vision').setValue(id)
+    await view.get('input[value="deep"]').setValue(true)
+    await view.get('[aria-label="分块方法"]').setValue('figure')
+    await view.get('[aria-label="按 token 合并"]').setValue(true)
+    await view.get('[aria-label="重叠比例"]').setValue(15)
+    const file = new File(['test'], '文件.pdf')
+    const input = view.get('[aria-label="试解析文件"]')
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    expect(knowledge.previewDocument).not.toHaveBeenCalled()
+    await view.findAll('button').find(b => b.text() === '开始试解析')!.trigger('click')
+    await flushPromises()
+    const payload = vi.mocked(knowledge.previewDocument).mock.calls.at(-1)![2]
+    expect(payload.chunk_options).toMatchObject({
+      engine: 'deepdoc', image_ocr: false, boundary: 'figure', page_vision: true, overlap_percent: 15,
+    })
+    expect(payload.image_policy).toMatchObject({ mode: 'deep', vision: id })
+    await view.get('.parse-config__main').trigger('submit')
+    expect(knowledge.saveNativeParseSettings).toHaveBeenCalledWith('quality', payload)
   } finally { view.unmount() }
 })

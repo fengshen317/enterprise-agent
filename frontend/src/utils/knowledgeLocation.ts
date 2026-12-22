@@ -26,7 +26,9 @@ export function knowledgeLocation(positions: unknown[] = []): DocumentLocation {
         : position.ocr_source === 'vision' ? '视觉 OCR' : 'OCR'
       : ''
     if (page) return {
-      label: ['第 ' + page + ' 页', panel ? `区域 ${panel}` : '', ocr].filter(Boolean).join(' · '), page,
+      label: ['第 ' + page + ' 页', panel ? `区域 ${panel}` : '',
+        position.table_continued_from ? '续表' : '',
+        range(position.logical_row_start, position.logical_row_end, '逻辑行 ', ''), ocr].filter(Boolean).join(' · '), page,
     }
     const sheet = typeof position.sheet === 'string' ? position.sheet : ''
     const section = typeof position.section === 'string' ? position.section : ''

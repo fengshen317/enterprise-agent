@@ -41,6 +41,7 @@ from app.services.model_discovery import (
     MediaView,
     ModelOption,
     image_generator,
+    is_reranker_model,
     parsing_defaults,
 )
 
@@ -449,7 +450,7 @@ class ConfigService:
             IntegrationConfig.key.startswith(PROFILE_PREFIX), availability.value == "true",
         )
 
-    async def list_open_enterprise_models(self) -> list[EnterpriseModelOption]:
+    async def list_open_enterprise_models(self, *, include_rerank: bool = False) -> list[EnterpriseModelOption]:
         """列出独立于企业默认的开放模型。
 
         Returns:
@@ -465,6 +466,8 @@ class ConfigService:
             options = []
             for row in rows:
                 draft = self._decode_profile(row, cipher)
+                if not include_rerank and is_reranker_model(draft.model_id):
+                    continue
                 options.append(EnterpriseModelOption(
                     id=UUID(row.key.removeprefix(PROFILE_PREFIX)), name=draft.name, model_id=draft.model_id,
                 ))
@@ -827,6 +830,8 @@ class ConfigService:
                 if row is None or (personal and row.updated_by != user_id):
                     raise ApplicationError("MODEL_PROFILE_NOT_FOUND", "找不到这个模型配置", 404)
                 draft = self._decode_profile(row, await self._cipher(create=False))
+                if is_reranker_model(draft.model_id):
+                    raise ApplicationError("INVALID_MODEL_ROLE", "专用重排模型不能设为默认语言模型", 422)
                 values = self._normalize(draft.config_values(), set(MODEL_CONNECTION_KEYS))
                 candidate = self._validate(values, enforce_profile=True)
                 if personal:

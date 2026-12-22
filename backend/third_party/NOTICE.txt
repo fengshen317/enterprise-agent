@@ -1,0 +1,7 @@
+RAGFlow v1.1.0 (43ee1ef65c11), Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+https://github.com/infiniflow/ragflow/tree/v1.1.0
+Apache License 2.0, see RAGFlow-LICENSE.txt.
+序列参考 internal/deepdoc/native 和 internal/ingestion/component/chunker，
+以 Python 重写输入变换、检测框合并、解码和预算逻辑，并加入原文校验、回退和权限限制。
+模型和字典取自同版官方容器，镜像摘要见 Dockerfile。未引入 RAGFlow 服务端。
+cl100k_base 的预切词表达式源于 OpenAI tiktoken，见 tiktoken-LICENSE.txt。

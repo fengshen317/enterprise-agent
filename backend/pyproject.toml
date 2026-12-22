@@ -29,6 +29,10 @@ dependencies = [
   "lark-oapi>=1.4.0,<2",
   "websockets>=14,<18",
   "qqbot-agent-sdk==1.2.2",
+  "numpy>=2.1",
+  "tiktoken>=0.9",
+  "onnxruntime==1.24.4",
+  "opencv-python-headless>=4.13,<5",
 ]
 
 [dependency-groups]

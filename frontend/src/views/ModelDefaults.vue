@@ -2,7 +2,7 @@
 import { computed, ref, nextTick } from 'vue'
 import { providerReports, type ProviderReport, getCapabilities, setCapability, measureVector, saveMedia, type CatalogItem } from '../api/modelDiscovery'
 import { activatePersonalModel, followSharedModel, listPersonalModels, personalProviders } from '../api/personalModels'
-import { addModelProfile, activateModelProfile, listModelProfiles, listModelProviders } from '../api/config'
+import { addModelProfile, activateModelProfile, listModelProfiles, listModelProviders, setModelAvailability } from '../api/config'
 import { getKnowledgeVisualSettings, getNativeEmbeddingSettings, saveKnowledgeVisualSettings, saveNativeEmbeddingSettings } from '../api/knowledgeModel'
 import NavigationIcon from '../components/NavigationIcon.vue'
 import ModelDiscovery from './ModelDiscovery.vue'
@@ -31,7 +31,7 @@ const definitions = [
   { id: 'vision', title: '视觉模型', code: 'VLM', help: '理解图片、表格和流程图，兼容原多模态模型。' },
   { id: 'ocr', title: '文档识别', code: 'OCR', help: '智能解析优先使用专用 OCR 复核文字。未指定时自动复用视觉模型。' },
   { id: 'visual', title: '版面解析', code: '/parse', help: '识别扫描页和文档插图中的文字，已入库文件需手动重解析。' },
-  { id: 'rerank', title: '重排序', code: 'Rerank', help: '通过已开放的语言模型对受控检索结果重排。' },
+  { id: 'rerank', title: '重排序', code: 'Rerank', help: '优先使用专用重排模型，也兼容已开放的语言模型。' },
   { id: 'asr', title: '语音识别', code: 'ASR', help: '保存语音识别偏好，尚未接入音频处理。' },
   { id: 'tts', title: '语音合成', code: 'TTS', help: '保存语音合成偏好，尚未接入朗读。' },
   { id: 'video', title: '视频理解', code: 'Video', help: '保存视频模型偏好，尚未接入视频解析。' },
@@ -154,6 +154,12 @@ async function applyNew(role: Role, address: string, item: CatalogItem) {
       model_id:model, base_url:address, api_key:'', vision_model_id:'' }, source)
     return activateModelProfile(profile.id)
   }
+  if (role === 'rerank') {
+    const profile = await addModelProfile({ name:model.slice(0,100), provider:'openai_compatible',
+      model_id:model, base_url:address, api_key:'', vision_model_id:'' }, source)
+    await setModelAvailability(profile.id, true)
+    return setCapability('rerank', profile.id.replaceAll('-', ''))
+  }
   if (role === 'embedding') {
     const probe = await measureVector(address, '', model, source)
     if (!probe.ok || !probe.actual_dimensions) throw new Error(probe.message)
@@ -172,7 +178,7 @@ function stageProviderModel(item: CatalogItem, kind: string) {
   const address = provider.value
   if (!address) return
   const role = ({语言:'enterprise', 向量:'embedding', 视觉:'vision', 多模态:'vision',
-    OCR:'ocr', 视频:'video', 语音识别:'asr', 语音合成:'tts'} as Record<string,Role>)[kind]
+    OCR:'ocr', 重排:'rerank', 视频:'video', 语音识别:'asr', 语音合成:'tts'} as Record<string,Role>)[kind]
   if (!role) return
   const existing = choices.value[role]?.find(i => norm(i.address) === address && i.model === item.id)
   switchScope(false)
@@ -210,7 +216,7 @@ async function read(role: Role, shared: ReturnType<typeof listPersonalModels>, c
   }
   if (role === 'enterprise') {
     const [profiles, { shared_default: fallback }] = await Promise.all([listModelProfiles(), shared])
-    const rows: Choice[] = profiles.map(p => ({
+    const rows: Choice[] = profiles.filter(p => !/rerank|cross-encoder/i.test(p.model_id)).map(p => ({
       model: p.model_id, address: p.base_url, active: p.active,
       source: p.has_api_key && p.provider === 'openai_compatible' ? 'enterprise:' + p.id : undefined,
       note: [p.name === p.model_id ? '' : p.name, p.vision_model_id && '视觉 ' + p.vision_model_id].filter(Boolean).join(' · '),

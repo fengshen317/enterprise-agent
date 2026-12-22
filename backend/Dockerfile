@@ -68,7 +68,14 @@ USER enterprise-agent
 # API 端口仅供 Compose 内部访问，Caddy 会覆盖外部的转发地址头。
 CMD ["sh", "-ec", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --forwarded-allow-ips='*' --timeout-graceful-shutdown 20"]
 
+# 固定模型来源，只复制权重和词表，生产环境不启动 RAGFlow。
+FROM infiniflow/ragflow@sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc AS deepdoc-assets
 FROM runtime AS knowledge-parser
+COPY --from=deepdoc-assets /ragflow/internal/rag/res/deepdoc/layout.ort /ragflow/internal/rag/res/deepdoc/tsr.ort /opt/sequence/deepdoc/
+COPY --from=deepdoc-assets /ragflow/internal/rag/res/deepdoc/det.ort /ragflow/internal/rag/res/deepdoc/rec.ort /opt/sequence/deepdoc/
+COPY --from=deepdoc-assets /ragflow/internal/rag/res/deepdoc/ocr.res /ragflow/deps/cl100k_base.tiktoken /opt/sequence/deepdoc/
+COPY third_party/ /usr/share/doc/sequence/
+ENV EA_DEEPDOC_DIR=/opt/sequence/deepdoc
 USER root
 # 管理员试解析和后台建索引必须使用同版本 OCR。
 RUN apt-get update \

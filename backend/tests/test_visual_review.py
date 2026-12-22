@@ -39,12 +39,12 @@ def test_priority_and_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         assert queue.add(key, image, text, True, key)
     queue.add("截图", image, "短", True, "重复")
     parsing._run_reviews(commands, queue)
-    assert calls == ["审批流程图", "乱码", "截图"]
+    assert set(calls[:2]) == {"审批流程图", "乱码"} and calls[2:] == ["截图"]
     assert list(queue.items) == ["截图", "乱码", "审批流程图"]
     assert queue.items["截图"].result.text == "复核：截图"
     commands.visual_seconds = parsing._SMART_VISUAL_SECONDS - 0.2
     value, model = parsing._review_image(commands, image, "短", True, monotonic() + 1)
-    assert not model and not value.text and calls == ["审批流程图", "乱码", "截图"]
+    assert not model and not value.text and set(calls[:2]) == {"审批流程图", "乱码"} and calls[2:] == ["截图"]
     assert commands.fallback == {"budget"}
 
 
@@ -92,13 +92,14 @@ def test_panel_evidence_is_separate(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         Panel((0, 0, 100, 100), [(0, 0, 40, 20), (0, 80, 40, 100)], [(1, 0)]),
         Panel((100, 0, 200, 100), [(100, 0, 140, 20), (100, 80, 140, 100)], []),
     ]
-    replies = iter(["甲|乙|?\n交接|完成", "①|撤回、撤回\n②|-"])
+    replies = iter(["#1|甲、乙|撤回、撤回|撤回后回到原节点\n#2|交接、完成|-|-"])
     monkeypatch.setattr(knowledge_review, "request_image_text", lambda *_: next(replies))
     commands = parsing._OcrCommands("", "", "", runtime, figures=parsing.FigureStore(), queue=queue)
     slot = parsing._ReviewSlot(ticket, {"kind": "pdf", "page": 5, "figure_id": ticket.key}, [])
     result = list(parsing._ordered_chunks(iter([slot]), commands))
     assert [c.text for c in result] == [
-        "分图 1\n节点：甲、乙\n标注：撤回", "分图 1 · 连线解读\n乙 → 甲", "分图 2\n节点：交接、完成",
+        "分图 1\n节点：甲、乙\n标注：撤回\n说明：撤回后回到原节点",
+        "分图 1 · 连线解读\n乙 → 甲", "分图 2\n节点：交接、完成",
     ]
     first, second, third = [c.positions[0] for c in result]
     assert [c.positions[0]["parent_id"] for c in parsing.structure_chunks(result)] == [1, 1, 2]
@@ -108,6 +109,32 @@ def test_panel_evidence_is_separate(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert third["boxes"] == [[0.5, 0.25, 0.75, 0.75]]
     assert first["figure_id"] == second["figure_id"] != third["figure_id"]
     assert {first["figure_id"], third["figure_id"]} <= commands.figures.previews.keys()
+
+
+def test_panel_partial_read_retains_local_evidence_without_unverified_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """节点映射不完整时保留说明和局部 OCR，不能猜测有向边。"""
+    from app.services import knowledge_review
+
+    image = tmp_path / "image.png"
+    Image.new("RGB", (300, 200), "white").save(image)
+    runtime = _runtime()
+    queue = ReviewQueue(tmp_path, runtime)
+    ticket = queue.add("page-3", image, "A→B→C", True, "流程图")
+    assert ticket
+    ticket.panels = [Panel((0, 0, 300, 200), [(10, 10, 110, 30), (10, 80, 110, 100)], [(0, 1)])]
+    monkeypatch.setattr(knowledge_review, "request_image_text", lambda *_: "#1|?|转办|转办通过后直接到下一节点")
+    assert runtime.multimodal
+    ticket.result = knowledge_review.regional_review(ticket, runtime.multimodal, monotonic() + 50)
+    ticket.model = "vl"
+    ticket.local_panels = ["转办通过后直接到下一节点"]
+    slot = parsing._ReviewSlot(ticket, {"kind": "pdf", "page": 3, "figure_id": ticket.key}, [])
+    results = list(parsing._reviewed_chunks(slot))
+    assert len(results) == 2
+    assert "转办通过后直接到下一节点" in results[0].text
+    assert results[1].positions[0]["ocr_source"] == "image"
+    assert not any(chunk.positions[0].get("generated") for chunk in results)
 
 
 def test_reading_table_and_reject_shift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,7 +169,7 @@ def test_single_slow_page_does_not_starve_next_one(tmp_path: Path, monkeypatch: 
 
     def slow(image: Path, policy: ImagePolicy, model: MediaDraft, deadline: float, context: str) -> Transcription:
         """只有第一张图超时。"""
-        assert 0 < deadline - monotonic() <= 30
+        assert 0 < deadline - monotonic() <= 50
         if context == "慢":
             raise ApplicationError("MODEL_TIMEOUT", "超时", 504)
         return Transcription(text="第二张图")

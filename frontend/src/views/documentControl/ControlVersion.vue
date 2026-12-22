@@ -15,6 +15,7 @@ import DocumentPreview from '../knowledge/DocumentPreview.vue'
 import { useChunkComparison } from '../knowledge/useChunkComparison'
 import { progressLabel, timeLabel } from '../knowledge/knowledgeUi'
 import ControlChunks from './ControlChunks.vue'
+import ParsedText from './ParsedText.vue'
 import ControlDialog from './ControlDialog.vue'
 import ControlReviewForm from './ControlReviewForm.vue'
 import OfficeEditor from './OfficeEditor.vue'
@@ -137,7 +138,9 @@ const baseline = computed(() => {
 const baselineVersion = computed(() => versions.value.find(item => item.id === baseline.value))
 const tab = ref<'original' | 'diff'>(props.review?.expected_current_id ? 'diff' : 'original')
 const showChunks = ref(false)
-const reading = computed(() => showChunks.value && tab.value === 'original')
+const full = ref(false)
+const anchor = ref<{ index: number; run: string }>()
+const reading = computed(() => (full.value || showChunks.value) && tab.value === 'original')
 const {
   sourcePage, pageText, selectedChunk, selectedChunkNumber, mobilePane,
   selectChunk, clearSelectedChunk, resetComparison, syncSource,
@@ -265,6 +268,8 @@ function selectVersion(event: Event): void {
   comparedAgainst.value = ''
   comparedTarget.value = ''
   showChunks.value = false
+  full.value = false
+  anchor.value = undefined
   clearSelectedChunk()
   actionError.value = ''
   parseError.value = ''
@@ -276,8 +281,29 @@ function selectVersion(event: Event): void {
   waiverReason.value = ''
 }
 
-function toggleChunks(): void {
+function openText(): void {
   tab.value = 'original'
+  full.value = true
+  showChunks.value = false
+  resetComparison()
+}
+
+function jumpToChunk(index: number, run?: string): void {
+  if (!run) return
+  anchor.value = { index, run }
+  full.value = false
+  showChunks.value = true
+  mobilePane.value = 'chunks'
+}
+
+function toggleChunks(): void {
+  if (full.value && anchor.value) {
+    jumpToChunk(anchor.value.index, anchor.value.run)
+    return
+  }
+  tab.value = 'original'
+  anchor.value = undefined
+  full.value = false
   showChunks.value = !showChunks.value
   mobilePane.value = showChunks.value ? 'chunks' : 'original'
   if (!showChunks.value) clearSelectedChunk()
@@ -589,19 +615,36 @@ onBeforeUnmount(() => { alive = false })
 <template>
   <ControlDialog
     :class="{ 'control-dialog--reader': reading }"
-    :title="reading ? '原文与分块 · ' + selected?.name : review ? '审批工作单' : receipt ? '收文详情' : '文件详情'"
+    :title="reading ? (full ? '解析全文 · ' : '原文与分块 · ') + selected?.name : review ? '审批工作单' : receipt ? '收文详情' : '文件详情'"
     :busy="busy"
     wide
     @close="emit('close')"
   >
     <template #actions>
+      <template v-if="reading">
+        <button
+          type="button"
+          class="document-control__leave-reader"
+          @click="full = false; showChunks = false; anchor = undefined"
+        >
+          文件原文
+        </button>
+        <button
+          v-if="showChunks"
+          type="button"
+          class="document-control__leave-reader"
+          @click="openText"
+        >
+          解析全文
+        </button>
+      </template>
       <button
         v-if="reading"
         type="button"
         class="document-control__leave-reader"
         @click="toggleChunks"
       >
-        收起分块明细
+        {{ full ? '查看分块明细' : '收起分块明细' }}
       </button>
     </template>
     <p
@@ -960,7 +1003,7 @@ onBeforeUnmount(() => { alive = false })
       <div
         class="document-control__workspace"
         :data-reading="reading"
-        :class="{ 'document-control__workspace--action': !showChunks && (canReview || canSubmit || receipt || (canPublish && activeStatus === 'approved')) }"
+        :class="{ 'document-control__workspace--action': !reading && (canReview || canSubmit || receipt || (canPublish && activeStatus === 'approved')) }"
       >
         <div class="document-control__reading">
           <div
@@ -977,6 +1020,15 @@ onBeforeUnmount(() => { alive = false })
                 @click="tab = 'original'"
               >
                 文件原文
+              </button>
+              <button
+                v-if="!receipt"
+                type="button"
+                :disabled="!selected.chunk_count"
+                :title="selected.chunk_count ? '阅读上次成功的解析结果' : '解析成功后可查看'"
+                @click="openText"
+              >
+                解析全文
               </button>
               <button
                 v-if="!receipt"
@@ -1015,8 +1067,18 @@ onBeforeUnmount(() => { alive = false })
               </select>
             </label>
           </div>
+          <ParsedText
+            v-if="full && tab === 'original'"
+            :key="selected.id"
+            :doc="selected"
+            :name="selected.name"
+            :start="anchor?.index"
+            :expected-run="anchor?.run"
+            @locate="(index, run) => { if (run) anchor = { index, run } }"
+            @jump="jumpToChunk"
+          />
           <div
-            v-if="tab === 'original'"
+            v-else-if="tab === 'original'"
             class="document-control__source-review"
             :class="{ 'document-control__source-review--split': showChunks }"
             :data-mobile-pane="mobilePane"
@@ -1058,9 +1120,11 @@ onBeforeUnmount(() => { alive = false })
               :key="selected.id"
               :document-id="selected.id"
               :version-number="selected.version_number ?? 1"
+              :anchor="anchor"
               :selected-number="selectedChunkNumber"
               :source-page="sourcePage"
               :page-text="pageText"
+              @anchor="(index, run) => anchor = { index, run }"
               @select="selectChunk"
               @clear="clearSelectedChunk"
             />

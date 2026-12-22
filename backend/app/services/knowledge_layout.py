@@ -22,6 +22,7 @@ class PageLayout:
 
     def __init__(self, width: float, height: float, lines: Iterable[list[Word]]) -> None:
         """无效坐标不能用于预览定位。"""
+        self.raw: list[Word] = []
         self.words: list[tuple[int, list[float]]] = []
         self.ends: list[int] = []
         self.lines: list[str] = []
@@ -37,6 +38,7 @@ class PageLayout:
                 fragments.append(key)
                 offset += len(key)
                 self.ends.append(offset)
+                self.raw.append((text, x / width, y / height, right / width, bottom / height))
                 self.words.append((index, [x / width, y / height, right / width, bottom / height]))
             if fragments:
                 self.lines.append("".join(fragments))

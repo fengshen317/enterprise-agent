@@ -98,7 +98,10 @@ const reading = computed(() => {
     const end = pos.image_row_end
     if (matrix && typeof start === 'number' && typeof end === 'number' && start > 0
       && end - start === matrix.length - 2) {
-      return { matrix, range: start === end ? '第 ' + start + ' 行' : '第 ' + start + '–' + end + ' 行' }
+      const first = typeof pos.logical_row_start === 'number' ? pos.logical_row_start : start
+      const last = typeof pos.logical_row_end === 'number' ? pos.logical_row_end : end
+      return { matrix, range: (pos.table_continued_from ? '续表 · ' : '') +
+        (first === last ? '第 ' + first + ' 行' : '第 ' + first + '–' + last + ' 行') }
     }
   }
   if (pos.layout_type === 'toc') return { entries: lines.map(line => line.split('\t')) }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { addModelProfile } from '../api/config'
+import { addModelProfile, setModelAvailability } from '../api/config'
 import { saveKnowledgeVisualSettings, saveNativeEmbeddingSettings } from '../api/knowledgeModel'
 import { checkProvider, type ProviderReport, keyPreview, measureVector, modelLimits, rotateProviderKey, readModels, saveMedia, type CatalogItem } from '../api/modelDiscovery'
 
@@ -74,7 +74,7 @@ async function refreshMask() {
 }
 const checked = ref<string[]>([])
 const purposes = ref(new Map<string, string>())
-const kinds = ['语言', '向量', '视觉', 'OCR', '视频', '语音识别', '语音合成']
+const kinds = ['语言', '向量', '重排', '视觉', 'OCR', '视频', '语音识别', '语音合成']
 const selected = computed(() => checked.value.length === 1 ? checked.value[0] : '')
 const current = computed(() => catalog.value.find(item => item.id === selected.value))
 const kind = computed(() => purposes.value.get(selected.value) ?? '')
@@ -154,9 +154,10 @@ async function saveBatch() {
   if (failed.length) error.value = failed.length + ' 个未确认保存，请核对已接入列表后重试。'
 }
 async function addProfile(model: string, purpose: string) {
-  if (purpose === '语言') {
-    await addModelProfile({ name: model.slice(0, 100), provider: 'openai_compatible', model_id: model,
+  if (purpose === '语言' || purpose === '重排') {
+    const profile = await addModelProfile({ name: model.slice(0, 100), provider: 'openai_compatible', model_id: model,
       base_url: base.value, api_key: key.value.trim(), vision_model_id: '' }, source.value)
+    if (purpose === '重排') await setModelAvailability(profile.id, true)
   } else {
     await saveMedia(base.value, key.value.trim(), model, purpose, source.value)
   }

@@ -5,6 +5,7 @@
 !alembic/
 !app/
 !vision_service/
+!third_party/
 **/.env*
 **/__pycache__/
 **/*.py[cod]

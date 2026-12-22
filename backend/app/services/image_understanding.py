@@ -122,6 +122,7 @@ class ImageRuntime(BaseModel):
 
     def choose(
         self, text: str, mixed: bool, context: str = "", *, table_detected: bool = False,
+        diagram_detected: bool = False,
     ) -> MediaDraft | None:
         """深度模式优先多模态，智能模式优先复核低质量转录。"""
         if self.policy.mode == "basic":
@@ -132,6 +133,9 @@ class ImageRuntime(BaseModel):
 
         if self.policy.mode in {"deep", "precise"}:
             return available(self.multimodal, self.vision, self.ocr)
+        if diagram_detected and self.policy.charts:
+            # 可见像素已证实存在独立流程分区，不能因为 OCR 漏字降级成普通噪声。
+            return available(self.multimodal, self.vision)
         if mixed and table_detected and self.policy.tables:
             # 网格给出了可校验的行列，不能因为本地文字过少而降为纯 OCR。
             return available(self.multimodal, self.vision)
@@ -261,9 +265,13 @@ def request_image_text(
                 raise model_failure(exc) from exc
             raw = bytearray()
             for part in response.iter_bytes():
-                if len(raw) + len(part) > 1024 * 1024 or monotonic() >= deadline:
+                if monotonic() >= deadline:
+                    raise ApplicationError("MODEL_TIMEOUT", "图片理解超过本次复核时限", 504)
+                if len(raw) + len(part) > 1024 * 1024:
                     raise VisualParsingError("图片理解响应超限")
                 raw.extend(part)
+        if monotonic() >= deadline:
+            raise ApplicationError("MODEL_TIMEOUT", "图片理解超过本次复核时限", 504)
         choice = json.loads(raw)["choices"][0]
         result = choice["message"]
         if choice.get("finish_reason") == "length" or result.get("refusal") or not isinstance(result["content"], str):

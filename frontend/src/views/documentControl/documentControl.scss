@@ -153,7 +153,7 @@
   h2 { font-size: 19px; }
   h3 { font-size: 16px; }
   // 分块正文、插图和结构树本身就是定位按钮，工具栏的横向布局不能覆盖块内的表格和换行。
-  button:not(.document-control__primary):not(:where(.control-chunks button)) { @include knowledge.row-action; }
+  button:not(.document-control__primary):not(:where(.control-chunks button, .parsed-text button)) { @include knowledge.row-action; }
   &__ask { @include knowledge.row-action; color: $ink; text-decoration: none; }
   button:disabled { cursor: not-allowed; opacity: .58; }
   a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
@@ -522,6 +522,11 @@
 
 .document-control .library-settings {
   width: min(1200px, 92vw);
+  &:has(.parse-config--split), &:has(.library-settings__layout--preview) {
+    width: min(1560px, 97vw);
+    height: 94dvh;
+    .library-settings__body { padding: 16px; }
+  }
   height: 86dvh;
   overflow: hidden;
   &[open] { display: flex; flex-direction: column; }
@@ -566,6 +571,37 @@
   .parse-config__settings > fieldset > h2, .parse-config__settings > fieldset > div > h2 { font-size: 16px; }
 
   .parse-config__settings { grid-template-columns: minmax(0, 1fr); }
+  .parse-config {
+    &__preview, &__group, &__pair { display: grid; gap: 12px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+    &__preview { padding: 16px; background: $surface; border: 1px solid $line; border-radius: 10px; }
+    &__preview textarea { min-width: 0; padding: 12px; resize: vertical; border: 1px solid $line; border-radius: 7px; }
+    &__preview .library-settings__back { justify-self: start; }
+    &__settings .parse-config__strategy { gap: 18px; padding: 16px; }
+    &__group + .parse-config__group { padding-top: 18px; border-top: 1px solid $line; }
+    &__group strong { display: inline-flex; gap: 8px; align-items: center; font-size: 14px; }
+    &__group svg { width: 28px; height: 28px; padding: 5px; border-radius: 7px; background: $selection; fill: none; stroke: $green; stroke-width: 1.7; }
+    &__group:nth-of-type(2) svg { background: #f8f0e1; stroke: #955f15; }
+    &__group:nth-of-type(3) svg { background: #ebf0f8; stroke: #335e92; }
+    &__choice { display: grid; grid-template-columns: minmax(106px, 2fr) minmax(0, 3fr); align-items: center; gap: 8px; }
+    &__scope { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    &__scope label { position: relative; padding: 8px 0; text-align: center; border: 1px solid $line; border-radius: 7px; cursor: pointer; }
+    &__scope input { inset: 0; position: absolute; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+    &__scope label:has(:checked) { color: $green; background: $selection; border-color: $green; }
+    &__scope label:has(:checked)::before { content: '✓ '; }
+    &__scope label:focus-within { outline: 2px solid $green; }
+    &__pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    &__pair input { margin-top: 5px; }
+    &__advanced > summary { padding: 12px 16px; border-radius: 8px; border: 1px solid $line; background: $surface; }
+    &__advanced fieldset + fieldset { margin-top: 12px; }
+    @media (min-width: 1010px) {
+      &--split { grid-template-columns: minmax(350px, 0.92fr) minmax(0, 1.08fr); gap: 12px; }
+      &--split .parse-config__preview { grid-area: 1 / 2; position: sticky; top: 0; max-height: calc(94dvh - 154px); overflow: auto; }
+      &--split .parse-config__main { grid-area: 1 / 1; }
+    }
+    @media (max-width: 1009px) {
+      &--split .parse-config__main { grid-row: 1; }
+    }
+  }
   @media (max-width: 740px) {
     width: calc(100vw - 16px); height: calc(100dvh - 20px);
     &__layout:not(&__layout--preview) { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
