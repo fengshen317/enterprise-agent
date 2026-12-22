@@ -5,7 +5,7 @@ import { timeLabel } from '../knowledge/knowledgeUi'
 
 const props = defineProps<{ kbId: string; documentId: string }>()
 const labels: Record<string, string> = {
-  submitted: '提交送审', approved: '通过', returned: '退回', released: '发布', replaced: '被替换',
+  submitted: '提交送审', approved: '通过', returned: '退回', released: '发布', replaced: '替版发布',
   acknowledged: '已签收', reassigned: '改派', resent: '补发', waived: '免签', reminded: '催办',
 }
 const filter = ref('all')
