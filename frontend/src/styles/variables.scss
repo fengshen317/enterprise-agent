@@ -98,26 +98,26 @@ $avatar-ink: #644e34;
 @mixin workbench-theme {
   :root[data-workbench] {
     color-scheme: dark;
-    --accent-hover: #cbe5be;
+    --accent-hover: #dddddd;
     --log-success: #b4d3a4;
     --log-success-bg: #26382d;
     --log-warning: #efcd92;
     --log-warning-bg: #3c3121;
     --log-error: #f2bd97;
     --log-error-bg: #402c25;
-    --canvas: #151918;
-    --sidebar: #101614;
-    --surface: #1e2522;
-    --raised: #272e2a;
-    --hover: #26302b;
-    --line: #303a34;
-    --ink: #edf1ec;
-    --muted: #9da9a1;
-    --dim: #7a8980;
-    --accent: #b4d3a4;
-    --accent-ink: #18271b;
-    --selected: #26382d;
-    --selection-line: #7caa88;
+    --canvas: #000000;
+    --sidebar: #090909;
+    --surface: #1c1c1c;
+    --raised: #252525;
+    --hover: #212121;
+    --line: #303030;
+    --ink: #f5f5f5;
+    --muted: #ababab;
+    --dim: #999999;
+    --accent: #f5f5f5;
+    --accent-ink: #111111;
+    --selected: #242424;
+    --selection-line: #242424;
     --shadow: 0 12px 44px rgb(0 0 0 / 24%);
     --sidebar-width: 274px;
     font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
@@ -125,26 +125,34 @@ $avatar-ink: #644e34;
   }
   :root[data-workbench][data-theme="light"] {
     color-scheme: light;
-    --accent-hover: #12543f;
+    --accent-hover: #383838;
     --log-success: #246347;
     --log-success-bg: #e8f1eb;
     --log-warning: #795816;
     --log-warning-bg: #faf2da;
     --log-error: #a13932;
     --log-error-bg: #fcf1e9;
-    --canvas: #fafaf7;
-    --sidebar: #eeefea;
-    --surface: #fff;
-    --raised: #f1f3ed;
-    --hover: #e7ece4;
-    --line: #d9dfd6;
-    --ink: #202a23;
-    --muted: #657368;
-    --dim: #77847a;
-    --accent: #285b46;
-    --accent-ink: #fff;
-    --selected: #dce9dc;
-    --selection-line: #285b46;
+    --canvas: #ffffff;
+    --sidebar: #f9f9f9;
+    --surface: #ffffff;
+    --raised: #f4f4f4;
+    --hover: #f0f0f0;
+    --line: #e5e5e5;
+    --ink: #171717;
+    --muted: #666666;
+    --dim: #757575;
+    --accent: #171717;
+    --accent-ink: #ffffff;
+    --selected: #eaeaea;
+    --selection-line: #eaeaea;
     --shadow: 0 12px 44px rgb(31 52 37 / 12%);
   }
+}
+
+@mixin directory-page {
+  max-width: 864px;
+  margin-inline: auto;
+  padding: clamp(24px, 5vw, 60px) clamp(16px, 3vw, 32px);
+  color: $ink;
+  h1 { @include page-title; margin: 0; overflow-wrap: anywhere; }
 }

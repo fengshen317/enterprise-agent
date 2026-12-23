@@ -776,6 +776,7 @@ onBeforeUnmount(() => {
         <div class="chat__top-actions">
           <div ref="progressTarget" />
           <button
+            v-if="!home"
             type="button"
             class="chat__pending"
             aria-haspopup="dialog"
@@ -999,6 +1000,7 @@ onBeforeUnmount(() => {
         >
           <template #attachments>
             <button
+              v-if="!home"
               type="button"
               class="chat__knowledge-pick"
               :disabled="submitting || active"
@@ -1082,9 +1084,10 @@ onBeforeUnmount(() => {
               :aria-label="'切换模型：' + controls.modelName"
               @click="dialog = 'models'; controls.refreshModels()"
             >
-              {{ knowledge?.control_kind ? '受控问答 / 原文摘录' : controls.modelName + (controls.models && controls.modelKey === controls.defaultModel ? '（默认）' : '') }}
+              {{ knowledge?.control_kind ? '受控问答' : controls.modelName + (!home && controls.models && controls.modelKey === controls.defaultModel ? '（默认）' : '') }}
             </button>
             <button
+              v-if="!home || input.trim()"
               type="button"
               class="chat__meter"
               :aria-label="'上下文用量 ' + (controls.percent === null ? '待读取' : controls.percent + '%')"
@@ -1098,6 +1101,28 @@ onBeforeUnmount(() => {
             </button>
           </template>
           <template #tools="{ close }">
+            <template v-if="home">
+              <button
+                v-if="pendingWork.length"
+                type="button"
+                @click="close(); openPendingWork()"
+              >
+                待处理 · {{ pendingWork.length }}
+              </button>
+              <button
+                type="button"
+                :disabled="submitting || active"
+                @click="close(); openKnowledgeDialog()"
+              >
+                资料范围 · {{ knowledge ? knowledge.name : '全部可读资料' }}
+              </button>
+              <button
+                type="button"
+                @click="close(); dialog = 'usage'; controls.refreshUsage()"
+              >
+                上下文用量 · {{ controls.percent === null ? '待读取' : controls.percent + '%' }}
+              </button>
+            </template>
             <p v-if="knowledge?.control_kind">
               受控库问答固定使用已发布资料与专用模型。
             </p>
@@ -1552,18 +1577,26 @@ onBeforeUnmount(() => {
   &--home &__top:has(.chat__top-actions:only-child) { padding: 0; }
   &--home &__transcript { overflow: visible; padding: 0; }
   &--home &__composer { padding: 0; }
+  :deep(.chat-composer__toolbar) {
+    .chat-composer__tools { order: 0; }
+    .chat__meter { order: 1; margin-left: auto; }
+    .chat__model-pick { order: 2; }
+    .chat-composer__actions { order: 3; margin-left: auto; }
+    &:has(.chat__meter) .chat-composer__actions { margin-left: 0; }
+  }
   // 空白首页把工具与输入框排成一行，添加资料或输入长文后恢复多行布局。
-  @media (min-width: 1040px) {
+  @media (min-width: 480px) {
     &--home :deep(.chat-composer:has(.chat-composer__editor:placeholder-shown):not(:has(.chat__chips, .chat__files))) {
       display: grid;
-      grid-template-columns: auto minmax(0, 1fr) auto auto auto auto;
+      grid-template-columns: auto minmax(0, 1fr) auto auto;
       align-items: center;
       padding: 7px 10px;
       gap: 4px;
       .chat-composer__toolbar { display: contents; }
       .chat-composer__tools { grid-column: 1; grid-row: 1; border: 0; padding: 0; }
-      .chat-composer__editor { grid-column: 2; grid-row: 1; height: 36px; min-height: 36px; overflow: hidden; }
-      .chat__knowledge-pick, .chat__model-pick { max-width: 135px; }
+      .chat-composer__editor { grid-column: 2; grid-row: 1; height: 36px !important; min-height: 36px; padding-block: 0; line-height: 36px; overflow: hidden; }
+      .chat__model-pick { grid-column: 3; grid-row: 1; max-width: min(135px, 22vw); }
+      .chat-composer__actions { grid-column: 4; grid-row: 1; margin: 0; }
       .chat-composer__limit { grid-column: 1 / -1; }
     }
   }

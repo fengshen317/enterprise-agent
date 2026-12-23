@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
+import NavigationIcon from '../components/NavigationIcon.vue'
 import ChatDialog from '../components/chat/ChatDialog.vue'
 import { useAuthStore } from '../stores/auth'
 import { listProjects, saveProject, searchConversations, updateConversation, type ConversationProject, type LibraryConversation } from '../api/conversationLibrary'
@@ -12,9 +13,29 @@ const projects = ref<ConversationProject[]>([])
 const items = ref<LibraryConversation[]>([])
 const query = ref('')
 const searchInput = ref<HTMLInputElement | null>(null)
-const status = ref('active')
+const status = computed(() => pinned.value ? 'active' : filter.value)
 const projectFilter = ref('')
-const pinned = ref(false)
+const filter = ref('active')
+const pinned = computed(() => filter.value === 'pinned')
+function dayLabel(timestamp: string): string {
+  const date = new Date(timestamp)
+  const today = new Date()
+  if (date.toDateString() === today.toDateString()) return '今天'
+  today.setDate(today.getDate() - 1)
+  if (date.toDateString() === today.toDateString()) return '昨天'
+  return date.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })
+}
+
+const groups = computed(() => {
+  const days = new Map<string, LibraryConversation[]>()
+  for (const item of items.value) {
+    const label = dayLabel(item.updated_at)
+    if (!days.has(label)) days.set(label, [])
+    days.get(label)?.push(item)
+  }
+  return Array.from(days, ([label, rows]) => ({ label, rows }))
+})
+const dialogError = ref('')
 const page = ref(1)
 const total = ref(0)
 const loading = ref(false)
@@ -62,7 +83,7 @@ function filterChanged(): void {
 watch([query, status, projectFilter, pinned], filterChanged)
 watch([() => auth.session?.user.id, () => auth.selectedWorkspaceId, projectId], () => {
   revision++; items.value = []; projects.value = []; selected.value = null; projectForm.value = false
-  query.value = ''; status.value = 'active'; projectFilter.value = ''; pinned.value = false; page.value = 1
+  query.value = ''; filter.value = 'active'; projectFilter.value = ''; page.value = 1
   clearTimeout(timer); void load()
 }, { immediate: true })
 watch(() => route.query.new_project, value => {
@@ -79,6 +100,7 @@ watch(() => route.query.search, async value => {
 onBeforeUnmount(() => { revision++; clearTimeout(timer) })
 
 function openItem(item: LibraryConversation): void {
+  dialogError.value = ''
   selected.value = item; title.value = item.title; target.value = item.project_id || ''
 }
 async function changeItem(changes: Parameters<typeof updateConversation>[1]): Promise<void> {
@@ -88,10 +110,11 @@ async function changeItem(changes: Parameters<typeof updateConversation>[1]): Pr
     await updateConversation(selected.value.id, changes)
     selected.value = null
     await load()
-  } catch (reason) { error.value = reason instanceof Error ? reason.message : '保存失败' }
+  } catch (reason) { dialogError.value = reason instanceof Error ? reason.message : '保存失败' }
   finally { saving.value = false }
 }
 function openProject(edit = false): void {
+  dialogError.value = ''
   editingProject.value = edit ? currentProject.value?.id : undefined
   projectName.value = edit ? currentProject.value?.name || '' : ''
   description.value = edit ? currentProject.value?.description || '' : ''
@@ -106,7 +129,7 @@ async function submitProject(): Promise<void> {
     window.dispatchEvent(new Event('conversation-library-changed'))
     await router.push('/conversation-projects/' + project.id)
     await load()
-  } catch (reason) { error.value = reason instanceof Error ? reason.message : '保存失败' }
+  } catch (reason) { dialogError.value = reason instanceof Error ? reason.message : '保存失败' }
   finally { saving.value = false }
 }
 async function turnPage(step: number): Promise<void> { page.value += step; await load() }
@@ -161,21 +184,19 @@ async function turnPage(step: number): Promise<void> { page.value += step; await
         </option>
       </select>
       <select
-        v-model="status"
+        v-model="filter"
         aria-label="筛选状态"
       >
         <option value="active">
           活跃对话
+        </option><option value="pinned">
+          置顶对话
         </option><option value="archived">
           已归档
         </option><option value="all">
           全部状态
         </option>
       </select>
-      <label><input
-        v-model="pinned"
-        type="checkbox"
-      />只看置顶</label>
     </div>
     <p
       v-if="error"
@@ -191,27 +212,40 @@ async function turnPage(step: number): Promise<void> { page.value += step; await
     >
       正在读取对话…
     </p>
-    <p v-else-if="!items.length">
+    <p v-else-if="!error && !items.length">
       没有符合条件的对话。
     </p>
-    <article
-      v-for="item in items"
-      v-else
-      :key="item.id"
-      class="conversation-library__row"
-    >
-      <RouterLink :to="'/chat/' + item.id">
-        <strong>{{ item.pinned ? '置顶 · ' : '' }}{{ item.title }}</strong>
-        <small>{{ projects.find(project => project.id === item.project_id)?.name || '未归类' }} · {{ new Date(item.updated_at).toLocaleString() }}{{ item.status === 'archived' ? ' · 已归档' : '' }}</small>
-      </RouterLink>
-      <button
-        :aria-label="'管理 ' + item.title"
-        @click="openItem(item)"
+    <template v-else>
+      <section
+        v-for="group in groups"
+        :key="group.label"
+        class="conversation-library__group"
       >
-        ⋯
-      </button>
-    </article>
-    <footer class="conversation-library__footer">
+        <h2>{{ group.label }}</h2>
+        <article
+          v-for="item in group.rows"
+          :key="item.id"
+          class="conversation-library__row"
+        >
+          <NavigationIcon icon="chat" />
+          <RouterLink :to="'/chat/' + item.id">
+            <strong>{{ item.pinned ? '置顶 · ' : '' }}{{ item.title }}</strong>
+            <small>{{ new Date(item.updated_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }}{{ item.status === 'archived' ? ' · 已归档' : '' }}</small>
+          </RouterLink>
+          <span class="conversation-library__project">{{ projects.find(project => project.id === item.project_id)?.name || '未归类' }}</span>
+          <button
+            :aria-label="'管理 ' + item.title"
+            @click="openItem(item)"
+          >
+            ⋯
+          </button>
+        </article>
+      </section>
+    </template>
+    <footer
+      v-if="!loading && !error && total > pageSize"
+      class="conversation-library__footer"
+    >
       <span>共 {{ total }} 个对话</span>
       <div>
         <button
@@ -231,14 +265,13 @@ async function turnPage(step: number): Promise<void> { page.value += step; await
     </footer>
     <ChatDialog
       v-if="selected || projectForm"
-      :title="selected ? '管理对话' : '项目设置'"
+      :title="selected ? '管理对话' : editingProject ? '项目设置' : '新建项目'"
       @close="!saving && (selected = null, projectForm = false)"
     >
       <section
         class="conversation-library__dialog"
       >
         <template v-if="selected">
-          <h2>管理对话</h2>
           <label>对话名称<input
             v-model="title"
             maxlength="200"
@@ -271,7 +304,6 @@ async function turnPage(step: number): Promise<void> { page.value += step; await
           v-else
           @submit.prevent="submitProject"
         >
-          <h2>{{ editingProject ? '项目设置' : '新建项目' }}</h2>
           <label>项目名称<input
             v-model="projectName"
             maxlength="100"
@@ -289,17 +321,11 @@ async function turnPage(step: number): Promise<void> { page.value += step; await
           </button>
         </form>
         <p
-          v-if="error"
+          v-if="dialogError"
           role="alert"
         >
-          {{ error }}
+          {{ dialogError }}
         </p>
-        <button
-          :disabled="saving"
-          @click="selected = null; projectForm = false"
-        >
-          关闭
-        </button>
       </section>
     </ChatDialog>
   </section>
@@ -308,17 +334,53 @@ async function turnPage(step: number): Promise<void> { page.value += step; await
 <style scoped lang="scss">
 @use '../styles/variables' as *;
 .conversation-library {
-  max-width: 1000px; margin: auto; padding: 32px 24px;
+  @include directory-page;
+  button, &__actions a, select, input:not([type=checkbox]), textarea {
+    @include secondary-action;
+    font: inherit;
+    min-width: 0;
+    max-width: 100%;
+    border-radius: 24px;
+    min-height: 38px;
+    padding-inline: 15px;
+    color: $ink;
+    background: transparent;
+  }
+  button:hover:enabled, &__row:hover { background: var(--hover); }
+  button:disabled { opacity: .45; }
+  &__actions a, &__dialog button[type=submit] {
+    background: $ink; color: $paper; border-color: transparent;
+    &:hover:enabled, &:any-link:hover { background: $green-hover; }
+  }
+  &__group h2 { margin: 28px 0 6px; font-size: 13px; color: $muted; font-weight: 500; }
+  &__project { max-width: 30%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: $muted; font-size: 13px; }
+  &__dialog form { text-align: right; }
+  &__dialog label { text-align: left; }
+  &__dialog [role=alert] { color: $log-error; }
+  &__filters select { max-width: 155px; }
+  &__filters input[type=search] {
+    flex: 1 0 210px; min-height: 40px; padding-left: 44px;
+    background: $sidebar url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' stroke='%23888' stroke-width='2' fill='none'%3E%3Ccircle cx='10' cy='10' r='7'/%3E%3Cpath d='M15 15L21 21'/%3E%3C/svg%3E") no-repeat 16px center / 18px;
+  }
+  @media (max-width: 760px) {
+    &__filters input[type=search] { flex-basis: 100%; }
+    &__filters select { max-width: calc(50% - 6px); }
+  }
+  &__row button { border: 0; font-size: 20px; }
+  &__row > svg { color: $muted; flex-shrink: 0; }
+  &__dialog textarea { border-radius: 12px; min-height: 90px; }
+  > p { padding-block: 48px; text-align: center; color: $muted; }
+  :focus-visible { outline: 2px solid $muted; outline-offset: 2px; }
   &__header, &__filters, &__actions, &__footer, &__footer > div { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   &__header, &__footer { justify-content: space-between; }
   &__header { margin-bottom: 24px; }
-  h1 { margin: 0 0 8px; }
+
   &__filters { margin-bottom: 20px; }
-  &__filters > input { flex: 1; min-width: 180px; }
-  &__row { display: flex; align-items: center; gap: 12px; padding: 18px 4px; border-bottom: 1px solid $line; }
+
+  &__row { display: flex; align-items: center; gap: 12px; padding: 14px 8px; border-bottom: 1px solid $line; }
   &__row > a { flex: 1; min-width: 0; color: inherit; text-decoration: none; }
   &__row strong, &__row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  &__row small { margin-top: 7px; opacity: .65; }
+  &__row small { margin-top: 5px; color: $muted; font-size: 13px; }
   &__footer { padding-top: 24px; }
   &__dialog { background: $surface; color: $ink; }
   &__dialog label { display: grid; gap: 6px; margin-bottom: 15px; }

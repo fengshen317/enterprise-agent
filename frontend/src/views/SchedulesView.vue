@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import ChatDialog from '../components/chat/ChatDialog.vue'
 import CronBuilder from '../components/CronBuilder.vue'
 import { useAuthStore } from '../stores/auth'
 import { createConversation, listConversations, type Conversation } from '../api/chat'
@@ -83,6 +84,7 @@ function startEdit(item: Schedule): void {
 
 function cancelEdit(): void {
   resetForm()
+  notice.value = ''; error.value = ''
   showForm.value = false
 }
 
@@ -195,6 +197,13 @@ async function remove(item: Schedule): Promise<void> {
   finally { rowBusy.value = '' }
 }
 
+function planLabel(expression: string): string {
+  const match = /^([0-9]{1,2}) ([0-9]{1,2}) [*] [*] ([*]|1-5|1,2,3,4,5)$/.exec(expression)
+  if (!match) return expression
+  const frequency = match[3] === '*' ? '每天' : '周一至周五'
+  return frequency + ' ' + match[2]!.padStart(2, '0') + ':' + match[1]!.padStart(2, '0')
+}
+
 function timeLabel(value: string | null, timezone: string): string {
   return value ? new Date(value).toLocaleString('zh-CN', {
     timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
@@ -237,170 +246,182 @@ onBeforeUnmount(() => { alive = false; revision++ })
         :disabled="saving"
         @click="startCreate"
       >
-        {{ editingId ? '取消编辑' : showForm ? '收起表单' : '＋ 新建定时任务' }}
+        ＋ 新建定时任务
       </button>
     </header>
     <p
-      v-if="error"
+      v-if="error && !showForm"
       class="schedules__error"
       role="alert"
     >
       {{ error }}
     </p>
     <p
-      v-if="notice"
+      v-if="notice && !showForm"
       class="schedules__notice"
       role="status"
     >
       {{ notice }}
     </p>
-    <form
+    <ChatDialog
       v-if="showForm"
-      ref="editor"
-      class="schedules__form"
-      @submit.prevent="submit"
+      :title="editingId ? '编辑定时任务' : '新建定时任务'"
+      wide
+      @close="!saving && !creatingConversation && cancelEdit()"
     >
-      <h2>{{ editingId ? '编辑定时任务' : '新建定时任务' }}</h2>
-      <div class="schedules__fields">
-        <label>名称<input
-          v-model="form.name"
-          name="scheduleName"
-          maxlength="100"
-          required
-          :disabled="saving"
-          placeholder="例如：每日晨报"
-        /></label>
-        <div class="schedules__field">
-          <label for="schedule-conversation">固定对话</label>
-          <div class="schedules__conversation">
-            <select
-              id="schedule-conversation"
-              v-model="form.conversation_id"
-              name="scheduleConversation"
-              required
-              :disabled="saving || !activeConversations.length"
-            >
-              <option
-                value=""
-                disabled
-              >
-                选择对话
-              </option>
-              <option
-                v-for="item in activeConversations"
-                :key="item.id"
-                :value="item.id"
-              >
-                {{ item.title }}
-              </option>
-            </select><button
-              type="button"
-              class="schedules__new-conversation"
-              :disabled="saving || creatingConversation"
-              @click="createConversationForSchedule"
-            >
-              {{ creatingConversation ? '新建中…' : '＋ 新建对话' }}
-            </button>
-          </div>
-        </div>
-      </div>
-      <div class="schedules__cron">
-        <span class="schedules__cron-label">执行时间</span>
-        <CronBuilder v-model="form.cron_expression" />
+      <p
+        v-if="error || notice"
+        :class="error ? 'schedules__error' : 'schedules__notice'"
+        role="status"
+      >
+        {{ error || notice }}
+      </p>
+      <form
+        ref="editor"
+        class="schedules__form"
+        @submit.prevent="submit"
+      >
         <div class="schedules__fields">
-          <label>时区<input
-            v-model="form.timezone"
-            name="scheduleTimezone"
-            maxlength="64"
-            list="schedule-timezones"
+          <label>名称<input
+            v-model="form.name"
+            name="scheduleName"
+            maxlength="100"
             required
             :disabled="saving"
+            placeholder="例如：每日晨报"
           /></label>
-          <label>日期筛选<select
-            v-model="form.calendar_mode"
-            name="scheduleCalendar"
-            :disabled="saving"
-          >
-            <option
-              v-for="(label, mode) in scheduleCalendars"
-              :key="mode"
-              :value="mode"
-            >{{ label }}</option>
-          </select></label>
+          <div class="schedules__field">
+            <label for="schedule-conversation">固定对话</label>
+            <div class="schedules__conversation">
+              <select
+                id="schedule-conversation"
+                v-model="form.conversation_id"
+                name="scheduleConversation"
+                required
+                :disabled="saving || !activeConversations.length"
+              >
+                <option
+                  value=""
+                  disabled
+                >
+                  选择对话
+                </option>
+                <option
+                  v-for="item in activeConversations"
+                  :key="item.id"
+                  :value="item.id"
+                >
+                  {{ item.title }}
+                </option>
+              </select><button
+                type="button"
+                class="schedules__new-conversation"
+                :disabled="saving || creatingConversation"
+                @click="createConversationForSchedule"
+              >
+                {{ creatingConversation ? '新建中…' : '＋ 新建对话' }}
+              </button>
+            </div>
+          </div>
         </div>
-        <p
-          v-if="form.calendar_mode === 'cn_workday'"
-          class="schedules__hint"
-        >
-          按北京时间跳过放假日；调休上班日仍须匹配执行时间。要包含周末调休，频率请选择每天。
-        </p>
-        <p
-          v-else-if="form.calendar_mode === 'cn_a_share'"
-          class="schedules__hint"
-        >
-          按北京时间跳过周末和沪深交易所公告的休市日。待下一年休市公告补齐后，自动恢复计算。
-        </p>
-      </div>
-      <label class="schedules__prompt">任务指令<textarea
-        v-model="form.prompt"
-        name="schedulePrompt"
-        rows="4"
-        maxlength="20000"
-        required
-        :disabled="saving"
-        placeholder="到期后自动提交给 Agent 的问题或目标"
-      /></label>
-      <label class="schedules__check"><input
-        v-model="form.enabled"
-        name="scheduleEnabled"
-        type="checkbox"
-        :disabled="saving"
-      />启用自动触发</label>
-      <fieldset class="schedules__channels">
-        <legend>结果推送</legend>
-        <label
-          v-for="choice in pushChoices"
-          :key="choice.id"
-          class="schedules__check"
-        ><input
-          v-model="form.push_channels"
-          :value="choice.id"
+        <div class="schedules__cron">
+          <span class="schedules__cron-label">执行时间</span>
+          <CronBuilder v-model="form.cron_expression" />
+          <div class="schedules__fields">
+            <label>时区<input
+              v-model="form.timezone"
+              name="scheduleTimezone"
+              maxlength="64"
+              list="schedule-timezones"
+              required
+              :disabled="saving"
+            /></label>
+            <label>日期筛选<select
+              v-model="form.calendar_mode"
+              name="scheduleCalendar"
+              :disabled="saving"
+            >
+              <option
+                v-for="(label, mode) in scheduleCalendars"
+                :key="mode"
+                :value="mode"
+              >{{ label }}</option>
+            </select></label>
+          </div>
+          <p
+            v-if="form.calendar_mode === 'cn_workday'"
+            class="schedules__hint"
+          >
+            按北京时间跳过放假日；调休上班日仍须匹配执行时间。要包含周末调休，频率请选择每天。
+          </p>
+          <p
+            v-else-if="form.calendar_mode === 'cn_a_share'"
+            class="schedules__hint"
+          >
+            按北京时间跳过周末和沪深交易所公告的休市日。待下一年休市公告补齐后，自动恢复计算。
+          </p>
+        </div>
+        <label class="schedules__prompt">任务指令<textarea
+          v-model="form.prompt"
+          name="schedulePrompt"
+          rows="4"
+          maxlength="20000"
+          required
+          :disabled="saving"
+          placeholder="到期后自动提交给 Agent 的问题或目标"
+        /></label>
+        <label class="schedules__check"><input
+          v-model="form.enabled"
+          name="scheduleEnabled"
           type="checkbox"
           :disabled="saving"
-        />{{ choice.label }}</label>
-      </fieldset>
-      <p class="schedules__hint">
-        不勾选表示只留在网页。微信受 24 小时窗口限制；飞书可主动推送；钉钉需要先打开过单聊；QQ 主动消息需要好友且允许接收。
-      </p>
-      <div class="schedules__actions">
-        <button
-          class="schedules__primary"
-          type="submit"
-          :disabled="saving || !activeConversations.length"
+        />启用自动触发</label>
+        <fieldset class="schedules__channels">
+          <legend>结果推送</legend>
+          <label
+            v-for="choice in pushChoices"
+            :key="choice.id"
+            class="schedules__check"
+          ><input
+            v-model="form.push_channels"
+            :value="choice.id"
+            type="checkbox"
+            :disabled="saving"
+          />{{ choice.label }}</label>
+        </fieldset>
+        <p class="schedules__hint">
+          不勾选表示只留在网页。微信受 24 小时窗口限制；飞书可主动推送；钉钉需要先打开过单聊；QQ 主动消息需要好友且允许接收。
+        </p>
+        <div class="schedules__actions">
+          <button
+            class="schedules__primary"
+            type="submit"
+            :disabled="saving || !activeConversations.length"
+          >
+            {{ saving ? '保存中…' : editingId ? '保存修改' : '保存定时任务' }}
+          </button>
+          <button
+            type="button"
+            :disabled="saving"
+            @click="cancelEdit"
+          >
+            取消
+          </button>
+        </div>
+        <p
+          v-if="!activeConversations.length"
+          class="schedules__hint"
         >
-          {{ saving ? '保存中…' : editingId ? '保存修改' : '保存定时任务' }}
-        </button>
-        <button
-          type="button"
-          :disabled="saving"
-          @click="cancelEdit"
-        >
-          取消
-        </button>
-      </div>
-      <p
-        v-if="!activeConversations.length"
-        class="schedules__hint"
-      >
-        当前没有可用对话，请先在问答工作台创建对话。
-      </p>
-    </form>
+          当前没有可用对话，请先在问答工作台创建对话。
+        </p>
+      </form>
+    </ChatDialog>
     <section
       class="schedules__card"
       aria-label="定时任务列表"
     >
       <div class="schedules__toolbar">
-        <span>{{ selectedSchedule ? '所选定时任务' : '我的定时任务' }} <strong>{{ items.length }}</strong></span>
+        <span>{{ selectedSchedule ? '所选定时任务' : '我的定时任务' }} <strong v-if="!loading && !error">{{ items.length }}</strong></span>
         <RouterLink
           v-if="selectedSchedule"
           to="/schedules"
@@ -414,6 +435,12 @@ onBeforeUnmount(() => { alive = false; revision++ })
         >
           刷新
         </button>
+      </div>
+      <div
+        v-if="items.length"
+        class="schedules__columns"
+      >
+        <span>任务名称</span><span>执行计划</span><span>状态</span><span>操作</span>
       </div>
       <div
         class="schedules__results"
@@ -432,25 +459,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
                 <h3 data-sequence-read-column="名称">
                   {{ item.name }}
                 </h3>
-                <span
-                  class="schedules__state"
-                  data-sequence-read-column="状态"
-                  :class="{
-                    'schedules__state--on': item.enabled && !item.calendar_waiting_year,
-                    'schedules__state--waiting': item.calendar_waiting_year,
-                  }"
-                >
-                  {{ item.calendar_waiting_year ? '等待日历' : item.enabled ? '已启用' : '已停用' }}
-                </span>
               </div>
-              <button
-                type="button"
-                class="schedules__toggle"
-                :disabled="!!rowBusy"
-                @click="toggle(item)"
-              >
-                {{ item.enabled ? '暂停' : '启用' }}
-              </button>
               <p
                 v-if="!selectedSchedule"
                 class="schedules__excerpt"
@@ -460,19 +469,36 @@ onBeforeUnmount(() => { alive = false; revision++ })
             </div>
             <dl class="schedules__timing">
               <div>
-                <dt>下次触发</dt>
+                <dt>{{ planLabel(item.cron_expression) }}</dt>
                 <dd v-if="item.calendar_waiting_year">
                   等待 {{ item.calendar_waiting_year }} 年日历
                 </dd>
+                <dd v-else-if="!item.enabled || !item.next_run_at">
+                  暂无下次计划
+                </dd>
                 <dd v-else>
-                  {{ timeLabel(item.next_run_at, item.timezone) }}
+                  {{ Date.parse(item.next_run_at) < Date.now() ? '已过期' : '下次' }} {{ timeLabel(item.next_run_at, item.timezone) }}
                 </dd>
               </div>
-              <div>
-                <dt>日期筛选</dt>
-                <dd>{{ scheduleCalendars[item.calendar_mode] }}</dd>
-              </div>
             </dl>
+            <span
+              class="schedules__state"
+              data-sequence-read-column="状态"
+              :class="{
+                'schedules__state--on': item.enabled && !item.calendar_waiting_year,
+                'schedules__state--waiting': item.calendar_waiting_year,
+              }"
+            >
+              {{ item.calendar_waiting_year ? '等待日历' : item.enabled ? '已启用' : '已停用' }}
+            </span>
+            <button
+              type="button"
+              class="schedules__toggle"
+              :disabled="!!rowBusy"
+              @click="toggle(item)"
+            >
+              {{ item.enabled ? '暂停' : '启用' }}
+            </button>
           </div>
           <details
             class="schedules__details"
@@ -529,6 +555,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
                   </template>
                 </dd>
               </div>
+              <div><dt>日期筛选</dt><dd>{{ scheduleCalendars[item.calendar_mode] }}</dd></div>
               <div><dt>结果推送</dt><dd>{{ channelSummary(item) }}</dd></div>
             </dl>
             <h4>任务指令</h4>
@@ -576,9 +603,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
 @use '../styles/variables' as *;
 
 .schedules {
-  max-width: 1240px;
-  margin: 0 auto;
-  padding: 40px clamp(18px, 4vw, 54px) 56px;
+  @include directory-page;
 
   &__heading, &__toolbar, &__item-heading, &__item-footer, &__pagination {
     display: flex;
@@ -599,7 +624,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
     min-height: 34px;
     padding: 6px 12px;
     border: 1px solid $line;
-    border-radius: 6px;
+    border-radius: 24px;
     background: $surface;
     color: $green;
     font: inherit;
@@ -621,9 +646,11 @@ onBeforeUnmount(() => { alive = false; revision++ })
     &:enabled:hover { background: $green-hover; }
   }
 
-  &__form, &__card { margin: 0 0 22px; border: 1px solid $line; border-radius: $panel-radius; background: $surface; }
-  &__form { padding: clamp(16px, 3vw, 25px); scroll-margin-top: 20px; }
-  &__form h2 { margin: 0 0 20px; font-size: 19px; }
+  &__form { scroll-margin-top: 20px; }
+  :deep(.chat-dialog--wide) { width: min(680px, calc(100vw - 28px)); }
+  &__fields input, &__fields select { min-width: 0; }
+  &__form :deep(.cron-builder) { border: 0; padding: 0; }
+  &__form :deep(.cron-builder__modes button) { border-radius: 20px; font-size: 13px; }
 
   &__fields {
     display: grid;
@@ -637,7 +664,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
   &__fields label, &__prompt, &__cron-label, &__check { color: $green; font-size: 13px; font-weight: 600; }
   &__conversation { display: flex; align-items: flex-end; gap: 8px; }
   &__conversation select { flex: 1; min-width: 0; }
-  &__cron { padding: 15px; margin: 20px 0; border: 1px solid $line; border-radius: 8px; background: $paper; }
+  &__cron { margin: 20px 0; }
   &__cron-label { display: block; margin-bottom: 8px; }
   &__cron &__fields { margin-top: 14px; }
 
@@ -654,31 +681,35 @@ onBeforeUnmount(() => { alive = false; revision++ })
   :is(input, select, textarea, button, summary, a):focus-visible { outline: 2px solid $green; outline-offset: 2px; }
   textarea { display: block; width: 100%; min-height: 112px; margin-top: 6px; resize: vertical; line-height: 1.65; }
   &__check { display: flex; align-items: center; width: fit-content; gap: 8px; margin-top: 14px; }
+  &__channels {
+    display: flex; flex-wrap: wrap; gap: 8px 20px;
+    margin: 16px 0 0; padding: 0; border: 0;
+    legend { font-size: 13px; font-weight: 600; padding: 0; }
+    label { margin-top: 6px; }
+  }
   &__check input { margin: 0; accent-color: $green; }
   &__hint { margin: 8px 0 0; color: $muted; font-size: 12px; line-height: 1.6; }
-  &__toggle { @include secondary-action; margin-block: 6px; }
-  &__actions { display: flex; gap: 10px; margin-top: 18px; }
+  &__toggle { align-self: center; justify-self: end; }
+  &__actions { display: flex; flex-direction: row-reverse; gap: 10px; margin-top: 18px; }
 
   &__toolbar {
-    padding: 13px 20px;
+    padding: 12px 0;
     border-bottom: 1px solid $line;
     border-radius: $panel-radius $panel-radius 0 0;
-    background: $sidebar;
+    background: transparent;
     font-size: 14px;
 
     strong { margin-left: 5px; color: $muted; font-size: 12px; }
     a { margin-left: auto; }
   }
 
-  &__item {
-    padding: 18px 20px 13px;
+  &__item { padding: 22px 0; border-bottom: 1px solid $line; }
 
-    & + & { border-top: 1px solid $line; }
-  }
-
-  &__item-main {
+  &__columns { color: $muted; font-size: 13px; padding-block: 14px; border-bottom: 1px solid $line; }
+  &__columns, &__item-main {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(260px, .85fr);
+    grid-template-columns: minmax(0, 1fr) minmax(175px, .8fr) 80px 56px;
+    align-items: center;
     gap: 18px 24px;
   }
 
@@ -694,7 +725,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
     display: -webkit-box;
     overflow: hidden;
     -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
+    -webkit-line-clamp: 1;
     margin: 7px 0 0;
     color: $muted;
     font-size: 13px;
@@ -704,7 +735,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
 
   &__state {
     padding: 3px 7px;
-    border-radius: 5px;
+    border-radius: 20px;
     background: $paper;
     color: $muted;
     font-size: 11px;
@@ -724,7 +755,14 @@ onBeforeUnmount(() => { alive = false; revision++ })
     dd { margin: 0; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
   }
 
-  &__timing { font-variant-numeric: tabular-nums; }
+  &__timing {
+    font-variant-numeric: tabular-nums;
+    grid-template-columns: 1fr;
+    overflow-wrap: anywhere;
+    dt { font-size: 14px; color: $ink; }
+    dd { color: $muted; }
+  }
+  &__state { justify-self: start; }
   &__item-footer { padding-top: 13px; }
   &__conversation-link {
     min-width: 0;
@@ -762,9 +800,12 @@ onBeforeUnmount(() => { alive = false; revision++ })
   &__empty { padding: 24px; color: $muted; font-size: 13px; }
 }
 
-@media (max-width: 950px) {
+@media (max-width: 835px) {
   .schedules {
-    &__item-main { grid-template-columns: 1fr; gap: 12px; }
+    &__columns { display: none; }
+    &__item-main { grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; }
+    &__timing { grid-column: 1 / -1; grid-row: 2; }
+    &__timing > div { display: flex; flex-wrap: wrap; gap: 8px; }
     &__item-footer { flex-direction: column; align-items: flex-start; }
     &__row-actions, &__conversation-link { max-width: 100%; }
   }
@@ -775,7 +816,7 @@ onBeforeUnmount(() => { alive = false; revision++ })
     padding-block: 24px;
     &__fields, &__details-grid { grid-template-columns: minmax(0, 1fr); }
     &__heading { align-items: flex-start; flex-direction: column; margin-bottom: 18px; }
-    &__toolbar, &__item { padding-inline: 13px; }
+
   }
 }
 </style>

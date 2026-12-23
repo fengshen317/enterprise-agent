@@ -32,6 +32,7 @@ async function render(path = '/conversations') {
 }
 it('项目页的新对话携带项目，归档操作调用实际更新接口', async () => {
   const { wrapper } = await render('/conversation-projects/p1')
+  expect(wrapper.findAll('.conversation-library__group')).toHaveLength(1)
   expect(wrapper.find('a[href="/chat?project_id=p1"]').exists()).toBe(true)
   expect(searchConversations).toHaveBeenCalledWith(expect.objectContaining({ project_id: 'p1' }))
   await wrapper.get('button[aria-label="管理 检索验收"]').trigger('click')
@@ -44,6 +45,8 @@ it('项目页的新对话携带项目，归档操作调用实际更新接口', a
 it('新建项目使用服务端返回标识进入项目页', async () => {
   vi.mocked(saveProject).mockResolvedValue({ id: 'p2', name: '新项目', description: '' })
   const { wrapper, router } = await render('/conversations?new_project=1')
+  expect(wrapper.findAll('dialog h2')).toHaveLength(1)
+  expect(wrapper.get('dialog h2').text()).toBe('新建项目')
   await wrapper.get('input[maxlength="100"]').setValue('新项目')
   await wrapper.get('form').trigger('submit')
   await flushPromises()

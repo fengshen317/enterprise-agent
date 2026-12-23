@@ -62,6 +62,7 @@ async function setup(path = '/schedules') {
 it('读取并展示当前用户的定时任务', async () => {
   const wrapper = await setup()
   expect(wrapper.text()).toContain('晨报')
+  expect(wrapper.get('.schedules__timing').text()).toContain('每天 09:00')
   expect(wrapper.text()).toContain('每日工作')
   expect(wrapper.text()).toContain('0 9 * * *')
   expect(wrapper.text()).toContain('已启用')
@@ -75,6 +76,7 @@ it('读取并展示当前用户的定时任务', async () => {
 it('创建任务时提交固定对话、Cron 和时区', async () => {
   const wrapper = await setup()
   await wrapper.findAll('.schedules__primary')[0]!.trigger('click')
+  expect(wrapper.get('dialog[open] h2').text()).toBe('新建定时任务')
   await wrapper.get('[name="scheduleName"]').setValue('每日晨报')
   await wrapper.get('[name="schedulePrompt"]').setValue('总结今天的重点')
   await wrapper.get('[name="scheduleCalendar"]').setValue('cn_workday')

@@ -259,7 +259,10 @@ async function changeWorkspace(event: Event): Promise<void> {
           >{{ auth.session?.user.display_name }}</RouterLink>
         </div>
       </header>
-      <ConnectorNotice class="workspace__notice" />
+      <ConnectorNotice
+        v-if="!['/conversations', '/schedules'].includes(route.path) && !route.path.startsWith('/conversation-projects/')"
+        class="workspace__notice"
+      />
       <RouterView :key="viewKey" />
     </main>
   </div>
