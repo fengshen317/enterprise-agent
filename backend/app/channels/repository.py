@@ -559,6 +559,7 @@ class ChannelStore:
                         ScheduledTask.name.label("schedule_name"),
                         ScheduledTask.push_to_wechat,
                         ScheduledTask.push_channels,
+                        ScheduledTask.prompt,
                     )
                     .join(Message, Message.run_id == Run.id)
                     .join(Conversation, Conversation.id == Run.conversation_id)
@@ -579,6 +580,7 @@ class ChannelStore:
             idempotency_key=row.idempotency_key,
             schedule_id=row.schedule_id,
             schedule_name=row.schedule_name or "",
+            rss_digest="rss__recent" in (row.prompt or ""),
             push_to_wechat=bool(row.push_to_wechat),
             push_channels=_push_channels(row.push_channels, bool(row.push_to_wechat)),
         )

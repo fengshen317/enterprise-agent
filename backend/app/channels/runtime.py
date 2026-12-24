@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
-from time import monotonic
 from uuid import UUID
 
 from sqlalchemy import select, text
@@ -19,7 +18,7 @@ from app.channels.ilink import ILinkClient, ILinkError
 from app.channels.inbound import InboundEvent
 from app.channels.records import AccountRecord, AppRecord, WorkspaceGate
 from app.channels.repository import ChannelStore
-from app.channels.wechat_text import markdown_to_plain, progress_label
+from app.channels.wechat_text import markdown_to_plain, mobile_digest, progress_label
 from app.core.config import Settings
 from app.core.database import Database
 from app.core.errors import ApplicationError
@@ -315,7 +314,6 @@ class ChannelRuntime:
         self._pollers: dict[UUID, asyncio.Task[None]] = {}
         self._app_tasks: dict[UUID, asyncio.Task[None]] = {}
         self._app_stamps: dict[UUID, str] = {}
-        self._reminded_at = 0.0
         self._timeouts: dict[UUID, float] = {}
 
     async def start(self) -> None:
@@ -441,17 +439,27 @@ class ChannelRuntime:
             body = "这次回答没有生成正文，请在网页查看。"
         label = f"【定时问答 · {delivery.schedule_name}】"
         for channel in channels:
-            account = await self.repo.account_for_user(delivery.user_id, channel)
-            if account is None:
-                continue
-            channel_body = markdown_to_plain(body) if channel == "ilink" else body
-            await self.handler.push_proactive(
-                account,
-                f"{label}\n{channel_body}",
-                run_id=run_id,
-                workspace_id=delivery.workspace_id,
-                conversation_id=delivery.conversation_id,
-            )
+            try:
+                account = await self.repo.account_for_user(delivery.user_id, channel)
+                if account is None:
+                    continue
+                channel_body = body
+                if channel in {"ilink", "qq"}:
+                    channel_body = markdown_to_plain(body)
+                    if delivery.status == "completed" and (delivery.rss_digest or "rss" in label.lower()):
+                        url = self.handler.page_url(delivery.conversation_id, delivery.workspace_id)
+                        limit = self.handler.mobile_limit(account)
+                        channel_body = mobile_digest(body, url, limit - len(label) - 1)
+                await self.handler.push_proactive(
+                    account,
+                    f"{label}\n{channel_body}",
+                    run_id=run_id,
+                    workspace_id=delivery.workspace_id,
+                    conversation_id=delivery.conversation_id,
+                )
+            except Exception:
+                # 单个账号读取或记账失败时仍需投递其他渠道。
+                logger.warning("schedule_channel_failed", extra={"run_id": str(run_id), "channel": channel})
 
     async def on_approval(self, notice: ApprovalNotice) -> None:
         """把写操作审批发到绑定微信。窗口外只记录原因。
@@ -572,7 +580,6 @@ class ChannelRuntime:
                     for app_id, task in list(self._app_tasks.items()):
                         if app_id not in live and not task.done():
                             task.cancel()
-                    await self._remind_qq()
                 await self._sleep(2)
             except asyncio.CancelledError:
                 return
@@ -582,26 +589,6 @@ class ChannelRuntime:
             except Exception:
                 logger.warning("wechat_supervisor_failed")
                 await self._sleep(2)
-
-    async def _remind_qq(self) -> None:
-        """QQ 的 60 分钟窗口不在微信轮询里，单独按大约半分钟看一次。"""
-        now = monotonic()
-        if now - self._reminded_at < 30:
-            return
-        self._reminded_at = now
-        listed = getattr(self.repo, "list_open_accounts", None)
-        if listed is None:
-            return
-        try:
-            accounts = await listed("qq")
-        except Exception:
-            logger.warning("qq_reminder_list_failed")
-            return
-        for account in accounts:
-            try:
-                await self.handler.remind_if_due(account)
-            except Exception:
-                logger.warning("qq_reminder_failed", extra={"account_id": str(account.id)})
 
     async def _consume_app(self, app_id: UUID) -> None:
         """一个企业机器人只保留一条长连接。集群模式下也只有拿到锁的进程会收到事件。

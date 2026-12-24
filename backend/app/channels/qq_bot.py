@@ -230,9 +230,10 @@ class QQBotClient:
         try:
             response = await self.http.post(url, headers={"Authorization": f"QQBot {token}"}, json=body)
         except httpx.HTTPError as exc:
-            raise ChannelSendError("send_failed", retryable=True) from exc
+            transient = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+            raise ChannelSendError("send_failed", retryable=transient) from exc
         if response.status_code == 429:
-            raise ChannelSendError("rate_limited", retryable=False)
+            raise ChannelSendError("rate_limited", retryable=True)
         if response.status_code >= 500:
             raise ChannelSendError("send_failed", retryable=True)
         if response.status_code >= 400:

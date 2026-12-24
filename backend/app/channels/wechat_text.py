@@ -79,6 +79,10 @@ def split_wechat_text(text: str, limit: int) -> list[str]:
         newline = text.rfind("\n", start + limit // 2, end)
         if newline >= 0:
             end = newline + 1
+        else:
+            boundary = max(text.rfind(mark, start + limit // 2, end) for mark in "。！？；")
+            if boundary >= 0:
+                end = boundary + 1
         while link is not None and link.end() <= end:
             link = next(links, None)
         if link is not None and start < link.start() < end and link.end() - link.start() <= limit:
@@ -128,3 +132,21 @@ def _table_line(line: str) -> str:
         if cells:
             return "、".join(cells)
     return line
+
+
+def mobile_digest(body: str, url: str, limit: int, *, plain_text: bool = False) -> str:
+    """手机只展示简报要点，原始来源保留在网页会话里。"""
+    plain = body if plain_text else markdown_to_plain(_LINK.sub(r"\1", _IMAGE.sub(r"\1", body)))
+    plain = re.sub(r"https?://[^\s，。；！？]+", "", plain, flags=re.I)
+    plain = re.sub(r"(?:来源|原文|链接|详情|阅读原文|查看原文|原文链接)[：: ]*(?=\n|$)", "", plain)
+    lines = [line.strip(" \t·|<>") for line in plain.splitlines()]
+    summary = "\n".join(line for line in lines if line and not re.fullmatch(
+        r"(?:来源|原文|链接|详情|阅读原文|查看原文|参考链接|原文链接)?[：:、.\-• （）()]*", line
+    )) or "简报已生成"
+    footer = f"\n\n查看完整报告：{url}"
+    available = limit - len(footer)
+    if available <= 1:
+        return "请在工作台查看完整报告"[:max(0, limit)]
+    if len(summary) > available:
+        summary = split_wechat_text(summary, available - 1)[0].rstrip() + "…"
+    return summary + footer

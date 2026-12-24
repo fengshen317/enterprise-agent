@@ -184,3 +184,16 @@ it('按链接从服务端读取所选任务，支持首页以外的历史任务'
   expect(wrapper.text()).not.toContain('历史任务')
   wrapper.unmount()
 })
+
+it('区分生成失败、微信跳过和 QQ 失败通知', async () => {
+  vi.mocked(api.listSchedules).mockResolvedValue([{
+    ...schedule, last_run_id: 'run', generation_status: 'failed', generation_error: 'HTTP_402',
+    deliveries: { ilink: 'outside_window', qq: 'sent' },
+  }])
+  const wrapper = await setup()
+  const result = wrapper.get('.schedules__outcome').text()
+  expect(result).toContain('生成失败 · 模型计费受限')
+  expect(result).toContain('微信 超过 24 小时未互动')
+  expect(result).toContain('QQ 失败通知已发送')
+  wrapper.unmount()
+})

@@ -15,6 +15,8 @@ const error = ref('')
 let revision = 0
 async function load(): Promise<void> {
   const token = ++revision
+  // 登录恢复和退出都会触发路由监听，此时尚无可用于请求头的空间。
+  if (!auth.session || !auth.activeWorkspace) return
   try {
     const [projectRows, pinnedRows, recentRows, projectRowsPage] = await Promise.all([
       listProjects(), searchConversations({ pinned: true, limit: 5 }),
@@ -28,8 +30,8 @@ async function load(): Promise<void> {
   } catch (reason) { if (token === revision) error.value = reason instanceof Error ? reason.message : '读取失败' }
 }
 function toggle(id: string): void { expanded.value = expanded.value === id ? '' : id; void load() }
-watch([() => auth.session?.user.id, () => auth.selectedWorkspaceId], () => {
-  revision++; projects.value = []; pinned.value = []; recent.value = []; children.value = []; expanded.value = ''
+watch([() => auth.session?.user.id, () => auth.activeWorkspace?.id], () => {
+  revision++; projects.value = []; pinned.value = []; recent.value = []; children.value = []; expanded.value = ''; error.value = ''
   void load()
 }, { immediate: true })
 watch(() => route.fullPath, () => { void load() })

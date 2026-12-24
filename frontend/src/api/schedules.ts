@@ -26,6 +26,10 @@ export interface Schedule {
   last_run_at: string | null
   last_run_id: string | null
   last_status: string | null
+  generation_status?: string | null
+  generation_error?: string | null
+  generation_model?: string | null
+  deliveries?: Record<string, string>
   last_error_code: string | null
   created_at: string
   updated_at: string

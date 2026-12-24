@@ -20,7 +20,7 @@ from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.core.secret_files import cipher_for
 from app.models.config import IntegrationConfig
-from app.models.conversation import Run
+from app.models.conversation import Conversation, Run
 from app.models.knowledge import KnowledgeBase
 from app.schemas.model_profiles import (
     ENTERPRISE_SELECTION_PREFIX,
@@ -920,6 +920,35 @@ class ConfigService:
         unused_key = "llm_api_key" if settings.llm_provider == "deepseek" else "deepseek_api_key"
         payload[unused_key] = ""
         return ENCRYPTED_PREFIX + (await self._cipher(create=True)).encrypt(json.dumps(payload).encode()).decode()
+
+    async def schedule_fallback(self, run_id: UUID, primary: Settings) -> Settings | None:
+        """仅允许共享默认模型切到已开放的企业对话模型，保留本轮实际连接。"""
+        async with self._factory() as session:
+            owner = await session.scalar(
+                select(Conversation.created_by_user_id).join(Run, Run.conversation_id == Conversation.id)
+                .where(Run.id == run_id)
+            )
+            if not owner or await session.get(IntegrationConfig, PERSONAL_ACTIVE_PREFIX + owner.hex) is not None:
+                return None
+            shared = await self._shared_settings(session, self._settings)
+        keys = ("deepseek_model", "deepseek_api_key") if primary.llm_provider == "deepseek" else (
+            "llm_model", "llm_base_url", "llm_api_key",
+        )
+        if primary.llm_provider != shared.llm_provider or any(getattr(primary, k) != getattr(shared, k) for k in keys):
+            return None
+        for option in await self.list_open_enterprise_models():
+            if option.model_id == primary.active_llm_model or "embed" in option.model_id.lower():
+                continue
+            spare = await self.settings_for_enterprise_profile(option.id, base=primary)
+            sealed = await self.seal_model_connection(spare)
+            async with self._factory.begin() as session:
+                run = await session.get(Run, run_id)
+                if run is None or run.status != "running":
+                    return None
+                run.model = spare.active_llm_model
+                run.model_connection = sealed
+            return spare
+        return None
 
     async def settings_for_run(self, run_id: UUID, *, base: Settings | None = None) -> Settings:
         """读取内部加密快照，兼容升级前没有快照的运行。"""

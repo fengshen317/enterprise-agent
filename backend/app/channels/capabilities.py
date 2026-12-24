@@ -184,7 +184,7 @@ def reminder_due(
     Returns:
         本次入站时间，表示应该提醒；不该提醒时为 None。
     """
-    if not caps.has_reply_window or settings.channel_window_reminder_hours <= 0:
+    if caps.channel_type != "ilink" or settings.channel_window_reminder_hours <= 0:
         return None
     if peer is None or peer.last_inbound_at is None:
         return None
@@ -194,9 +194,6 @@ def reminder_due(
     inbound = peer.last_inbound_at if peer.last_inbound_at.tzinfo else peer.last_inbound_at.replace(tzinfo=UTC)
     remaining = inbound + timedelta(hours=hours) - now
     threshold = float(settings.channel_window_reminder_hours)
-    # 短窗口不能用比窗口还长的提前量，否则一收到消息就会提醒。
-    if caps.channel_type != "ilink":
-        threshold = min(threshold, hours / 2)
     if remaining <= timedelta(0) or remaining > timedelta(hours=threshold):
         return None
     if peer.reminder_for_inbound_at == inbound:
@@ -239,8 +236,7 @@ def welcome_text(channel_type: str) -> str:
         )
     if channel_type == "qq":
         return (
-            shared + "\n被动回复只在你发出一条消息后的 60 分钟内有效，每条消息最多回复 4 次，"
-            "所以处理过程只用「正在输入」。"
+            shared + "\n每条消息最多被动回复 4 次。"
             "定时结果走主动消息：需要先加机器人为好友，且没有在 QQ 里关闭「允许主动发送」。"
         )
     return shared
@@ -256,7 +252,7 @@ def reminder_text(channel_type: str) -> str:
         提醒正文。
     """
     if channel_type == "qq":
-        return "60 分钟被动回复窗口快结束了。再发一条消息可以继续在这里收被动回复；定时结果仍尝试走主动消息。"
+        return ""
     return "回复任意内容可继续接收推送"
 
 

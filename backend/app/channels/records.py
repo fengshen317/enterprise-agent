@@ -69,6 +69,7 @@ class RunDelivery:
     schedule_name: str = ""
     push_to_wechat: bool = False
     push_channels: tuple[str, ...] = ()
+    rss_digest: bool = False
 
 
 @dataclass

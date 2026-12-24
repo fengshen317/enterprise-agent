@@ -207,11 +207,11 @@ def test_window_policy_follows_each_platform() -> None:
     assert qq.window_reply_budget == 4
     assert qq.text_progress is False
     assert delivery_skip_reason(qq, None, now, settings) is None
-    assert "60 分钟" in welcome_text("qq")
+    assert "60 分钟" not in welcome_text("qq")
     assert "4 次" in welcome_text("qq")
     assert reminder_due(capability_for("feishu"), fresh, now, settings) is None
     almost = PeerLink(uuid4(), uuid4(), "peer", None, "msg", now - timedelta(minutes=40))
-    assert reminder_due(qq, almost, now, settings) == almost.last_inbound_at
+    assert reminder_due(qq, almost, now, settings) is None
     assert reminder_due(qq, fresh, now, settings) is None
 
 

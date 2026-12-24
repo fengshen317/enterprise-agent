@@ -573,6 +573,11 @@ class ChatRuntime:
                 if rss_arguments is not None and not settings.tools_enabled:
                     raise ApplicationError("RSS_TOOL_UNAVAILABLE", "工具调用已关闭，无法读取 RSS 订阅", 422)
             choice = assembly.snapshot.get("selection")
+
+            async def fallback() -> Settings | None:
+                """按需解析，避免正常运行额外读取企业凭据。"""
+                return await self.config_service.schedule_fallback(run_id, settings)
+
             if isinstance(provider, DeepSeekProvider) and settings.tools_enabled:
                 executor = ChatAgentExecutor(
                     self.database.session_factory,
@@ -604,9 +609,11 @@ class ChatRuntime:
                     content = clarification.question
                     return
                 prefetched = await fetch_scheduled_rss(executor, rss_arguments) if rss_arguments is not None else None
-                provider = DeepSeekProvider(settings, executor, prefetched_tool=prefetched)
+                provider = DeepSeekProvider(
+                    settings, executor, prefetched_tool=prefetched, fallback=fallback if scheduled else None,
+                )
             elif isinstance(provider, DeepSeekProvider):
-                provider = DeepSeekProvider(settings, assembly=assembly)
+                provider = DeepSeekProvider(settings, assembly=assembly, fallback=fallback if scheduled else None)
             # 构建长对话上下文可能调用模型生成摘要，因此要等能力装配成功。
             if rss_arguments is not None:
                 # 简报只需要本轮订阅数据，历史新闻和其他微信问答会干扰当前日期及事实。

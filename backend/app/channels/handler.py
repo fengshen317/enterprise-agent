@@ -13,6 +13,8 @@ from time import monotonic
 from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import UUID
 
+import httpx
+
 from app.channels.capabilities import (
     ChannelCapabilities,
     bind_instructions,
@@ -24,12 +26,12 @@ from app.channels.capabilities import (
     welcome_text,
 )
 from app.channels.commands import chunk_text, parse_inbound
-from app.channels.ilink import ILinkMessage
+from app.channels.ilink import ILinkError, ILinkMessage
 from app.channels.inbound import InboundEvent
 from app.channels.records import AccountRecord, AppRecord, ApprovalTicket, WorkspaceGate
 from app.channels.repository import ChannelStore
 from app.channels.send_error import ChannelSendError
-from app.channels.wechat_text import markdown_to_plain, reply_preview, split_wechat_text
+from app.channels.wechat_text import markdown_to_plain, mobile_digest, reply_preview, split_wechat_text
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.schemas.auth import ResourceScope
@@ -40,6 +42,8 @@ if TYPE_CHECKING:
     from app.services.system_logs import SystemLogRecorder
 
 logger = logging.getLogger(__name__)
+_MOBILE_RETRY_DELAYS = (0.5, 1.0)
+_MAX_DIRECT_PARTS = 3
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
 _WEB_ONLY_RISKS = frozenset({"delete", "external"})
 PARTIAL_WAIT_SECONDS = 30
@@ -604,15 +608,31 @@ class InboundHandler:
         """
         started = monotonic()
         diagnostic_workspace = workspace_id or account.workspace_id
-        if account.channel_type == "ilink":
-            chunks = split_wechat_text(text, self.settings.ilink_message_chunk_characters)
+        if account.channel_type in {"ilink", "qq"}:
+            chunks = split_wechat_text(text, self.mobile_limit(account))
         else:
             chunks = chunk_text(text, self._caps(account).max_text_chars)
         if not chunks:
             return False
         try:
             for chunk in chunks:
-                await self.ilink.send_text(account, to_user_id, context_token, chunk)
+                # 只重试当前片段。读超时可能已经送达，避免重复通知。
+                for attempt in range(len(_MOBILE_RETRY_DELAYS) + 1):
+                    try:
+                        await self.ilink.send_text(account, to_user_id, context_token, chunk)
+                        break
+                    except (ChannelSendError, ILinkError) as exc:
+                        cause = exc.__cause__
+                        transient = isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout)) or (
+                            isinstance(cause, httpx.HTTPStatusError)
+                            and (cause.response.status_code == 429 or cause.response.status_code >= 500)
+                        )
+                        if isinstance(exc, ChannelSendError):
+                            transient = exc.retryable and not isinstance(cause, (httpx.ReadError, httpx.ReadTimeout))
+                        if (attempt == len(_MOBILE_RETRY_DELAYS) or not transient
+                                or account.channel_type not in {"ilink", "qq"}):
+                            raise
+                        await asyncio.sleep(_MOBILE_RETRY_DELAYS[attempt])
         except ChannelSendError as exc:
             logger.warning(
                 "channel_send_rejected",
@@ -914,7 +934,7 @@ class InboundHandler:
             conversation_id: 网页上打开完整回答的对话。
             workspace_id: 接到该消息时的空间，防止切换空间后诊断串到另一空间。
         """
-        page_url = self._page_url(conversation_id, workspace_id)
+        page_url = self.page_url(conversation_id, workspace_id)
         stop_progress = asyncio.Event()
         progress = None if account.channel_type == "ilink" else asyncio.create_task(
             self._progress(account, to_user_id, context_token, run_id, stop_progress, page_url)
@@ -934,7 +954,7 @@ class InboundHandler:
             if progress:
                 await asyncio.gather(progress, return_exceptions=True)
             answer = _final_text(snapshot)
-            if account.channel_type == "ilink":
+            if account.channel_type in {"ilink", "qq"}:
                 if snapshot is None or snapshot.run.status in {"pending", "running"}:
                     body = "回答超时，请重试。"
                 else:
@@ -945,6 +965,9 @@ class InboundHandler:
                             r"\A(?:(?:嗯+[，,。！!…]+|(?:嗯+|正在输入)[。！….,，!]*(?=\s|$))\s*)+", "", body
                         ).strip()
                         body = body or "没有生成有效回答，请重试。"
+                        limit = self.mobile_limit(account)
+                        if len(split_wechat_text(body, limit)) > _MAX_DIRECT_PARTS:
+                            body = mobile_digest(body, page_url, limit, plain_text=True)
             else:
                 body = reply_preview(
                     answer,
@@ -1094,9 +1117,15 @@ class InboundHandler:
             指向网页的说明。
         """
         name = ticket.tool_name or "这项操作"
-        return f"{name}属于删除或外发，只能在网页确认：{self._page_url(None)}"
+        return f"{name}属于删除或外发，只能在网页确认：{self.page_url(None)}"
 
-    def _page_url(self, conversation_id: UUID | None, workspace_id: UUID | None = None) -> str:
+    def mobile_limit(self, account: AccountRecord) -> int:
+        """摘要和最终投递共用平台上限，避免把唯一的报告地址截断。"""
+        if account.channel_type == "ilink":
+            return self.settings.ilink_message_chunk_characters
+        return self._caps(account).max_text_chars
+
+    def page_url(self, conversation_id: UUID | None, workspace_id: UUID | None = None) -> str:
         """拼网页地址。没有对话时回到问答首页。
 
         Args:

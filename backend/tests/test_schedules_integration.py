@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
 from unittest.mock import AsyncMock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -21,12 +21,15 @@ from pydantic import SecretStr
 from sqlalchemy import delete, update
 
 from app.agents.provider import ChatHistory, DeepSeekProvider
+from app.channels.send_error import ChannelSendError
 from app.connectors.base import ConnectorError
 from app.connectors.rss import FeedEntry, FeedRead
 from app.core.config import Settings
 from app.main import create_app
+from app.models.channel import ChannelAccount, ChannelPeer
 from app.models.connector import Connector
 from app.models.schedule import ScheduledTask
+from app.schemas.model_profiles import EnterpriseModelOption
 from tests.auth_helpers import add_identity, cleanup_identities
 
 pytestmark = pytest.mark.integration
@@ -275,12 +278,13 @@ async def test_rss_schedule_without_tool_receipt_fails(schedules: tuple[FastAPI,
     assert not any(row["tool_name"] == "rss__recent" for row in calls)
 
 
-@pytest.mark.parametrize(("failures", "compatible", "empty"), [
-    (0, True, False), (0, True, True), (1, False, False), (2, True, False),
+@pytest.mark.parametrize(("failures", "compatible", "empty", "failover"), [
+    (0, True, False, False), (0, True, True, False), (1, False, False, False), (2, True, False, False),
+    (0, True, False, True),
 ])
 async def test_rss_schedule_prefetches_current_results(
     schedules: tuple[FastAPI, AsyncClient], monkeypatch: pytest.MonkeyPatch,
-    failures: int, compatible: bool, empty: bool,
+    failures: int, compatible: bool, empty: bool, failover: bool,
 ) -> None:
     """定时简报在首个模型请求前有本轮审计，网络失败重试且不把旧消息交给模型。"""
     app, client = schedules
@@ -291,6 +295,8 @@ async def test_rss_schedule_prefetches_current_results(
     )
     feed_read = FeedRead([] if empty else [entry])
     reply = "今日暂无更新。" if empty else entry.title
+    if failover:
+        reply = f"**今日发布** [来源]({entry.url})"
     fetch = AsyncMock(return_value=feed_read)
     monkeypatch.setattr("app.connectors.rss.fetch_feed", fetch)
     runtime = app.state.chat_runtime
@@ -300,6 +306,8 @@ async def test_rss_schedule_prefetches_current_results(
         """首个模型请求直接收到实际工具数据，即使模型本身不发工具调用。"""
         body = json.loads(request.content)
         model_requests.append(body)
+        if failover and len(model_requests) == 1:
+            return Response(402, json={"error": {"message": "quota"}})
         messages = body["messages"]
         tool_message = next(item for item in messages if item["role"] == "tool")
         receipt = json.loads(tool_message["content"])
@@ -350,8 +358,36 @@ async def test_rss_schedule_prefetches_current_results(
         runtime.provider = DeepSeekProvider(runtime.settings)
         prompt = ("生成今天的中文 RSS 每日简报。每次先实际调用 rss__recent 查询当前已配置订阅源过去 24 小时的更新，"
                   "hours=24，limit=20。仅根据本次工具结果挑选最多 5 条。")
-        created = await client.post("/api/schedules", json=schedule_body(conversation_id, prompt=prompt))
+        body = schedule_body(conversation_id, prompt=prompt)
+        if failover:
+            body.update(push_channels=["ilink", "qq"], push_to_wechat=True)
+            option = EnterpriseModelOption(id=uuid4(), name="备用", model_id="backup-chat")
+            spare = runtime.settings.model_copy(update={"llm_model": option.model_id})
+            models = AsyncMock(return_value=[option])
+            monkeypatch.setattr(runtime.config_service, "list_open_enterprise_models", models)
+            resolve = AsyncMock(return_value=spare)
+            monkeypatch.setattr(runtime.config_service, "settings_for_enterprise_profile", resolve)
+            channels = app.state.channel_runtime
+            monkeypatch.setattr(channels, "_enabled", lambda: True)
+            send = AsyncMock(side_effect=[ChannelSendError("rate_limited", retryable=True), None])
+            monkeypatch.setattr(channels.handler.ilink, "send_text", send)
+        created = await client.post("/api/schedules", json=body)
         assert created.status_code == 201, created.text
+        if failover:
+            async with app.state.database.session_factory.begin() as session:
+                task = await session.get(ScheduledTask, UUID(created.json()["id"]))
+                assert task
+                for channel in ("ilink", "qq"):
+                    account = ChannelAccount(
+                        user_id=task.owner_user_id, workspace_id=task.workspace_id,
+                        channel_type=channel, ilink_user_id=uuid4().hex,
+                    )
+                    session.add(account)
+                    await session.flush()
+                    session.add(ChannelPeer(
+                        account_id=account.id, workspace_id=task.workspace_id, peer_id=account.ilink_user_id,
+                        context_token="local", last_inbound_at=datetime.now(UTC) - timedelta(hours=30),
+                    ))
         started = await client.post(f"/api/schedules/{created.json()['id']}/run")
         assert started.status_code == 202, started.text
         run_id = started.json()["run"]["id"]
@@ -368,8 +404,22 @@ async def test_rss_schedule_prefetches_current_results(
         else:
             assert snapshot["run"]["status"] == "completed", snapshot
             assert snapshot["message"]["content"] == reply
-            assert len(model_requests) == 1
+            assert len(model_requests) == (2 if failover else 1)
             assert sum(row["status"] == "completed" for row in rss_calls) == 1
+            if failover:
+                assert model_requests[-1]["model"] == "backup-chat"
+                for _ in range(50):
+                    view = (await client.get(f"/api/schedules/{created.json()['id']}")).json()
+                    if view["deliveries"].get("qq"):
+                        break
+                    await asyncio.sleep(0.1)
+                assert view["generation_status"] == "completed" and view["generation_model"] == "backup-chat"
+                assert view["deliveries"] == {"ilink": "outside_window", "qq": "sent"}, view
+                assert send.await_count == 2
+                text = send.await_args.args[-1]
+                assert "今日发布" in text and entry.url not in text and text.count("/chat/") == 1
+                await channels.on_run_finished(UUID(run_id))
+                assert send.await_count == 2
     finally:
         async with app.state.database.session_factory.begin() as session:
             await session.execute(delete(Connector).where(Connector.key == "rss"))

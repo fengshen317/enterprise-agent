@@ -42,6 +42,28 @@ const pushChoices = [
   { id: 'qq', label: 'QQ' },
 ]
 
+function generationLabel(item: Schedule): string {
+  if (item.generation_error === 'HTTP_402') return '生成失败 · 模型计费受限'
+  const states: Record<string, string> = {
+    pending: '等待生成', running: '生成中', completed: '已生成', failed: '生成失败', cancelled: '已取消',
+  }
+  return states[item.generation_status ?? ''] ?? '暂无生成记录'
+}
+
+function deliveryLabels(item: Schedule): string[] {
+  const states: Record<string, string> = {
+    sent: item.generation_status === 'failed' ? '失败通知已发送' : '已发送',
+    outside_window: '超过 24 小时未互动', no_inbound: '暂无会话', rate_limited: '发送受限',
+    failed: '发送失败', skipped: '已跳过', send_failed: '发送失败',
+  }
+  return pushChoices.flatMap(({ id, label }) => {
+    const result = item.deliveries?.[id]
+    if (!result && !item.push_channels?.includes(id) && !(id === 'ilink' && item.push_to_wechat)) return []
+    const status = result ? (states[result] ?? '未发送 · ' + result) : '暂无投递记录'
+    return [label + ' ' + status]
+  })
+}
+
 function channelSummary(item: Schedule): string {
   const names = pushChoices.filter(choice => item.push_channels?.includes(choice.id)).map(choice => choice.label)
   if (!names.length && item.push_to_wechat) return '微信'
@@ -92,6 +114,29 @@ function handleError(value: unknown): void {
   error.value = value instanceof Error ? value.message : '操作失败，请重试'
 }
 
+let resultTimer: ReturnType<typeof setTimeout> | undefined
+
+function watchResults(rows: Schedule[], attempts = 30): void {
+  clearTimeout(resultTimer)
+  const pending = rows.some(item => item.generation_status === 'running' || item.generation_status === 'pending'
+    || (item.last_run_id && item.last_run_at && Date.now() - Date.parse(item.last_run_at) < 120000
+      && item.push_channels?.some(id => !item.deliveries?.[id])))
+  if (!attempts || !pending) return
+  const token = revision
+  resultTimer = setTimeout(async () => {
+    if (!alive || token !== revision) return
+    try {
+      const fresh = selectedSchedule.value
+        ? [await getSchedule(selectedSchedule.value)]
+        : await listSchedules(page.value * pageSize, pageSize)
+      if (alive && token === revision) {
+        items.value = fresh
+        watchResults(fresh, attempts - 1)
+      }
+    } catch { /* 短暂断网时保留已显示的结果，允许手动刷新。 */ }
+  }, 3000)
+}
+
 async function load(targetPage = page.value): Promise<void> {
   const token = ++revision
   loading.value = true; error.value = ''
@@ -106,6 +151,7 @@ async function load(targetPage = page.value): Promise<void> {
       return
     }
     items.value = schedules.slice(0, pageSize)
+    watchResults(items.value)
     hasNextPage.value = schedules.length > pageSize
     page.value = targetPage
     conversations.value = list
@@ -226,7 +272,7 @@ watch(selectedSchedule, () => {
   cancelEdit()
   void load()
 }, { immediate: true })
-onBeforeUnmount(() => { alive = false; revision++ })
+onBeforeUnmount(() => { alive = false; revision++; clearTimeout(resultTimer) })
 </script>
 
 <template>
@@ -466,6 +512,16 @@ onBeforeUnmount(() => { alive = false; revision++ })
               >
                 {{ excerpt(item.prompt) }}
               </p>
+              <div
+                v-if="item.last_run_id"
+                class="schedules__outcome"
+              >
+                <strong>{{ generationLabel(item) }}</strong>
+                <span
+                  v-for="label in deliveryLabels(item)"
+                  :key="label"
+                >{{ label }}</span>
+              </div>
             </div>
             <dl class="schedules__timing">
               <div>
@@ -556,6 +612,10 @@ onBeforeUnmount(() => { alive = false; revision++ })
                 </dd>
               </div>
               <div><dt>日期筛选</dt><dd>{{ scheduleCalendars[item.calendar_mode] }}</dd></div>
+              <div v-if="item.generation_model">
+                <dt>最近运行模型</dt>
+                <dd>{{ item.generation_model }} {{ item.generation_error }}</dd>
+              </div>
               <div><dt>结果推送</dt><dd>{{ channelSummary(item) }}</dd></div>
             </dl>
             <h4>任务指令</h4>
@@ -719,6 +779,16 @@ onBeforeUnmount(() => { alive = false; revision++ })
     gap: 6px 10px;
 
     h3 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+  }
+
+  &__outcome {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    margin-top: 8px;
+    font-size: 12px;
+    line-height: 1.6;
+    span { color: $muted; }
   }
 
   &__excerpt {

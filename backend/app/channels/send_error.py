@@ -11,7 +11,7 @@ class ChannelSendError(Exception):
 
         Args:
             reason: 写入 channel_messages.skip_reason 的短码。
-            retryable: 是否属于短暂故障。当前发送路径只发一次，这个标记供调用方决定文案。
+            retryable: 是否属于短暂故障。仅允许对当前片段有限重试。
         """
         super().__init__(reason)
         self.reason = reason

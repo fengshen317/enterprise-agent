@@ -15,15 +15,15 @@
 |标记|微信 iLink|飞书|钉钉|QQ|
 |---|---|---|---|---|
 |回复窗口|有，`EA_CHANNEL_REPLY_WINDOW_HOURS`（默认 24 小时），并且需要 `context_token`|无|无|被动回复 60 分钟、每条用户消息 4 次|
-|窗口提醒|剩余不足 `EA_CHANNEL_WINDOW_REMINDER_HOURS`（默认 2 小时）提醒一次|不提醒|不提醒|只在窗口后半段提醒，文案写明 60 分钟|
+|窗口提醒|剩余不足 `EA_CHANNEL_WINDOW_REMINDER_HOURS`（默认 2 小时）提醒一次|不提醒|不提醒|不提醒，定时任务使用主动消息|
 |没有最近单聊时主动推送|不可以|可以，用户须在应用可用范围内|不可以，否则 `robot.oto.notExist`|可以走主动消息，但要是好友且用户未关闭主动消息|
 |输入状态|不发送|无，进度仍按原节奏发短文本|无，进度发短文本|有。进度不再另发文本，避免占满 4 次被动额度|
 |审批按钮|无，回复短码|互动卡片按钮，回调还原成「同意/拒绝 短码」|无，回复短码|内嵌键盘，按钮会替用户发出同样的短码|
 |Markdown|收成纯文本|能力上支持，超长回答仍先截成纯文本预览|文本模板|文本；按钮消息用 Markdown|
 
-微信 iLink 只投递最终纯文本，长回答按渠道长度分条，不发送输入状态、工具进度或实时链接。会话忙时追问在当前进程按顺序等待，服务重启不保留未创建运行的排队消息。审批、错误和超时仍会提示。
+微信和 QQ 直接问答只投递最终纯文本，长回答按换行、句末分条。超过三条则改发一条摘要和网页会话链接。微信不发送输入状态、工具进度或实时链接。会话忙时追问在当前进程按顺序等待，服务重启不保留未创建运行的排队消息。审批、错误和超时仍会提示。
 
-其他渠道的长回答在 `EA_CHANNEL_REPLY_PREVIEW_CHARACTERS`（默认 500）处截断，并附上 `EA_PUBLIC_APP_BASE_URL` 下的网页对话链接。进度仍使用 `EA_CHANNEL_PROGRESS_AFTER_SECONDS` / `EA_CHANNEL_PROGRESS_INTERVAL_SECONDS`。同一用户的发送会按平台限频拉开间隔。
+飞书、钉钉的长回答在 `EA_CHANNEL_REPLY_PREVIEW_CHARACTERS`（默认 500）处截断，并附上 `EA_PUBLIC_APP_BASE_URL` 下的网页对话链接。进度仍使用 `EA_CHANNEL_PROGRESS_AFTER_SECONDS` / `EA_CHANNEL_PROGRESS_INTERVAL_SECONDS`。同一用户的发送会按平台限频拉开间隔。
 
 删除和外发只能在网页确认。写操作可以在单聊里回复 `同意`、`1`、`拒绝`、`2`，多项时必须带确认码。决定仍进入原来的 `ApprovalService`。
 

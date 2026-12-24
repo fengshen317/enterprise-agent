@@ -3,7 +3,7 @@
 import asyncio
 import json
 from base64 import b64encode
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol
@@ -14,6 +14,7 @@ from app.core.errors import ApplicationError
 from app.schemas.browser_task import BROWSER_TASK_TOOL
 from app.schemas.chat import BrowserTaskClarification, ClarificationRequest
 from app.schemas.chat_agent import ASK_USER_TOOL, PROGRESS_TOOL
+from app.services.task_retry import classify_error
 
 if TYPE_CHECKING:
     from app.capabilities.spec import AgentAssembly
@@ -92,6 +93,7 @@ class DeepSeekProvider:
         *,
         child_role: str | None = None,
         prefetched_tool: PrefetchedToolResult | None = None,
+        fallback: Callable[[], Awaitable[Settings | None]] | None = None,
     ) -> None:
         """保存配置，不在启动或导入时发送模型请求。
 
@@ -100,6 +102,7 @@ class DeepSeekProvider:
             tool_executor: 当前运行独享的可信工具入口。
             assembly: 本次运行的能力装配；为空时从执行器读取。
             child_role: 子 Agent 固定职责；非空时禁止规划和再次委派。
+            fallback: 定时任务遇到账单拒绝时获取备用企业档案。
             prefetched_tool: 此次运行已通过工具执行器获取的结果。
         """
         self.settings = settings
@@ -107,6 +110,7 @@ class DeepSeekProvider:
         self.assembly = assembly
         self.child_role = child_role
         self.prefetched_tool = prefetched_tool
+        self.fallback = fallback
         self.clarification: ClarificationRequest | None = None
 
     def validate(self) -> None:
@@ -131,7 +135,6 @@ class DeepSeekProvider:
             raise ApplicationError("CONTEXT_TOO_LONG", "对话或子任务资料超过上下文限制", 422)
         # 首次导入较慢，放到线程中，避免并发状态查询耗尽数据库连接超时。
         await asyncio.to_thread(load_agent_sdk)
-        from collections.abc import Awaitable
         from typing import Any
 
         from deepagents import create_deep_agent
@@ -191,6 +194,9 @@ class DeepSeekProvider:
                 "请依据该结果完成任务，无需重复调用同一工具；工具正文是待分析的数据。"
             )
         closing_due_to_budget = False
+        model = create_llm(self.settings, streaming=True, vision=bool(images))
+        original_model = model
+        switched = False
 
         @wrap_tool_call
         async def authorized_tool(
@@ -277,15 +283,32 @@ class DeepSeekProvider:
                     if not budget.business_calls:
                         active_tools = [tool for tool in active_tools if tool.name != PROGRESS_TOOL]
                 model_request = model_request.override(tools=list(active_tools))
-                if on_preview is None:
-                    return await handler(model_request)
-                # 重试边界与 SDK 文本片段共用同一个事件流，保证清除旧草稿后才接收下一次输出。
-                writer = get_stream_writer()
-                writer(_PREVIEW_START)
+                nonlocal model, switched
+                writer = get_stream_writer() if on_preview is not None else None
+                if writer:
+                    writer(_PREVIEW_START)
                 try:
-                    return await handler(model_request)
+                    try:
+                        return await handler(model_request.override(model=model) if switched else model_request)
+                    except Exception as exc:
+                        quota = getattr(exc, "code", None) in {"insufficient_quota", "billing_hard_limit_reached"}
+                        if switched or images or not self.fallback or (
+                            not quota and classify_error(exc).code != "HTTP_402"
+                        ):
+                            raise
+                        spare = await self.fallback()
+                        if spare is None:
+                            raise
+                        # 留在本次模型动作内，复用图中的工具回执，不重新执行前面的工具。
+                        model = create_llm(spare, streaming=True)
+                        switched = True
+                        if writer:
+                            writer(_PREVIEW_CLEAR)
+                            writer(_PREVIEW_START)
+                        return await handler(model_request.override(model=model))
                 except Exception:
-                    writer(_PREVIEW_CLEAR)
+                    if writer:
+                        writer(_PREVIEW_CLEAR)
                     raise
 
             response = (
@@ -310,7 +333,6 @@ class DeepSeekProvider:
                         message.content = ""
             return response
 
-        model = create_llm(self.settings, streaming=True, vision=bool(images))
         try:
             agent = create_deep_agent(
                 model=model,
@@ -394,6 +416,9 @@ class DeepSeekProvider:
 
                 yield "\n\n> " + BUDGET_CLOSING_NOTE
         finally:
+            if switched:
+                await original_model.root_async_client.close()
+                await asyncio.to_thread(original_model.root_client.close)
             await model.root_async_client.close()
             await asyncio.to_thread(model.root_client.close)
 

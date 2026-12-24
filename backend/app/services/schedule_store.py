@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.errors import ApplicationError
 from app.models.agent import AgentProfile, WorkspaceToolPolicy
 from app.models.approval import Approval, ApprovalEvent
+from app.models.channel import ChannelAccount, ChannelMessage
 from app.models.conversation import Conversation, Run
 from app.models.schedule import ScheduledTask
 from app.schemas.auth import ResourceScope
@@ -331,7 +333,31 @@ class ScheduleStore:
                 )
             ).all():
                 titles[conversation_id] = title
-            return [self._view(row, titles.get(row.conversation_id, "")) for row in rows]
+            views = [self._view(row, titles.get(row.conversation_id, "")) for row in rows]
+            await self._results(session, scope, views)
+            return views
+
+    @staticmethod
+    async def _results(session: AsyncSession, scope: ResourceScope, views: Sequence[ScheduleView]) -> None:
+        """按本页最近运行批量读取终态，不把渠道接受失败通知算作生成成功。"""
+        indexed = {view.last_run_id: view for view in views if view.last_run_id}
+        if not indexed:
+            return
+        for rid, status, error, model in await session.execute(
+            select(Run.id, Run.status, Run.error_code, Run.model).where(Run.id.in_(indexed.keys()))
+        ):
+            view = indexed[rid]
+            view.generation_status, view.generation_error, view.generation_model = status, error, model
+        for run_id, channel, result, reason in await session.execute(
+            select(ChannelMessage.run_id, ChannelAccount.channel_type,
+                   ChannelMessage.status, ChannelMessage.skip_reason)
+            .join(ChannelAccount, ChannelAccount.id == ChannelMessage.account_id)
+            .where(ChannelMessage.run_id.in_(indexed.keys()), ChannelMessage.direction == "outbound",
+                   ChannelAccount.user_id == scope.user_id)
+            .order_by(ChannelMessage.created_at, ChannelMessage.id)
+        ):
+            if run_id:
+                indexed[run_id].deliveries[channel] = reason or result
 
     async def get(self, scope: ResourceScope, schedule_id: UUID) -> ScheduleView:
         """读取本人当前空间的一条定时任务。
@@ -350,7 +376,9 @@ class ScheduleStore:
             await require_membership(session, scope)
             row = await self._owned_task(session, scope, schedule_id)
             title = await session.scalar(select(Conversation.title).where(Conversation.id == row.conversation_id))
-            return self._view(row, title or "")
+            view = self._view(row, title or "")
+            await self._results(session, scope, [view])
+            return view
 
     @staticmethod
     async def _owned_task(

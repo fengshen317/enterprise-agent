@@ -93,6 +93,10 @@ class ScheduleView(BaseModel):
     last_run_at: datetime | None
     last_run_id: UUID | None
     last_status: str | None
+    generation_status: str | None = None
+    generation_error: str | None = None
+    generation_model: str | None = None
+    deliveries: dict[str, str] = Field(default_factory=dict)
     last_error_code: str | None
     created_at: datetime
     updated_at: datetime
