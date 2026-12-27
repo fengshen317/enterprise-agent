@@ -30,3 +30,4 @@ class ContextState:
     browser_workflow_active: bool = False
     work_started_at: datetime | None = None
     work_report_ready: bool = False
+    regenerating: bool = False

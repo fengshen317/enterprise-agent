@@ -19,8 +19,8 @@ from app.agents.provider import ChatHistory
 from app.core.config import Settings
 from app.core.errors import ApplicationError
 from app.main import create_app
-from app.models.conversation import Conversation
-from app.schemas.chat import RunCreate
+from app.models.conversation import Conversation, Run
+from app.schemas.chat import ClarificationRequest, RunCreate
 from app.services.chat_runtime import ChatRuntime
 from tests.auth_helpers import add_identity, cleanup_identities, copied_headers
 
@@ -177,6 +177,106 @@ async def settled(client: AsyncClient, run_id: str) -> dict:
             if body["run"]["status"] not in ("pending", "running"):
                 return dict(body)
             await asyncio.sleep(0.01)
+
+
+async def test_regenerate_preserves_history_and_scope(chat: tuple[FastAPI, AsyncClient, ControlledProvider]) -> None:
+    """重新生成只依赖原轮次，不能伪造来源、消费后续上下文或重复提交。"""
+    _, client, provider = chat
+    conversation = await new_conversation(client)
+    question = "如何安排周末巡检"
+    source = (await submit(client, conversation, question))["run"]["id"]
+    original = await settled(client, source)
+    later = await submit(client, conversation, "后续的无关信息", "later")
+    await settled(client, later["run"]["id"])
+    body = {"idempotency_key": "again", "content": question, "regenerate_from": source}
+    path = f"/api/conversations/{conversation}/runs"
+    other = await new_conversation(client)
+    assert (await client.post(f"/api/conversations/{other}/runs", json=body)).status_code == 404
+    assert (await client.post(path, json={**body, "content": "替换原问题"})).status_code == 409
+    assert (await client.post(path, json={**body, "attachment_ids": [str(uuid4())]})).status_code == 409
+    result = await client.post(path, json=body)
+    assert result.status_code == 202
+    run_id = result.json()["run"]["id"]
+    assert run_id != source
+    final = await settled(client, run_id)
+    assert final["run"]["status"] == "completed"
+    assert final["message"]["regenerated_from"] == source
+    history = provider.histories[-1]
+    assert history[:2] == [("user", question), ("assistant", original["message"]["content"])]
+    assert len(history) == 3 and history[-1][0] == "user"
+    assert "后续的无关信息" not in str(history) and "不调用工具" in history[-1][1]
+    assert "保留" in history[-1][1] and "数值" in history[-1][1]
+    assert not provider.summary_calls
+    assert (await client.post(path, json=body)).json()["run"]["id"] == run_id
+    assert (await client.post(path, json={**body, "regenerate_from": None})).status_code == 409
+    rows = (await client.get(f"/api/conversations/{conversation}/messages")).json()["items"]
+    assert len(rows) == 6 and rows[1]["content"] == original["message"]["content"]
+    assert rows[4]["regenerated_from"] == source
+    assert len(provider.histories) == 3
+
+
+async def test_regenerate_rejects_controlled_answer(chat: tuple[FastAPI, AsyncClient, ControlledProvider]) -> None:
+    """防止旧版客户端直接提交受控回答，绕过重新检索时的权限校验。"""
+    app, client, provider = chat
+    store = app.state.chat_runtime.store
+    conversation = UUID(await new_conversation(client))
+    question = RunCreate(content="核对制度", idempotency_key="controlled")
+    source = (await store.create_run(
+        conversation, question, "test", app.state.test_scope, agent_snapshot={"controlled_answer": True},
+    )).run.id
+    await store.finish(source, "受控回答", "completed")
+    assert not (await store.snapshot(source)).message.can_regenerate
+    body = {"content": question.content, "idempotency_key": "again", "regenerate_from": str(source)}
+    path = f"/api/conversations/{conversation}/runs"
+    assert (await client.post(path, json=body)).status_code == 409
+    assert (await client.post(path, json={**body, "knowledge_base_id": str(uuid4())})).status_code == 422
+    assert not provider.histories
+
+
+async def test_regenerate_work_retry(chat: tuple[FastAPI, AsyncClient, ControlledProvider]) -> None:
+    """同一问题有失败和成功两次执行时，应当只重写选中的成功回答。"""
+    app, client, provider = chat
+    store = app.state.chat_runtime.store
+    scope = app.state.test_scope
+    conversation = UUID(await new_conversation(client))
+    original = RunCreate(content="核对本周报表", idempotency_key="failed")
+    failed = (await store.create_run(conversation, original, "test", scope)).run.id
+    async with store.factory.begin() as session:
+        task = await session.get(Run, failed)
+        assert task
+        task.work_id = failed
+    await store.finish(failed, "旧执行失败", "failed", "MODEL_TIMEOUT", "超时")
+    retry = (await store.retry_work(scope, failed, failed)).run.id
+    await store.finish(retry, "成功读取 72 分钟", "completed")
+    path = f"/api/conversations/{conversation}"
+    items = (await client.get(path + "/messages")).json()["items"]
+    assert [item["sequence"] for item in items] == [1, 2, 3]
+    assert not items[1]["can_regenerate"] and items[2]["can_regenerate"]
+    body = {"content": original.content, "idempotency_key": "again", "regenerate_from": str(retry)}
+    response = await client.post(path + "/runs", json=body)
+    assert response.status_code == 202
+    assert (await settled(client, response.json()["run"]["id"]))["run"]["status"] == "completed"
+    assert provider.histories[-1][1] == ("assistant", "成功读取 72 分钟")
+
+
+async def test_regenerate_keeps_pending_question(chat: tuple[FastAPI, AsyncClient, ControlledProvider]) -> None:
+    """历史重答不得关闭用户还未处理的询问卡，也不能把卡片作为重答来源。"""
+    app, client, _ = chat
+    conversation = await new_conversation(client)
+    source = (await submit(client, conversation, "请整理周报"))["run"]["id"]
+    await settled(client, source)
+    store = app.state.chat_runtime.store
+    pending = await store.create_run(
+        UUID(conversation), RunCreate(content="再看细节", idempotency_key="more"), "test", app.state.test_scope,
+    )
+    await store.finish(pending.run.id, "需要确认", "completed", clarification=ClarificationRequest(question="哪一天？"))
+    path = f"/api/conversations/{conversation}/runs"
+    for run_id, question in ((source, "请整理周报"), (str(pending.run.id), "再看细节")):
+        body = {"idempotency_key": "again", "content": question, "regenerate_from": run_id}
+        assert (await client.post(path, json=body)).status_code == 409
+    snapshot = await store.snapshot(pending.run.id)
+    assert snapshot.clarification.status == "pending"
+    assert not snapshot.message.can_regenerate
 
 
 async def test_conversation_roundtrip_and_sse(chat: tuple[FastAPI, AsyncClient, ControlledProvider]) -> None:

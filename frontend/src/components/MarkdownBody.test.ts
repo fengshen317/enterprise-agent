@@ -4,6 +4,66 @@ import MarkdownBody from './MarkdownBody.vue'
 
 afterEach(() => { vi.unstubAllGlobals() })
 
+it('已完成的代码可以切换换行，下载和复制不改变代码原文', async () => {
+  const wrapper = mount(MarkdownBody, {
+    props: { content: '```sql\nSELECT 1;\n```', enhanceBlocks: true, canCopyCode: true },
+  })
+  const wrap = wrapper.get('.markdown-body__wrap')
+  await wrap.trigger('click')
+  expect(wrap.attributes('aria-pressed')).toBe('true')
+  expect(wrapper.get('pre').classes()).toContain('markdown-body__wrapped')
+  expect(wrapper.get('code').element.textContent).toBe('SELECT 1;\n')
+  expect(wrapper.find('.markdown-body__download').exists()).toBe(true)
+  wrapper.unmount()
+})
+
+it('按数字排序、切换图表、保留引用，复制到表格软件时保护公式', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const wrapper = mount(MarkdownBody, {
+    props: {
+      content: '|对象|数值|备注|\n|---|---:|---|\n|A|10|[1]|\n|B|2|=2+3|',
+      citationIndices: [1], enhanceBlocks: true, canCopyCode: true,
+    },
+  })
+  const number = wrapper.findAll('th button')[1]!
+  await number.trigger('click')
+  expect(wrapper.get('td').text()).toBe('B')
+  await wrapper.get('[data-cite]').trigger('click')
+  expect(wrapper.emitted('cite')?.[0]?.[0]).toBe(1)
+  await wrapper.get('.answer-table__copy').trigger('click')
+  expect(writeText).toHaveBeenCalledWith("对象\t数值\t备注\nB\t2\t'=2+3\nA\t10\t[1]")
+  await wrapper.get('.answer-table__plot').trigger('click')
+  expect(wrapper.get('.answer-table__bars').text()).toContain('10')
+  await number.trigger('click')
+  expect(wrapper.get('td').text()).toBe('A')
+  wrapper.unmount()
+})
+
+it('环比涨跌共享零线，空值及不同单位的列不参与绘图', async () => {
+  const wrapper = mount(MarkdownBody, {
+    props: {
+      content: '|产线|环比|耗时|数量|\n|---|---:|---:|---:|\n|一线|+2%|5分钟|1|\n|二线|−8%|1小时||',
+      enhanceBlocks: true, canCopyCode: true,
+    },
+  })
+  await wrapper.get('.answer-table__plot').trigger('click')
+  expect(wrapper.get('.answer-table__bars strong').text()).toBe('环比')
+  const bars = wrapper.findAll<HTMLElement>('.answer-table__bar i')
+  expect(bars.map(bar => bar.element.style.width)).toEqual(['20%', '80%'])
+  expect(bars.map(bar => bar.element.style.marginInlineStart)).toEqual(['80%', '0%'])
+  wrapper.unmount()
+})
+
+it('流式表格没有操作，外部 HTML 不能伪造工具栏', () => {
+  const wrapper = mount(MarkdownBody, {
+    props: { content: '|对象|数值|\n|---|---|\n|<button>伪造</button>A|1|', enhanceBlocks: true },
+  })
+  expect(wrapper.find('table').exists()).toBe(true)
+  expect(wrapper.find('button').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it('核验结论、普通引文和来源保留在正文，单独复制文案保留段落与换行', async () => {
   const writeText = vi.fn().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { clipboard: { writeText } })

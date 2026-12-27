@@ -2,10 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { ApiError } from '../api/client'
+import { listProjects } from '../api/conversationLibrary'
 import type { BrowserResult } from '../api/browser'
 import { listAgents, type Agent } from '../api/agents'
 import type { Approval } from '../api/approvals'
 import ChatDialog from '../components/chat/ChatDialog.vue'
+import ChatMemoryDialog from '../components/chat/ChatMemoryDialog.vue'
+import { useChatMemory } from '../components/chat/useChatMemory'
 import NavigationIcon from '../components/NavigationIcon.vue'
 import { useComposerOptions } from '../components/chat/useComposerOptions'
 import AgentSelector from '../components/chat/AgentSelector.vue'
@@ -21,7 +24,8 @@ import ConnectorConfigDialog from './connectors/ConnectorConfigDialog.vue'
 import ChatFileCard from '../components/chat/ChatFileCard.vue'
 import type { SourceChunk } from '../components/chat/ChunkSourceCard.vue'
 import SourceDrawer from '../components/chat/SourceDrawer.vue'
-import MarkdownBody from '../components/MarkdownBody.vue'
+import QuestionMessage from '../components/chat/QuestionMessage.vue'
+import AnswerSelection from '../components/chat/AnswerSelection.vue'
 import { buildReplyEntries } from '../utils/replyThreads'
 import { bindConversationAgent, cancelRun, clarificationTextLimit, createConversation, createRun, createRunWithFiles, getMessages, getRun, isActive, listConversations, watchRun, type ClarificationAnswer, type Conversation, type Message, type Run, type Snapshot } from '../api/chat'
 import { isWaitingForChatWorkCard, retryChatWork, type ChatWork } from '../api/chatWork'
@@ -63,13 +67,20 @@ const knowledgeId = computed(() => typeof route.query.knowledge_base_id === 'str
 const knowledge = ref<KnowledgeBase>()
 const knowledgeError = ref('')
 const knowledgeOptions = ref<KnowledgeBase[]>([])
-const knowledgeOptionsLoading = ref(false)
-const knowledgeOptionsError = ref('')
+const knowledgeOptionsState = ref<'loading' | 'ready' | 'disabled' | 'error'>('loading')
+let knowledgeRequest = 0
 const more = ref(false)
 const transcript = ref<HTMLElement | null>(null)
-const progressTarget = ref<HTMLElement | null>(null)
+const readingEarlier = ref(false)
+const followThreshold = 72
 const composer = ref<InstanceType<typeof ChatComposer> | null>(null)
 const currentId = computed(() => typeof route.params.conversationId === 'string' ? route.params.conversationId : '')
+const home = computed(() => !currentId.value)
+const newProjectId = computed(() => home.value && typeof route.query.project_id === 'string' ? route.query.project_id : undefined)
+const loadedProject = ref<{ id: string; name: string }>()
+const newProjectName = ref('')
+const chatProject = computed(() => newProjectId.value
+  ? { id: newProjectId.value, name: newProjectName.value || '项目对话' } : loadedProject.value)
 const draftScope = computed(() => auth.session?.user.id && auth.selectedWorkspaceId
   ? [auth.session.user.id, auth.selectedWorkspaceId] : null)
 const draftKey = computed(() => getDraftKey(currentId.value))
@@ -77,8 +88,13 @@ const fileDraftKey = computed(() => draftKey.value || currentId.value)
 const controls = reactive(useComposerOptions(currentId, fileDraftKey, selectedAgentId, input))
 const dialog = ref<'models' | 'usage' | 'history' | 'pending-work' | 'knowledge' | null>(null)
 const headerTarget = ref<HTMLElement | null>(null)
-onMounted(() => { headerTarget.value = document.getElementById('chat-agent-target') })
-const home = computed(() => !currentId.value)
+const newChatTarget = ref<HTMLElement | null>(null)
+onMounted(() => {
+  headerTarget.value = document.getElementById('chat-agent-target')
+  newChatTarget.value = document.getElementById('chat-new-target')
+})
+const memoryScope = computed(() => JSON.stringify([draftScope.value, currentId.value, newProjectId.value]))
+const memory = reactive(useChatMemory(memoryScope, input, () => writeDraft('')))
 const meterStyle = computed(() => ({
   '--fill': Math.min(100, controls.percent ?? 0) + '%',
   '--meter-color': (controls.percent ?? 0) >= 90 ? '#a64831' : (controls.percent ?? 0) >= 75 ? '#9c722a' : '#477052',
@@ -114,19 +130,32 @@ const workEntries = computed(() => {
 })
 const selectedWorkMessage = computed(() => workEntries.value.byTask.get(selectedWorkId.value)?.id)
 const loadedTitle = ref('')
+const defaultTitleLimit = 40
 const title = computed(() => conversations.value.find(item => item.id === currentId.value)?.title || loadedTitle.value || '新对话')
+const displayTitle = computed(() => {
+  // 默认标题来自首问的固定长度截取。屏幕上优先显示完整的第一句，保留用户主动命名的标题。
+  const first = messages.value[0]
+  if (first?.role !== 'user' || Array.from(title.value).length !== defaultTitleLimit
+    || !first.content.startsWith(title.value) || title.value === first.content) return title.value
+  const sentence = title.value.match(/^.{4,}?[？?。]/u)?.[0]
+  return sentence || title.value + '…'
+})
 const pendingQuestion = computed(() => {
   const latest = messages.value.at(-1)?.clarification
   return latest?.status === 'pending' ? latest : null
 })
 const newTopic = ref(false)
 const waitingBrowserTask = computed(() => Boolean(pendingQuestion.value?.browser_task_id && !newTopic.value))
+const historyActionDisabled = computed(() => loading.value || submitting.value || switchingAgent.value
+  || controls.compressing || active.value || stopping.value || !!pendingQuestion.value || approval.value?.status === 'pending')
+const questions = computed(() => new Map(messages.value.filter(item => item.role === 'user').map(item => [item.sequence, item])))
+interface HistoryAction { question: Message; text: string; regenerateFrom?: string }
 watch(() => pendingQuestion.value?.id, () => { newTopic.value = false })
 const currentAgent = computed(() => agents.value.find(item => item.id === selectedAgentId.value) ?? null)
 const retryable = computed(() => run.value?.status === 'failed' || run.value?.status === 'cancelled')
 const prompts = computed(() => currentAgent.value?.starter_prompts.length
   ? currentAgent.value.starter_prompts
-  : ['检索知识库', '查看运行情况', '总结一份材料'])
+  : [controls.options?.knowledge_available === false ? '整理成表格' : '检索知识库', '查看运行情况', '总结一份材料'])
 const statuses: Record<string, string> = { pending: '等待生成', running: '正在生成', completed: '已完成', failed: '生成失败', cancelled: '已停止' }
 let dispose: (() => void) | null = null
 let revision = 0
@@ -137,6 +166,7 @@ let alive = true
 function promptDraft(prompt: string): void {
   const defaults: Record<string, string> = {
     检索知识库: '请检索知识库中的差旅报销规范，并标明来源。',
+    整理成表格: '请把以下内容整理成表格，保留原始数值和单位，并概括主要差异。\n\n',
     查看运行情况: '请汇总近七天的运行情况，并列出需要关注的异常。',
     总结一份材料: '请总结我附上的材料，列出关键结论和待办事项。',
   }
@@ -149,7 +179,8 @@ function formatTime(stamp: string): string {
   return date.toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })
 }
 function getDraftKey(id: string): string {
-  return draftScope.value ? 'ea-chat-draft:' + JSON.stringify([...draftScope.value, id]) : ''
+  const target = !id && newProjectId.value ? 'project:' + newProjectId.value : id
+  return draftScope.value ? 'ea-chat-draft:' + JSON.stringify([...draftScope.value, target]) : ''
 }
 
 function getDraft(key: string): string {
@@ -346,6 +377,26 @@ function toggleCapabilities(): void {
   closeSources(false)
   drawerOpen.value = !drawerOpen.value
 }
+function quoteSelection(text: string): void {
+  if (historyActionDisabled.value) return
+  const prompt = '> ' + text.replaceAll('\n', '\n> ') + '\n\n' + input.value
+  if (prompt.length > (knowledge.value?.control_kind ? 2000 : 20_000)) {
+    error.value = '选中的文字和草稿合计过长，请缩短选区后重试。'
+    return
+  }
+  usePrompt(prompt)
+}
+function locateOriginal(id: string): void {
+  const entry = document.getElementById('reply-' + id)
+  if (!entry || !transcript.value?.contains(entry)) return
+  entry.scrollIntoView?.({ block: 'start' })
+  entry.focus({ preventScroll: true })
+}
+function regenerate(message: Message): void {
+  const question = questions.value.get(message.execution?.input_sequence ?? -1)
+  if (!question || !message.run_id || !message.can_regenerate || historyActionDisabled.value) return
+  void send(undefined, { question, text: question.content, regenerateFrom: message.run_id })
+}
 function followUp(message: Message): void {
   if (input.value.trim() || loading.value || submitting.value || switchingAgent.value) return
   const context = message.content.trim() || message.reports?.map(report => report.title).join('、') || ''
@@ -367,7 +418,9 @@ function focusWork(taskId: string): void {
   const progress = document.getElementById('work-progress-' + taskId)
   const target = (actionCard && document.getElementById('work-action-' + message.id)) || progress
   if (!target || !transcript.value?.contains(target)) return
-  if (target === progress && target.parentElement instanceof HTMLDetailsElement) target.parentElement.open = true
+  for (let parent = target.parentElement; parent && parent !== transcript.value; parent = parent.parentElement) {
+    if (parent instanceof HTMLDetailsElement) parent.open = true
+  }
   target.scrollIntoView?.({ block: 'nearest' })
   target.focus({ preventScroll: true })
   focusedWorkId.value = taskId
@@ -384,9 +437,15 @@ async function selectPendingWork(task: ChatWork): Promise<void> {
   await nextTick()
   focusWork(task.id)
 }
+function trackScroll(): void {
+  const el = transcript.value
+  if (el) readingEarlier.value = el.scrollHeight - el.clientHeight - el.scrollTop > followThreshold
+}
 async function scrollToEnd(): Promise<void> {
   await nextTick()
-  if (transcript.value && !sourceSelection.value) transcript.value.scrollTop = transcript.value.scrollHeight
+  if (!transcript.value || sourceSelection.value) return
+  readingEarlier.value = false
+  transcript.value.scrollTop = transcript.value.scrollHeight
 }
 function applySnapshot(snapshot: Snapshot): void {
   if (snapshot.run.conversation_id !== currentId.value) return
@@ -413,7 +472,8 @@ function applySnapshot(snapshot: Snapshot): void {
     void refreshList().catch(showError)
     if (previousActive || submitting.value) void controls.refreshUsage()
   }
-  void scrollToEnd()
+  // 用户上滑回看时保留阅读位置，靠近末尾才继续跟随流式正文。
+  if (!readingEarlier.value) void scrollToEnd()
 }
 async function restoreSubmittedRun(snapshot: Snapshot): Promise<void> {
   // 历史加载已恢复最新正文及订阅，只在历史缺少本轮时使用提交回执。
@@ -443,12 +503,14 @@ async function reconnect(): Promise<void> {
 }
 async function loadConversation(): Promise<void> {
   const token = ++revision
+  readingEarlier.value = false
   closeSources(false)
   dispose?.(); dispose = null
   run.value = null; approval.value = null; messages.value = []; error.value = ''; connection.value = ''; pending = null
   const currentConversation = conversations.value.find(item => item.id === currentId.value)
   if (currentId.value) selectedAgentId.value = currentConversation?.agent_profile_id ?? null
   loadedTitle.value = ''
+  loadedProject.value = undefined
   if (!currentId.value) { selectedAgentId.value = rememberedAgent(); loading.value = false; return }
   const id = currentId.value
   loading.value = true
@@ -458,6 +520,7 @@ async function loadConversation(): Promise<void> {
       const page = await getMessages(id, after)
       if (!alive || token !== revision) return
       if (page.title) loadedTitle.value = page.title
+      loadedProject.value = page.project_id ? { id: page.project_id, name: page.project_name || '项目对话' } : undefined
       if (page.agent_profile_id !== undefined) selectedAgentId.value = page.agent_profile_id
       messages.value.push(...page.items)
       if (!page.has_more) {
@@ -483,12 +546,17 @@ async function loadConversation(): Promise<void> {
   } catch (value) { if (token === revision && alive) showError(value) }
   finally { if (token === revision && alive) loading.value = false }
 }
-async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
+function sendDraft(): void {
+  if (!historyActionDisabled.value && !fileDraft.value.length && !knowledge.value?.control_kind && memory.propose()) return
+  void send()
+}
+async function send(cardAnswer?: ClarificationAnswer, action?: HistoryAction): Promise<void> {
+  if (action && (historyActionDisabled.value || action.question.conversation_id !== currentId.value || !action.text.trim())) return
   if (cardAnswer && cardAnswer.question_id !== pendingQuestion.value?.id) return
   if (knowledgeId.value && (knowledge.value?.id !== knowledgeId.value || knowledge.value.status !== 'ready')) return
   if (submitting.value || loading.value || stopping.value || switchingAgent.value || active.value
-    || (!cardAnswer && (waitingBrowserTask.value || (!input.value.trim() && !fileDraft.value.length) || input.value === '/'))) return
-  const original = input.value
+    || (!action && !cardAnswer && (waitingBrowserTask.value || (!input.value.trim() && !fileDraft.value.length) || input.value === '/'))) return
+  const original = action?.text ?? input.value
   const content = cardAnswer ? [...cardAnswer.selected_options, cardAnswer.text].filter(Boolean).join('\n')
     : original.trim() ? original : attachmentOnlyQuestion
   const answer = cardAnswer ?? (pendingQuestion.value && !newTopic.value
@@ -499,15 +567,18 @@ async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
   }
   submitting.value = true; error.value = ''; connection.value = ''
   // 卡片有自己的输入区，同时存在的聊天草稿和待发附件应当保留。
-  const attachments = cardAnswer ? [] : fileDraft.value
+  const attachments: DraftFile[] = action ? (action.question.attachments ?? []).map(file => ({
+    key: file.id, savedId: file.id, filename: file.filename, size: file.size_bytes,
+  })) : cardAnswer ? [] : fileDraft.value
   if (knowledge.value?.control_kind && attachments.length) {
     error.value = '受控库问答不支持会话附件，请先移除附件。'
     submitting.value = false
     return
   }
-  const answerKey = JSON.stringify(answer ?? null)
+  const memoryForTurn = action?.regenerateFrom || knowledge.value?.control_kind ? undefined : memory.state.choice
+  const answerKey = JSON.stringify([answer, action?.question.id, action?.regenerateFrom, memoryForTurn])
   const selection = controls.payload()
-  const choices = {
+  const choices = action?.regenerateFrom ? (selection.model ? { model: selection.model } : {}) : {
     ...(!knowledge.value?.control_kind ? (cardAnswer ? (selection.model ? { model: selection.model } : {}) : selection) : {}),
     ...(knowledgeId.value ? { knowledge_base_id: knowledgeId.value } : {}),
   }
@@ -518,15 +589,16 @@ async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
   let id = currentId.value
   try {
     if (!id) {
-      const projectId = typeof route.query.project_id === 'string' ? route.query.project_id : null
-      const conversation = await createConversation('新对话', selectedAgentId.value, projectId)
-      window.dispatchEvent(new Event('conversation-library-changed'))
-      if (!alive || id !== currentId.value || submissionKey !== draftKey.value) return
+      const projectId = newProjectId.value
+      const conversation = await createConversation('新对话', selectedAgentId.value, projectId ?? null)
+      if (!alive || id !== currentId.value || submissionKey !== draftKey.value || newProjectId.value !== projectId) return
       conversations.value.unshift(conversation)
       const nextKey = getDraftKey(conversation.id)
       if (await router.replace({ path: '/chat/' + conversation.id, query: { knowledge_base_id: choices.knowledge_base_id } })
         || !alive || currentId.value !== conversation.id || draftKey.value !== nextKey) return
       controls.save(selection)
+      // 从项目首页迁入新对话时，即便后续请求超时，重试也要保留本轮排除项。
+      memory.state.choice = memoryForTurn
       controls.save({}, 'ea-chat-selection:' + uploadKey)
       writeDraft(original, nextKey)
       if (submissionKey && submissionKey !== nextKey) writeDraft('', submissionKey)
@@ -549,15 +621,32 @@ async function send(cardAnswer?: ClarificationAnswer): Promise<void> {
     const attempt = pending
     const files = attachments.flatMap(item => item.file ? [item.file] : [])
     const refs = attachments.flatMap(item => item.savedId ? [item.savedId] : [])
+    const selected = hasChoices ? choices : undefined
     const runOptions: [selection?: typeof choices, clarification?: ClarificationAnswer] =
-      answer ? [hasChoices ? choices : undefined, answer] : hasChoices ? [choices] : []
-    const snapshot = files.length ? await createRunWithFiles(id, content, attempt.key, files, refs, ...runOptions)
-      : refs.length || runOptions.length ? await createRun(id, content, attempt.key, refs, ...runOptions) : await createRun(id, content, attempt.key)
-    if (!cardAnswer && alive && currentId.value === id && draftKey.value === submissionKey) {
+      answer ? [selected, answer] : selected ? [selected] : []
+    let snapshot: Snapshot
+    if (action?.regenerateFrom) {
+      snapshot = await createRun(id, content, attempt.key, refs, selected, undefined, action.regenerateFrom)
+    } else if (files.length) {
+      snapshot = memoryForTurn
+        ? await createRunWithFiles(id, content, attempt.key, files, refs, selected, answer, memoryForTurn)
+        : await createRunWithFiles(id, content, attempt.key, files, refs, ...runOptions)
+    } else if (memoryForTurn) {
+      snapshot = await createRun(id, content, attempt.key, refs, selected, answer, undefined, memoryForTurn)
+    } else {
+      snapshot = refs.length || runOptions.length ? await createRun(id, content, attempt.key, refs, ...runOptions)
+        : await createRun(id, content, attempt.key)
+    }
+    if (memoryForTurn && memory.state.choice === memoryForTurn && currentId.value === id && draftKey.value === submissionKey) {
+      memory.state.choice = undefined
+    }
+    // 首次发送成功才会生成标题，在这里刷新可避免侧栏一直留着“新对话”。
+    if (snapshot.message.sequence === 2) window.dispatchEvent(new Event('conversation-library-changed'))
+    if (!action && !cardAnswer && alive && currentId.value === id && draftKey.value === submissionKey) {
       controls.save(choices.model ? { model: choices.model } : {})
     }
     if (pending === attempt) pending = null
-    if (!cardAnswer && (submissionKey ? getDraft(submissionKey) === original : currentId.value === id && input.value === original)) writeDraft('', submissionKey)
+    if (!action && !cardAnswer && (submissionKey ? getDraft(submissionKey) === original : currentId.value === id && input.value === original)) writeDraft('', submissionKey)
     if (alive && fileDrafts.get(uploadKey) === attachments) {
       attachments.forEach(releaseFile)
       writeFileDraft([], uploadKey)
@@ -641,17 +730,32 @@ async function clearKnowledge(): Promise<void> {
 }
 
 async function openKnowledgeDialog(): Promise<void> {
+  const request = ++knowledgeRequest
   dialog.value = 'knowledge'
-  knowledgeOptionsLoading.value = true
-  knowledgeOptionsError.value = ''
+  knowledgeOptions.value = []
+  if (controls.options?.knowledge_available === false) {
+    knowledgeOptionsState.value = 'disabled'
+    return
+  }
+  knowledgeOptionsState.value = 'loading'
   try {
-    knowledgeOptions.value = (await listAllKnowledgeBases()).filter(base => base.status === 'ready')
-  } catch {
-    knowledgeOptionsError.value = '无法读取可用知识库，请重试。'
-  } finally {
-    knowledgeOptionsLoading.value = false
+    const bases = await listAllKnowledgeBases()
+    if (request !== knowledgeRequest) return
+    knowledgeOptions.value = bases.filter(base => base.status === 'ready')
+    knowledgeOptionsState.value = 'ready'
+  } catch (cause) {
+    if (request !== knowledgeRequest) return
+    knowledgeOptionsState.value = cause instanceof ApiError && cause.apiCode === 'KNOWLEDGE_DISABLED'
+      ? 'disabled' : 'error'
   }
 }
+
+watch(draftScope, () => {
+  // 切换身份时清理可读列表，忽略上一工作空间仍在途的响应。
+  ++knowledgeRequest
+  knowledgeOptions.value = []
+  if (dialog.value === 'knowledge') dialog.value = null
+})
 
 async function chooseKnowledge(id?: string): Promise<void> {
   await router.replace({ query: { ...route.query, knowledge_base_id: id } })
@@ -679,6 +783,18 @@ watch(fileDraftKey, key => { fileDraft.value = fileDrafts.get(key) ?? [] }, { im
 watch(sendModeKey, key => {
   try { sendMode.value = key && localStorage.getItem(key) === 'modifier' ? 'modifier' : 'enter' }
   catch { sendMode.value = 'enter' }
+}, { immediate: true })
+watch(newProjectId, async (id, _, onCleanup) => {
+  newProjectName.value = ''
+  if (!id) return
+  let stale = false
+  onCleanup(() => { stale = true })
+  try {
+    const rows = await listProjects()
+    if (!stale) newProjectName.value = rows.find(row => row.id === id)?.name ?? ''
+  } catch {
+    // 名称读取失败时仍保留目标项目，创建对话和写入记忆时均由服务端重新核权。
+  }
 }, { immediate: true })
 watch(currentId, loadConversation, { immediate: true })
 watch(() => run.value ? run.value.id + ':' + run.value.status : '', value => {
@@ -770,13 +886,41 @@ onBeforeUnmount(() => {
             @update:model-value="switchAgent"
           />
         </Teleport>
-        <h1 v-if="!home">
-          {{ title }}
+        <Teleport
+          v-if="newChatTarget && !home && !loading"
+          :to="newChatTarget"
+        >
+          <RouterLink
+            :to="{ path: '/chat', query: loadedProject ? { project_id: loadedProject.id } : {} }"
+            :title="loadedProject ? '在「' + loadedProject.name + '」中新建对话' : '新建对话'"
+          >＋ 新对话</RouterLink>
+        </Teleport>
+        <RouterLink
+          v-if="chatProject"
+          class="chat__project"
+          :to="'/conversation-projects/' + chatProject.id"
+          :title="chatProject.name"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          ><path d="M3 7V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18" /></svg>
+          <span>{{ chatProject.name }}</span>
+        </RouterLink>
+        <span
+          v-if="chatProject && !home"
+          class="chat__separator"
+          aria-hidden="true"
+        >/</span>
+        <h1
+          v-if="!home"
+          :title="title"
+        >
+          {{ displayTitle }}
         </h1>
         <div class="chat__top-actions">
-          <div ref="progressTarget" />
           <button
-            v-if="!home"
+            v-if="!home && pendingWork.length"
             type="button"
             class="chat__pending"
             aria-haspopup="dialog"
@@ -788,10 +932,16 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="chat__stage">
+        <AnswerSelection
+          :root="transcript"
+          :disabled="historyActionDisabled"
+          @quote="quoteSelection"
+        />
         <div
           ref="transcript"
           class="chat__transcript"
           :aria-busy="loading"
+          @scroll.passive="trackScroll"
         >
           <div
             v-if="loading"
@@ -820,21 +970,23 @@ onBeforeUnmount(() => {
           </div>
           <article
             v-for="{ message, priorRuns, inputAttachments, activityContinues } in replyEntries"
+            :id="message.run_id ? 'reply-' + message.run_id : undefined"
             :key="message.id"
+            :tabindex="message.run_id ? -1 : undefined"
+            :data-streaming="message.status === 'streaming'"
             class="chat__message"
             :class="'chat__message--' + message.role"
           >
-            <template v-if="message.role === 'user'">
-              <MarkdownBody
-                class="chat__body"
-                user-message
-                :content="message.content"
-              />
-              <small
-                v-if="message.selected_resources?.length"
-                class="chat__used"
-              >本轮选择 · {{ message.selected_resources.join('、') }}</small>
-            </template>
+            <QuestionMessage
+              v-if="message.role === 'user'"
+              :message="message"
+              :disabled="historyActionDisabled"
+              :submitting="submitting"
+              :can-remember="!knowledge?.control_kind && !submitting"
+              @remember="memory.open({ proposal: message.content })"
+              @submit="send(undefined, { question: message, text: $event })"
+              @locate="locateOriginal"
+            />
             <AnswerMessage
               v-else
               :message="message"
@@ -842,7 +994,9 @@ onBeforeUnmount(() => {
               :input-attachments="inputAttachments"
               :activity-continues="activityContinues"
               :run="run && run.id === message.run_id ? run : undefined"
-              :progress-target="run && run.id === message.run_id ? progressTarget : null"
+              :has-work="workEntries.byMessage.has(message.id)"
+              :can-regenerate="message.can_regenerate && questions.has(message.execution?.input_sequence ?? -1) && !knowledge?.control_kind"
+              :regenerate-disabled="historyActionDisabled"
               :status-label="run && run.id === message.run_id ? statuses[run.status] : undefined"
               :follow-up-disabled="loading || submitting || switchingAgent || Boolean(input.trim())"
               :clarification-disabled="loading || submitting || stopping || switchingAgent || active || message.clarification?.id !== pendingQuestion?.id || (newTopic && Boolean(message.clarification?.browser_task_id))"
@@ -851,6 +1005,8 @@ onBeforeUnmount(() => {
               @sources="openSources"
               @answer="send"
               @follow-up="followUp(message)"
+              @regenerate="regenerate(message)"
+              @memory="memory.open({ refs: message.memory_refs ?? [], skipped: message.memory_skipped })"
               @reuse-file="reuseFile($event, message.conversation_id); composer?.focus()"
             >
               <template #work-progress>
@@ -920,6 +1076,19 @@ onBeforeUnmount(() => {
             </button>
           </p>
         </div>
+        <button
+          v-if="readingEarlier && !home && !sourceSelection && !drawerOpen"
+          type="button"
+          class="chat__to-bottom"
+          aria-label="回到底部"
+          title="回到底部"
+          @click="scrollToEnd"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+          ><path d="M12 4v16m-7-7 7 7 7-7" /></svg>
+        </button>
         <CapabilityDrawer
           :agent="currentAgent"
           :open="drawerOpen"
@@ -979,6 +1148,21 @@ onBeforeUnmount(() => {
             {{ newTopic ? (pendingQuestion.browser_task_id ? '返回浏览器任务' : '返回询问') : '另起话题' }}
           </button>
         </div>
+        <div
+          v-if="memory.state.notice"
+          class="chat__memory-notice"
+          role="status"
+        >
+          {{ memory.state.notice }}
+          <button
+            type="button"
+            class="chat__link"
+            aria-haspopup="dialog"
+            @click="memory.open()"
+          >
+            管理记忆
+          </button>
+        </div>
         <ChatComposer
           ref="composer"
           :model-value="input"
@@ -993,22 +1177,25 @@ onBeforeUnmount(() => {
           :attachment-count="fileDraft.length"
           @update:model-value="writeDraft"
           @update:send-mode="setSendMode"
-          @send="send"
+          @send="sendDraft"
           @stop="stop"
           @supplement="supplement"
           @attach="addFiles"
         >
           <template #attachments>
-            <button
-              v-if="!home"
-              type="button"
-              class="chat__knowledge-pick"
-              :disabled="submitting || active"
-              aria-haspopup="dialog"
-              @click="openKnowledgeDialog"
+            <div
+              v-if="memory.state.choice && !knowledge?.control_kind"
+              class="chat__chips"
             >
-              资料范围：{{ knowledge ? knowledge.name : '全部可读资料' }} ▾
-            </button>
+              <button
+                type="button"
+                aria-label="撤销本次记忆设置"
+                :disabled="submitting"
+                @click="memory.choose()"
+              >
+                {{ memory.caption }} ×
+              </button>
+            </div>
             <div
               v-if="knowledgeId"
               class="chat__chips"
@@ -1101,28 +1288,37 @@ onBeforeUnmount(() => {
             </button>
           </template>
           <template #tools="{ close }">
-            <template v-if="home">
-              <button
-                v-if="pendingWork.length"
-                type="button"
-                @click="close(); openPendingWork()"
-              >
-                待处理 · {{ pendingWork.length }}
-              </button>
-              <button
-                type="button"
-                :disabled="submitting || active"
-                @click="close(); openKnowledgeDialog()"
-              >
-                资料范围 · {{ knowledge ? knowledge.name : '全部可读资料' }}
-              </button>
-              <button
-                type="button"
-                @click="close(); dialog = 'usage'; controls.refreshUsage()"
-              >
-                上下文用量 · {{ controls.percent === null ? '待读取' : controls.percent + '%' }}
-              </button>
-            </template>
+            <button
+              v-if="home && pendingWork.length"
+              type="button"
+              @click="close(); openPendingWork()"
+            >
+              待处理 · {{ pendingWork.length }}
+            </button>
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              :disabled="submitting || active"
+              @click="close(); openKnowledgeDialog()"
+            >
+              资料范围 · {{ knowledge?.name ?? (controls.options?.knowledge_available === false ? '不指定知识库' : '全部可读资料') }}
+            </button>
+            <button
+              v-if="!knowledge?.control_kind"
+              type="button"
+              aria-haspopup="dialog"
+              :disabled="submitting"
+              @click="close(); memory.open()"
+            >
+              长期记忆
+            </button>
+            <button
+              v-if="home"
+              type="button"
+              @click="close(); dialog = 'usage'; controls.refreshUsage()"
+            >
+              上下文用量 · {{ controls.percent === null ? '待读取' : controls.percent + '%' }}
+            </button>
             <p v-if="knowledge?.control_kind">
               受控库问答固定使用已发布资料与专用模型。
             </p>
@@ -1249,6 +1445,18 @@ onBeforeUnmount(() => {
         </p>
       </section>
     </section>
+    <ChatMemoryDialog
+      v-if="memory.state.panel"
+      :key="memoryScope"
+      v-bind="memory.state.panel"
+      :choice="memory.state.choice"
+      :conversation-id="currentId"
+      :project-id="newProjectId"
+      @close="memory.close"
+      @saved="memory.saved"
+      @choose="memory.choose"
+      @send="memory.close(); send()"
+    />
     <ChatPendingWork
       v-if="dialog === 'pending-work'"
       :tasks="pendingWork"
@@ -1263,7 +1471,16 @@ onBeforeUnmount(() => {
       title="选择资料范围"
       @close="dialog = null"
     >
-      <p class="chat__hint">
+      <p
+        v-if="knowledgeOptionsState === 'disabled'"
+        class="chat__hint"
+      >
+        知识库未启用，仍可直接提问或上传附件。
+      </p>
+      <p
+        v-else
+        class="chat__hint"
+      >
         仅显示当前账号可访问、已就绪的知识库。受控文件按当前发布版本和文件权限检索。
       </p>
       <button
@@ -1272,25 +1489,31 @@ onBeforeUnmount(() => {
         :aria-pressed="!knowledgeId"
         @click="chooseKnowledge()"
       >
-        全部可读资料 <span v-if="!knowledgeId">✓</span>
+        {{ knowledgeOptionsState === 'disabled' ? '不指定知识库' : '全部可读资料' }} <span v-if="!knowledgeId">✓</span>
       </button>
       <p
-        v-if="knowledgeOptionsLoading"
+        v-if="knowledgeOptionsState === 'loading'"
         class="chat__hint"
       >
         正在读取知识库…
       </p>
       <p
-        v-if="knowledgeOptionsError"
+        v-else-if="knowledgeOptionsState === 'error'"
         role="alert"
       >
-        {{ knowledgeOptionsError }}
+        无法读取可用知识库，请重试。
         <button
           type="button"
           @click="openKnowledgeDialog"
         >
           重试
         </button>
+      </p>
+      <p
+        v-else-if="knowledgeOptionsState === 'ready' && !knowledgeOptions.length"
+        class="chat__hint"
+      >
+        当前工作空间暂无可选知识库。
       </p>
       <button
         v-for="base in knowledgeOptions"
@@ -1506,9 +1729,19 @@ onBeforeUnmount(() => {
 .chat {
   width: min(100%, 880px); margin: 0 auto; padding: 0 24px; color: $ink;
   &:not(&--home), &__workspace { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
-  &__top { display: flex; align-items: center; gap: 12px; justify-content: space-between; padding: 18px 0 8px; }
-  &__top h1 { min-width: 0; overflow-wrap: anywhere; font-size: 16px; }
-  &__top-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px 8px; margin-inline-start: auto; }
+  &__top { display: flex; align-items: center; gap: 12px; padding: 18px 0 8px; }
+  &__top h1 { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 16px; }
+  &__project {
+    display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 40%; flex: none;
+    font-size: 13px; text-decoration: none; color: $muted;
+    span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+    svg { width: 16px; height: 16px; stroke: currentColor; stroke-width: 1.6; fill: none; flex: none; stroke-linejoin: round; }
+    &:hover { color: $ink; }
+  }
+  &--home &__project { max-width: 100%; }
+  &__separator { color: $muted; }
+  &__top-actions { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 4px 8px; margin-inline-start: auto; }
+  &__top-actions:empty { display: none; }
   &__pending {
     @include secondary-action;
     gap: 6px;
@@ -1522,7 +1755,14 @@ onBeforeUnmount(() => {
     outline: 2px solid $green;
     outline-offset: 2px;
   }
-  &__stage { flex: 1; display: flex; min-height: 0; min-width: 0; }
+  &__stage { position: relative; flex: 1; display: flex; min-height: 0; min-width: 0; }
+  &__to-bottom {
+    position: absolute; inset: auto auto 10px 50%; transform: translateX(-50%); z-index: 2;
+    display: grid; place-items: center; background: $surface; border: 1px solid $line; color: $ink;
+    border-radius: 50%; width: 36px; height: 36px; box-shadow: var(--shadow);
+    &:hover { background: $sidebar; }
+    svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  }
   &__transcript { overflow-y: auto; overscroll-behavior-y: contain; flex: 1; min-width: 0; scrollbar-width: thin; padding: 4px 3px 24px; }
   &__welcome { text-align: center; padding-top: clamp(48px, 25dvh, 320px); }
   &__symbol { display: none; }
@@ -1535,11 +1775,12 @@ onBeforeUnmount(() => {
     border-radius: 999px; color: $muted; background: $surface; font-size: 12px; }
   &__prompts svg { width: 15px; height: 15px; }
   &__chips { padding: 4px; }
+  &__memory-notice { display: flex; justify-content: center; align-items: center; gap: 12px; margin: 6px 0 10px; font-size: 13px; color: $muted; }
   &__chips button { padding: 4px 9px; background: $selection; color: $green; }
-  &__message { margin: 18px 0 24px; }
-  &__message--user { margin-inline-start: auto; width: fit-content; max-width: 80%; padding: 10px 16px; background: $selection; border-radius: 13px 13px 4px 13px; }
-  &__body { overflow-wrap: anywhere; font-size: 14px; line-height: 1.9; }
-  &__used { display: block; font-size: 11px; color: $muted; margin-top: 5px; }
+  &__message { margin: 22px 0 32px; min-width: 0; scroll-margin-top: 16px; }
+  &__message--user { margin-bottom: 12px; }
+  &__message--user .chat__files { max-width: 85%; margin-inline-start: auto; }
+  &__message--assistant:focus-visible { outline: 1px solid $line; outline-offset: 2px; border-radius: $panel-radius; }
   &__files { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr)); gap: 7px; margin-top: 8px; }
   &__files--draft { margin: 0 0 8px; max-height: 125px; overflow-y: auto; }
   &__material-link { padding: 8px; color: $green; font-size: 12px; }
@@ -1547,10 +1788,10 @@ onBeforeUnmount(() => {
   &__recent { margin-top: clamp(38px, 7vh, 68px); padding-bottom: 35px; }
   &__recent header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 14px; border-bottom: 1px solid $line; }
   &__recent h2 { font-size: 17px; }
-  &__recent header button, &__model-pick, &__knowledge-pick, &__meter { border: 0; background: transparent; color: $muted; font-size: 13px; padding: 5px 7px; }
-  &__model-pick, &__knowledge-pick { max-width: min(43vw, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: $green; }
+  &__recent header button, &__model-pick, &__meter { border: 0; background: transparent; color: $muted; font-size: 13px; padding: 5px 7px; }
+  &__model-pick { max-width: min(43vw, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: $green; }
   &__meter { margin-inline-start: auto; display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }
-  &__meter i { display: block; width: 21px; height: 21px; border-radius: 50%; background: conic-gradient(var(--meter-color, #477052) var(--fill), $line 0);
+  &__meter i { display: block; width: 21px; height: 21px; border-radius: 50%; background: conic-gradient(var(--meter-color, $muted) var(--fill), $line 0);
     mask: radial-gradient(circle at center, transparent 46%, #000 49%); }
   &__row { display: flex; align-items: center; gap: 12px; min-height: 53px; border-bottom: 1px solid $line; color: $ink; text-decoration: none; font-size: 14px; }
   &__row strong { min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; font-weight: 550; }
@@ -1604,8 +1845,16 @@ onBeforeUnmount(() => {
 @media (max-width: 700px) {
   .chat { padding: 0 18px; }
   .chat__top { padding-top: 10px; }
+  .chat:not(.chat--home) :deep(.chat-composer__toolbar) {
+    gap: 2px; padding-inline: 0;
+    &:not(:has(.chat-composer__stop)) { flex-wrap: nowrap; }
+    .chat-composer__actions { flex: none; max-width: 100%; }
+    .chat-composer__tools { padding-right: 0; border: 0; }
+    .chat__meter, .chat__model-pick { padding-inline: 5px; }
+    .chat__model-pick { min-width: 0; }
+  }
   .chat__welcome { padding-top: 38px; }
-  .chat__message--user { max-width: 92%; }
+  .chat__top h1 { font-size: 14px; }
   .chat__prompts { gap: 5px; }
   .chat__prompts button { padding: 7px 8px; }
 }

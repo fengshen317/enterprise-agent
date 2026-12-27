@@ -32,7 +32,7 @@ MIB = 1024 * 1024
 MAX_FILE_BYTES = 8 * MIB
 MAX_MESSAGE_FILE_BYTES = 16 * MIB
 MAX_MULTIPART_BYTES = MAX_MESSAGE_FILE_BYTES + 256 * 1024
-RUN_FORM_FIELDS = ("content", "idempotency_key", "attachment_ids", "selection", "clarification_answer")
+RUN_FORM_FIELDS = ("content", "idempotency_key", "attachment_ids", "selection", "clarification_answer", "memory")
 MAX_TEXT = 12_000
 MAX_IMAGE_SIDE = 8192
 MAX_IMAGE_PIXELS = 25_000_000
@@ -251,8 +251,9 @@ async def parse_attachment_run(request: Request, namespace: UUID) -> tuple[RunCr
         refs = form.get("attachment_ids", "[]")
         selection = form.get("selection", "{}")
         answer = form.get("clarification_answer", "null")
+        memory = form.get("memory", "{}")
         if not (isinstance(content, str) and isinstance(refs, str) and isinstance(selection, str)
-                and isinstance(answer, str)):
+                and isinstance(answer, str) and isinstance(memory, str)):
             raise ApplicationError("CHAT_ATTACHMENT_FORM_INVALID", "问题格式不正确", 422)
         try:
             payload = RunCreate.model_validate({
@@ -261,6 +262,7 @@ async def parse_attachment_run(request: Request, namespace: UUID) -> tuple[RunCr
                 "attachment_ids": json.loads(refs),
                 "selection": json.loads(selection),
                 "clarification_answer": json.loads(answer),
+                "memory": json.loads(memory),
             })
         except (ValidationError, json.JSONDecodeError) as exc:
             raise ApplicationError("CHAT_ATTACHMENT_FORM_INVALID", "问题内容或提交标识格式不正确", 422) from exc

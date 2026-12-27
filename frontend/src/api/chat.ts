@@ -1,4 +1,5 @@
 import type { ComposerSelection } from './chatComposer'
+import { readMemoryRefs, type MemoryChoice, type MemoryReference } from './chatMemory'
 import { ApiError, requestJson, requestForm, scopedApiUrl, notifyUnauthorized } from './client'
 import { parseApproval, type Approval } from './approvals'
 import { parseChatAttachment, type ChatAttachment } from './chatAttachments'
@@ -42,11 +43,23 @@ export interface Message {
   reports?: ChatReportRef[]
   clarification?: Clarification | null
   execution?: MessageExecution | null
+  regenerated_from?: string | null
+  can_regenerate?: boolean
+  memory_refs?: MemoryReference[]
+  memory_skipped?: 'paused' | 'excluded' | 'budget' | null
 }
 export type RunStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
 export interface Run { id: string; conversation_id: string; status: RunStatus; model: string; error_code: string | null; error_message: string | null; started_at?: string | null; finished_at?: string | null }
 export interface Snapshot { run: Run; message: Message; approval?: Approval | null; clarification?: Clarification | null }
-export interface MessagePage { title?: string | null; agent_profile_id?: string | null; items: Message[]; has_more: boolean; active_run_id: string | null }
+export interface MessagePage {
+  title?: string | null
+  project_id?: string | null
+  project_name?: string | null
+  agent_profile_id?: string | null
+  items: Message[]
+  has_more: boolean
+  active_run_id: string | null
+}
 const RUN_STATUSES = ['pending', 'running', 'completed', 'failed', 'cancelled']
 
 function record(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null }
@@ -74,6 +87,11 @@ function parseConversation(value: unknown): Conversation {
 function parseMessage(value: unknown): Message {
   if (!record(value) || typeof value.id !== 'string' || typeof value.conversation_id !== 'string' || !(value.run_id === null || typeof value.run_id === 'string') || typeof value.sequence !== 'number' || !['user', 'assistant'].includes(String(value.role)) || typeof value.content !== 'string' || !['streaming', 'completed', 'interrupted'].includes(String(value.status))) return invalid()
   const message = { ...value } as unknown as Message
+  if (value.regenerated_from != null && typeof value.regenerated_from !== 'string') return invalid()
+  if (value.can_regenerate !== undefined && typeof value.can_regenerate !== 'boolean') return invalid()
+  if (value.memory_refs !== undefined) message.memory_refs = readMemoryRefs(value.memory_refs)
+  if (value.memory_skipped != null && (typeof value.memory_skipped !== 'string'
+    || !['paused', 'excluded', 'budget'].includes(value.memory_skipped))) return invalid()
   if (value.execution != null) {
     const entry = value.execution
     if (!record(entry) || !(entry.continued_from === null || typeof entry.continued_from === 'string')
@@ -131,23 +149,30 @@ export async function getMessages(id: string, afterSequence = 0): Promise<Messag
   if (!record(body) || !Array.isArray(body.items) || typeof body.has_more !== 'boolean' || !(body.active_run_id === null || typeof body.active_run_id === 'string')) return invalid()
   const agent = body.agent_profile_id
   if (!(agent === null || agent === undefined || typeof agent === 'string')) return invalid()
-  return { title: typeof body.title === 'string' ? body.title : undefined, agent_profile_id: agent, items: body.items.map(parseMessage), has_more: body.has_more, active_run_id: body.active_run_id }
+  return {
+    title: typeof body.title === 'string' ? body.title : undefined,
+    project_id: typeof body.project_id === 'string' ? body.project_id : undefined,
+    project_name: typeof body.project_name === 'string' ? body.project_name : undefined,
+    agent_profile_id: agent, items: body.items.map(parseMessage), has_more: body.has_more, active_run_id: body.active_run_id,
+  }
 }
 export async function createRun(
   id: string, content: string, key: string, attachmentIds: string[] = [], selection?: ComposerSelection,
-  answer?: ClarificationAnswer,
+  answer?: ClarificationAnswer, regenerateFrom?: string, memory?: MemoryChoice,
 ): Promise<Snapshot> {
-  const body = { content, idempotency_key: key, attachment_ids: attachmentIds.length ? attachmentIds : undefined, selection, clarification_answer: answer }
+  const body = { content, idempotency_key: key, attachment_ids: attachmentIds.length ? attachmentIds : undefined,
+    selection, clarification_answer: answer, regenerate_from: regenerateFrom, memory }
   return parseSnapshot(await requestJson('/api/conversations/' + encodeURIComponent(id) + '/runs', { method: 'POST', body: JSON.stringify(body) }))
 }
 export async function createRunWithFiles(
   id: string, content: string, key: string, files: File[], attachmentIds: string[], selection?: ComposerSelection,
-  answer?: ClarificationAnswer,
+  answer?: ClarificationAnswer, memory?: MemoryChoice,
 ): Promise<Snapshot> {
   const form = new FormData()
   form.set('content', content)
   form.set('idempotency_key', key)
   if (answer) form.set('clarification_answer', JSON.stringify(answer))
+  if (memory) form.set('memory', JSON.stringify(memory))
   if (attachmentIds.length) form.set('attachment_ids', JSON.stringify(attachmentIds))
   if (selection) form.set('selection', JSON.stringify(selection))
   for (const file of files) form.append('files', file, file.name)

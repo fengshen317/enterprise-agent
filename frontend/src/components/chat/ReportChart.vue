@@ -9,19 +9,25 @@ const host = ref<HTMLDivElement>()
 const state = ref<'loading' | 'ready' | 'error'>('loading')
 let instance: EChartsType | undefined
 let observer: ResizeObserver | undefined
+let themeObserver: MutationObserver | undefined
 let alive = true
 
 async function draw(): Promise<void> {
   state.value = 'loading'
   try {
-    const { renderReportChart } = await import('../../utils/reportChart')
+    const { buildReportChartOption, renderReportChart } = await import('../../utils/reportChart')
     await nextTick()
     if (!alive || !host.value) return
     instance = renderReportChart(host.value, props.report, props.chart)
     observer = new ResizeObserver(() => instance?.resize())
     observer.observe(host.value)
+    themeObserver = new MutationObserver(() => {
+      if (alive && host.value) instance?.setOption(buildReportChartOption(props.report, props.chart, host.value))
+    })
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
     state.value = 'ready'
   } catch {
+    themeObserver?.disconnect()
     observer?.disconnect()
     instance?.dispose()
     instance = undefined
@@ -33,6 +39,7 @@ onMounted(draw)
 
 onBeforeUnmount(() => {
   alive = false
+  themeObserver?.disconnect()
   observer?.disconnect()
   instance?.dispose()
   instance = undefined
@@ -67,7 +74,7 @@ onBeforeUnmount(() => {
       v-if="state === 'error'"
       class="report-chart__error"
     >
-      <span role="status">图表加载失败，可查看下方数据明细。</span>
+      <span role="status">图表加载失败，可切回表格查看明细。</span>
       <button
         type="button"
         @click="draw"

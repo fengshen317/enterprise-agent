@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from app.schemas.approval import ApprovalView
+from app.schemas.chat_memory import MemoryChoice, MemoryReference
 from app.schemas.model_profiles import ModelSelection
 from app.schemas.report import ReportRef
 
@@ -121,6 +122,7 @@ class ComposerOptions(BaseModel):
     skills: list[ComposerOption]
     connectors: list[ComposerOption]
     capacity: int
+    knowledge_available: bool
 
 
 class ContextUsage(BaseModel):
@@ -143,6 +145,18 @@ class RunCreate(BaseModel):
     selection: ComposerSelection = Field(default_factory=ComposerSelection)
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=MAX_CHAT_ATTACHMENTS)
     clarification_answer: ClarificationAnswer | None = None
+    regenerate_from: UUID | None = None
+    memory: MemoryChoice = Field(default_factory=MemoryChoice)
+
+    @model_validator(mode="after")
+    def check_regeneration(self) -> Self:
+        """重答只允许更换模型，不能混入补件、澄清或新的工具选择。"""
+        if self.regenerate_from and (
+            self.clarification_answer or self.knowledge_base_id or self.memory != MemoryChoice()
+            or self.selection.model_dump(exclude_defaults=True, exclude={"model"})
+        ):
+            raise ValueError("重新生成仅支持选择模型")
+        return self
 
     @field_validator("content")
     @classmethod
@@ -224,6 +238,10 @@ class MessageView(BaseModel):
     selected_resources: list[str] = Field(default_factory=list)
     reports: list[ReportRef] = Field(default_factory=list)
     execution: MessageExecution | None = None
+    regenerated_from: UUID | None = None
+    can_regenerate: bool = False
+    memory_refs: list[MemoryReference] = Field(default_factory=list)
+    memory_skipped: Literal["paused", "excluded", "budget"] | None = None
     clarification: ClarificationView | None = None
     status: Literal["streaming", "completed", "interrupted"]
     created_at: datetime
@@ -261,6 +279,8 @@ class MessagePage(BaseModel):
 
     items: list[MessageView]
     title: str | None = None
+    project_id: UUID | None = None
+    project_name: str | None = None
     has_more: bool
     agent_profile_id: UUID | None = None
     active_run_id: UUID | None

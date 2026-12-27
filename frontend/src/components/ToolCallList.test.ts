@@ -49,6 +49,7 @@ it('失败和没有调用不会展示成查询成功', async () => {
   await wrapper.get('details').trigger('toggle')
   await flushPromises()
   expect(wrapper.text()).toContain('查询超时')
+  expect(wrapper.get('.tool-calls__heading').text()).toContain('1 步未完成')
   expect(wrapper.text()).not.toContain('查询成功')
   vi.mocked(getToolCalls).mockResolvedValue([])
   await wrapper.setProps({ messageStatus: 'interrupted' })

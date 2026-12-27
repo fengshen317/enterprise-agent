@@ -248,10 +248,10 @@ async function changeWorkspace(event: Event): Promise<void> {
           <template v-if="route.name === 'chat'">
             <div id="chat-agent-target" />
             <RouterLink :to="{ path: route.path, query: { ...route.query, history: '1' } }">历史对话</RouterLink>
-            <RouterLink
-              v-if="route.params.conversationId"
-              to="/chat"
-            >＋ 新对话</RouterLink>
+            <div
+              id="chat-new-target"
+              style="display: contents"
+            />
           </template>
           <RouterLink
             class="workspace__mobile-account"

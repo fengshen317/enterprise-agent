@@ -92,6 +92,21 @@ h1, h2, h3, p { margin: 0; }
     &__mobile-account { display: inline; }
     &__breadcrumb { display: none; }
     &__actions { gap: .6rem; }
+    &__header:has(#chat-agent-target) {
+      gap: 6px; padding-inline: 10px; white-space: nowrap;
+      .workspace__mobile-account { display: none; }
+      .workspace__actions { min-width: 0; gap: 8px; flex-wrap: nowrap; }
+      .workspace__theme { flex: none; font-size: 0; gap: 0; border: 0; padding: 8px; }
+      #chat-agent-target, .agent-select__control { min-width: 0; }
+      .agent-select { padding-inline: 0; }
+      .agent-select__control { text-overflow: ellipsis; max-width: 24vw; }
+    }
+  }
+}
+@media (max-width: 410px) {
+  .workspace__header:has(#chat-agent-target) {
+    > strong, .agent-select__icon { display: none; }
+    .workspace__actions { flex: 1; justify-content: space-between; font-size: 12px; }
   }
 }
 .overview {

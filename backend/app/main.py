@@ -20,6 +20,7 @@ from app.api.auth import router as auth_router
 from app.api.browser import router as browser_router
 from app.api.channels import router as channel_router
 from app.api.chat import router as chat_router
+from app.api.chat_memory import router as chat_memory_router
 from app.api.connectors import router as connector_router
 from app.api.document_control import router as document_control_router
 from app.api.document_control_qa import router as document_control_qa_router
@@ -363,6 +364,7 @@ def create_app(
     from app.api.conversation_library import router as conversation_library_router
 
     app.include_router(chat_router)
+    app.include_router(chat_memory_router)
     app.include_router(conversation_library_router)
     app.include_router(connector_router)
     app.include_router(task_router)

@@ -41,7 +41,9 @@ from app.schemas.chat import (
     RunSnapshot,
     RunView,
 )
+from app.schemas.chat_memory import MemoryReference
 from app.schemas.report import ReportRef, ReportView
+from app.services import chat_memory
 from app.services.auth import owned_conversations, require_membership
 from app.services.browser_read import _owned
 from app.services.browser_tasks import (
@@ -87,19 +89,33 @@ async def _message_views(session: AsyncSession, query: Select[tuple[Message]]) -
             Run.input_sequence, Run.started_at, Run.finished_at,
             Run.clarification_context["answer"]["question_id"].as_string(), activity, Run.model,
             Run.agent_snapshot["agent_name"].as_string(), Run.agent_snapshot["selection_labels"],
+            Run.agent_snapshot["regenerate_from"].as_string(),
+            Run.agent_snapshot["controlled_knowledge_base_id"].as_string(),
+            Run.agent_snapshot["controlled_answer"].as_string(),
+            Run.agent_snapshot["memory_refs"], Run.agent_snapshot["memory_skipped"].as_string(),
         ).outerjoin(Run, and_(Run.conversation_id == Message.conversation_id, or_(
             Run.id == Message.run_id,
-            and_(Message.role == "user", Run.input_sequence == Message.sequence),
+            # 任务续跑沿用最初的问题序号，用户气泡只关联首次提交，所有回答按各自运行关联。
+            and_(Message.role == "user", Run.input_sequence == Message.sequence,
+                 Run.clarification_context["work_retry"].as_string().is_(None)),
         )))
     )).all()
     refs = await report_refs(session, [row[0].id for row in rows if row[0].role == "assistant"])
     views = []
-    for message, sequence, start, end, parent, has_activity, model, agent_name, selected_resources in rows:
+    for (message, sequence, start, end, parent, has_activity, model, agent_name, selected_resources,
+         regenerated_from, controlled_library, controlled_answer, memory_refs, memory_skipped) in rows:
         view = MessageView.model_validate(message)
+        view.regenerated_from = UUID(regenerated_from) if regenerated_from else None
         view.model = model
         view.agent_name = agent_name
         view.selected_resources = selected_resources or []
         if message.role == "assistant" and sequence is not None:
+            view.memory_refs = [MemoryReference.model_validate(ref) for ref in memory_refs or []]
+            view.memory_skipped = memory_skipped
+            view.can_regenerate = bool(
+                message.status == "completed" and message.content.strip() and not message.clarification
+                and not controlled_library and not controlled_answer
+            )
             view.execution = MessageExecution(
                 continued_from=UUID(parent) if parent else None, input_sequence=sequence,
                 started_at=start, finished_at=end, has_activity=has_activity,
@@ -209,9 +225,21 @@ class ChatStore:
             递增消息页。
         """
         async with self.factory() as session:
-            conversation = await session.get(Conversation, conversation_id)
-            if conversation is None:
+            # 项目名称与新对话入口随历史一起返回，避免为判断范围提前读取全部记忆正文。
+            query = select(Conversation, ConversationProject.id, ConversationProject.name).outerjoin(
+                ConversationOrganization, ConversationOrganization.conversation_id == Conversation.id,
+            ).outerjoin(ConversationProject, and_(
+                ConversationProject.id == ConversationOrganization.project_id,
+                ConversationProject.user_id == Conversation.created_by_user_id,
+                ConversationProject.workspace_id == Conversation.workspace_id,
+            )).where(Conversation.id == conversation_id)
+            if scope:
+                query = query.where(Conversation.workspace_id == scope.workspace_id,
+                                    Conversation.created_by_user_id == scope.user_id)
+            row = (await session.execute(query)).one_or_none()
+            if row is None:
                 raise ApplicationError("CONVERSATION_NOT_FOUND", "对话不存在", 404)
+            conversation, project_id, project_name = row
             views = await _message_views(
                 session, select(Message)
                 .where(Message.conversation_id == conversation_id, Message.sequence > after)
@@ -226,6 +254,8 @@ class ChatStore:
             return MessagePage(
                 items=views[:limit],
                 title=conversation.title,
+                project_id=project_id,
+                project_name=project_name,
                 agent_profile_id=conversation.agent_profile_id,
                 has_more=len(views) > limit,
                 active_run_id=active,
@@ -299,6 +329,7 @@ class ChatStore:
         uploads: list[PreparedAttachment] | None = None,
         image_model: str = CHAT_VISION_MODEL,
         model_connection: str | None = None,
+        web_memory: bool = False,
     ) -> RunSnapshot:
         """锁定对话，原子分配序号并创建输入、运行和回复占位。
 
@@ -312,6 +343,7 @@ class ChatStore:
             uploads: 已校验、等待随消息提交的原件。
             image_model: 有图片附件时记录的模型标识。
             model_connection: 本轮仅服务端读取的加密连接配置。
+            web_memory: 仅来自已登录工作台的主动问答可以装配个人偏好。
 
         Returns:
             新运行或同键同内容的已有运行。
@@ -330,7 +362,10 @@ class ChatStore:
             existing = await session.scalar(
                 select(Run).where(Run.conversation_id == conversation_id, Run.idempotency_key == body.idempotency_key)
             )
+            memory_choice = body.memory.model_dump(mode="json", exclude_defaults=True) if web_memory else {}
             if existing is not None:
+                if (existing.agent_snapshot or {}).get("memory_choice", {}) != memory_choice:
+                    raise ApplicationError("IDEMPOTENCY_CONFLICT", "同一幂等键不能更改本轮记忆选择", 409)
                 original = await session.scalar(
                     select(Message).where(
                         Message.conversation_id == conversation_id, Message.sequence == existing.input_sequence
@@ -354,6 +389,10 @@ class ChatStore:
                         str(attachment_identifier(conversation_id, item.view.filename, item.data)) for item in files
                     ]
                 previous = (existing.agent_snapshot or {}).get("selection", {})
+                if (existing.agent_snapshot or {}).get("regenerate_from") != (
+                    str(body.regenerate_from) if body.regenerate_from else None
+                ):
+                    raise ApplicationError("IDEMPOTENCY_CONFLICT", "提交标识对应的重答来源不一致", 409)
                 if (original is None or original.content != body.content or requested_ids != original_ids
                         or previous != body.selection.model_dump(mode="json", exclude_defaults=True)):
                     raise ApplicationError("IDEMPOTENCY_CONFLICT", "同一幂等键不能提交不同问题、附件或能力选择", 409)
@@ -369,6 +408,17 @@ class ChatStore:
                 is not None
             ):
                 raise ApplicationError("RUN_IN_PROGRESS", "当前对话正在生成，请等待或停止后重试", 409)
+            if body.regenerate_from:
+                if files or (agent_snapshot or {}).get("controlled_knowledge_base_id"):
+                    raise ApplicationError("REGENERATE_INVALID", "重答不能附加新文件或更换受控库", 422)
+                await self._check_regeneration(session, conversation, body)
+                agent_snapshot = {**(agent_snapshot or {}), "regenerate_from": str(body.regenerate_from)}
+            if memory_choice:
+                agent_snapshot = {**(agent_snapshot or {}), "memory_choice": memory_choice}
+            if (web_memory and not body.regenerate_from
+                    and not (agent_snapshot or {}).get("controlled_knowledge_base_id")):
+                candidates = await chat_memory.prepare(session, scope, conversation_id, body.memory)
+                agent_snapshot = {**(agent_snapshot or {}), **candidates}
             continuation, inherited, work_id = await self._consume_clarification(session, conversation, body, ids)
             # 保留原件供模型对照补件；重复引用同一份资料只占一个附件名额。
             ids = list(dict.fromkeys([*inherited, *ids]))
@@ -424,6 +474,27 @@ class ChatStore:
             return await self._snapshot(session, run)
 
     @staticmethod
+    async def _check_regeneration(session: AsyncSession, conversation: Conversation, body: RunCreate) -> None:
+        """在对话锁内核对用户原话和附件，避免回放受控原文或跨对话引用。"""
+        source = await session.scalar(select(Run).where(
+            Run.id == body.regenerate_from, Run.conversation_id == conversation.id, Run.status == "completed",
+        ))
+        if source is None:
+            raise ApplicationError("ANSWER_NOT_FOUND", "原回答不存在或尚未完成", 404)
+        pair = list(await session.scalars(select(Message).where(
+            Message.conversation_id == conversation.id,
+            # 失败后续跑可能有多条回答共用一个问题，成功回答不一定紧跟原问题。
+            or_(Message.sequence == source.input_sequence, Message.run_id == source.id),
+        ).order_by(Message.sequence)))
+        snapshot = source.agent_snapshot or {}
+        if (len(pair) != 2 or pair[0].role != "user" or pair[1].role != "assistant" or pair[1].run_id != source.id
+                or pair[1].status != "completed" or not pair[1].content.strip() or pair[1].clarification
+                or snapshot.get("controlled_knowledge_base_id") or snapshot.get("controlled_answer")
+                or pair[0].content != body.content
+                or [item["id"] for item in pair[0].attachments] != [str(item) for item in body.attachment_ids]):
+            raise ApplicationError("ANSWER_NOT_REGENERATABLE", "请核对原问题和附件，或重新提问", 409)
+
+    @staticmethod
     async def _consume_clarification(
         session: AsyncSession, conversation: Conversation, body: RunCreate, submitted_ids: list[UUID],
     ) -> tuple[dict[str, object] | None, list[UUID], UUID | None]:
@@ -437,6 +508,8 @@ class ChatStore:
         card = ClarificationView.model_validate(latest.clarification) if latest and latest.clarification else None
         if answer is None:
             if card and card.status == "pending" and latest is not None:
+                if body.regenerate_from:
+                    raise ApplicationError("CLARIFICATION_PENDING", "请先处理当前待补充的问题", 409)
                 latest.clarification = card.model_copy(update={"status": "dismissed"}).model_dump(mode="json")
                 if card.browser_task_id is not None:
                     task = await task_for_clarification(session, conversation, card.browser_task_id, card.id)
@@ -520,7 +593,9 @@ class ChatStore:
             run = Run(
                 conversation_id=conversation.id, id=uuid4(), idempotency_key=key, input_sequence=failed.input_sequence,
                 model=failed.model, model_connection=failed.model_connection, agent_profile_id=failed.agent_profile_id,
-                agent_snapshot=failed.agent_snapshot, clarification_context=context, work_id=work_id,
+                agent_snapshot={key: value for key, value in (failed.agent_snapshot or {}).items()
+                                if not key.startswith("memory_")},
+                clarification_context=context, work_id=work_id,
             )
             session.add(run)
             await session.flush()
@@ -735,6 +810,30 @@ class ChatStore:
             conversation = (
                 await session.scalars(select(Conversation).where(Conversation.id == run.conversation_id))
             ).one()
+            if source_id := (run.agent_snapshot or {}).get("regenerate_from"):
+                # 不能把原回答之后的对话或包含后续内容的历史摘要带入重答。
+                source_answer = (await session.scalars(select(Message).where(
+                    Message.run_id == UUID(str(source_id)), Message.conversation_id == conversation.id,
+                ))).one()
+                question = (await session.scalars(select(Message).where(
+                    Message.conversation_id == conversation.id, Message.sequence == run.input_sequence,
+                ))).one()
+                original, images = await self._attachment_history(
+                    session, run.input_sequence, conversation, [question, source_answer],
+                )
+                # 将原文保留为一轮有角色的对话，避免把其中的查询要求误解为这次的新指令。
+                prompt = (
+                    "请基于上面这份回答，给原问题重新写一版完整、独立的答复。"
+                    "沿用原回答已有的材料和当时的结果，保留明确的数值、时间口径和格式要求，"
+                    "检查推导并补足遗漏。若涉及查询，请说明依据的是原回答时的数据。"
+                    "本次只改写，不调用工具，不再执行原操作，不宣称重新查证或操作成功。"
+                    "没有依据的细节不补造，不新增引用编号。直接给出正文。"
+                )
+                return ContextState(
+                    run_id, "", 0, conversation.summary_version,
+                    [*original, ContextMessage(run.input_sequence, "user", prompt)],
+                    question.content, images, regenerating=True,
+                )
             rows = list(
                 await session.scalars(
                     select(Message)

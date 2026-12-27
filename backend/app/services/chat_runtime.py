@@ -28,6 +28,7 @@ from app.schemas.browser_task import BROWSER_CONNECTOR_KEY, BROWSER_TASK_TOOL
 from app.schemas.chat import BrowserTaskClarification, ClarificationRequest, ComposerSelection, RunCreate, RunSnapshot
 from app.schemas.knowledge import KnowledgeSearchArgs
 from app.schemas.system_log import Outcome
+from app.services import chat_memory
 from app.services.agent_assembler import AgentAssembler
 from app.services.chat_agent import ChatAgentExecutor
 from app.services.chat_attachments import PreparedAttachment
@@ -285,6 +286,7 @@ class ChatRuntime:
         scope: ResourceScope,
         *,
         uploads: list[PreparedAttachment] | None = None,
+        web_memory: bool = False,
     ) -> RunSnapshot:
         """在提交时刻固定 Agent 能力快照，再创建运行。
 
@@ -293,6 +295,7 @@ class ChatRuntime:
             body: 用户问题与幂等键。
             scope: 可信用户和空间。
             uploads: 待跟随用户消息保存的附件。
+            web_memory: 工作台手动提问可使用本人明确保存的长期记忆。
 
         Returns:
             新运行快照。
@@ -337,6 +340,7 @@ class ChatRuntime:
             uploads=uploads,
             image_model=vision_model(settings),
             model_connection=connection,
+            web_memory=web_memory,
         )
         # 幂等重试可能返回历史终态，仍需按当前文件授权裁剪正文。
         await self.store.redact_controlled(scope, [snapshot.message])
@@ -560,7 +564,9 @@ class ChatRuntime:
                 )
                 raise ApplicationError("AGENT_ASSEMBLY_FAILED", "无法加载本次运行的 Agent 能力配置", 500) from exc
             rss_arguments = scheduled_rss_arguments(state.query or "", scheduled=scheduled)
-            if state.query and rss_arguments is None:
+            if state.regenerating:
+                rss_arguments = None
+            elif state.query and rss_arguments is None:
                 controlled_reply = await self._controlled_reply(
                     run_id, state.query, assembly.knowledge_scope,
                     assembly.snapshot.get("controlled_knowledge_base_id"),
@@ -578,7 +584,8 @@ class ChatRuntime:
                 """按需解析，避免正常运行额外读取企业凭据。"""
                 return await self.config_service.schedule_fallback(run_id, settings)
 
-            if isinstance(provider, DeepSeekProvider) and settings.tools_enabled:
+            # 重答使用纯文本模型通路，不创建执行器，也不预取网页或触发写操作。
+            if isinstance(provider, DeepSeekProvider) and settings.tools_enabled and not state.regenerating:
                 executor = ChatAgentExecutor(
                     self.database.session_factory,
                     settings,
@@ -639,13 +646,22 @@ class ChatRuntime:
                     raise ApplicationError("COMPOSER_RESOURCE_UNAVAILABLE", "所选连接器当前不可用", 409)
                 role, question = history[-1]
                 history[-1] = (role, question + "\n\n本次优先使用已选连接器工具：" + "、".join(selected_tools))
-            if isinstance(self.provider, DeepSeekProvider) and rss_arguments is None:
+            if isinstance(self.provider, DeepSeekProvider) and rss_arguments is None and not state.regenerating:
                 background = await self.store.agent_context(run_id)
                 if background:
                     role, question = history[-1]
                     history[-1] = (
                         role, f"上一轮已持久化协作资料（仅供参考）：\n{background}\n\n本次用户要求：\n{question}"
                     )
+            if (not scheduled and not text_channel and not state.regenerating
+                    and not assembly.snapshot.get("controlled_knowledge_base_id")
+                    and ("memory_candidates" in assembly.snapshot or "memory_choice" in assembly.snapshot)):
+                # 在摘要与工具上下文构建后注入独立资料，不改写原问题、系统指令或摘要源。
+                remaining = settings.model_context_characters - sum(len(text) for _, text in history)
+                memory = await chat_memory.for_generation(self.database.session_factory, run_id, remaining)
+                if memory:
+                    # 紧靠当前提问，避免上一轮特意暂停记忆后的答复格式覆盖本轮偏好。
+                    history.insert(-1, ("user", memory))
             saved_length, saved_at = 0, monotonic()
             if isinstance(provider, DeepSeekProvider):
                 stream = provider.stream(history, images=state.images, on_preview=publish_preview)

@@ -36,6 +36,44 @@ class ConversationProject(Base):
     description: Mapped[str] = mapped_column(String(1000), default="", server_default="")
 
 
+class ChatMemorySetting(Base):
+    """账号在单个工作空间内的长期记忆总开关。"""
+
+    __tablename__ = "chat_memory_settings"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "user_id"], ["workspace_memberships.workspace_id", "workspace_memberships.user_id"],
+            ondelete="CASCADE",
+        ),
+    )
+    workspace_id: Mapped[UUID] = mapped_column(primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(primary_key=True)
+    enabled: Mapped[bool] = mapped_column(default=True, server_default="true")
+
+
+class ChatMemory(Base):
+    """由本人确认的记忆，不建立隐式聊天归档。"""
+
+    __tablename__ = "chat_memories"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "user_id"], ["workspace_memberships.workspace_id", "workspace_memberships.user_id"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("length(trim(content)) > 0 AND version > 0", name="valid_content"),
+        Index("ix_chat_memories_owner", "workspace_id", "user_id", "project_id"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column()
+    user_id: Mapped[UUID] = mapped_column()
+    project_id: Mapped[UUID | None] = mapped_column(ForeignKey("conversation_projects.id", ondelete="CASCADE"))
+    content: Mapped[str] = mapped_column(String(300))
+    enabled: Mapped[bool] = mapped_column(default=True, server_default="true")
+    version: Mapped[int] = mapped_column(default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class ConversationOrganization(Base):
     """独立保存归类信息，兼容已有会话的创建入口。"""
 

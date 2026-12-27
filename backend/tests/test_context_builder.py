@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -62,6 +63,19 @@ async def test_short_context_and_persisted_summary_reused() -> None:
     history = await context.build(state)
     assert history[0] == ("user", SUMMARY_PREFIX + "旧项目约定")
     assert history[-1] == ("user", "当前问题")
+    provider.summarize.assert_not_awaited()
+    store.save_summary.assert_not_awaited()
+
+
+async def test_regeneration_does_not_replace_conversation_summary() -> None:
+    """单轮重答越过摘要触发线时保留原文，同时仍然检查模型硬上限。"""
+    context, store, provider = builder()
+    state = replace(make_state(1, current="改写" * 300), regenerating=True)
+    history = await context.build(state)
+    assert history == [(item.role, item.content) for item in state.messages]
+    with pytest.raises(ApplicationError) as error:
+        await context.build(replace(make_state(1, current="超长" * 500), regenerating=True))
+    assert error.value.code == "CONTEXT_TOO_LONG"
     provider.summarize.assert_not_awaited()
     store.save_summary.assert_not_awaited()
 

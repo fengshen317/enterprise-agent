@@ -12,6 +12,7 @@ import { getConnector, savePersonalAccount, type ConnectorDetail } from '../api/
 import { activatePersonalModel, listPersonalModels } from '../api/personalModels'
 
 import * as api from '../api/chat'
+import * as memoryApi from '../api/chatMemory'
 import * as workApi from '../api/chatWork'
 import type { ChatWork } from '../api/chatWork'
 import { ApiError } from '../api/client'
@@ -25,6 +26,9 @@ import { getToolCalls, type ToolCall } from '../api/tools'
 import { useAuthStore } from '../stores/auth'
 
 vi.mock('../api/agents', () => ({ listAgents: vi.fn() }))
+vi.mock('../api/chatMemory', async original => ({
+  ...await original<typeof import('../api/chatMemory')>(), getMemories: vi.fn(), saveMemory: vi.fn(),
+}))
 vi.mock('../api/browser', () => ({
   createBrowserPairing: vi.fn(), getBrowserCapabilities: vi.fn(), listLocalBrowserResults: vi.fn(),
   getBrowserTask: vi.fn(), setBrowserTaskMode: vi.fn(), executeBrowserTask: vi.fn(),
@@ -220,7 +224,7 @@ it('从同一次失败运行重试并连接新运行，保留聊天草稿', asyn
   expect(api.createRun).not.toHaveBeenCalled()
   expect(api.watchRun).toHaveBeenCalledWith('r2', expect.any(Function), expect.any(Function))
   expect(wrapper.get('.chat-work-progress').element.closest('article')?.textContent).toContain('部分内容')
-  expect(wrapper.get('.chat__pending').text()).toBe('待处理')
+  expect(wrapper.find('.chat__pending').exists()).toBe(false)
   expect(composer.element.value).toBe('还在编辑的另一条问题')
   wrapper.unmount()
 })
@@ -389,7 +393,7 @@ it('通过聊天工具配对本机扩展，并把读取结果追加到现有草�
   const composer = wrapper.get<HTMLTextAreaElement>('.chat-composer textarea')
   await composer.setValue('已有问题')
   await wrapper.get('[aria-label="更多功能"]').trigger('click')
-  await wrapper.get('.chat-composer__panel button[aria-haspopup="dialog"]').trigger('click')
+  await wrapper.findAll('.chat-composer__panel button').find(button => button.text() === '浏览器读取')!.trigger('click')
   await flushPromises()
   const panel = wrapper.get('dialog')
   expect(panel.get('td').text()).toBe('已启用')
@@ -732,6 +736,29 @@ it('材料页的引用进入目标会话草稿，刷新链接不会反复添加'
   wrapper.unmount()
 })
 
+it('回看上文时流式回答不抢滚动位置，点击回到底部后继续跟随', async () => {
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [first, current.message], has_more: false, active_run_id: 'r2' })
+  vi.mocked(api.getRun).mockResolvedValue(current)
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat/c1')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  const transcript = wrapper.get<HTMLElement>('.chat__transcript')
+  Object.defineProperties(transcript.element, { scrollHeight: { value: 1200 }, clientHeight: { value: 400 } })
+  transcript.element.scrollTop = 180
+  await transcript.trigger('scroll')
+  const receive = vi.mocked(api.watchRun).mock.calls[0]![1]
+  receive({ ...current, message: { ...current.message, content: '下一段' } })
+  await flushPromises()
+  expect(transcript.element.scrollTop).toBe(180)
+  await wrapper.get('button[aria-label="回到底部"]').trigger('click')
+  await flushPromises()
+  expect(transcript.element.scrollTop).toBeGreaterThanOrEqual(800)
+  expect(wrapper.find('button[aria-label="回到底部"]').exists()).toBe(false)
+  expect(wrapper.find('.chat__knowledge-pick').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it('恢复后展示当前待审批步骤，执行后切换到下一张审批卡', async () => {
   const approval: Approval = {
     id: 'a1', run_id: 'r2', tool_call_id: 't1', tool_name: 'create_private_skill', tool_version: 1,
@@ -801,73 +828,238 @@ it('恢复数据库历史，提交追问并停止生成', async () => {
   wrapper.unmount()
 })
 
-it('右上角实时展示当前轮的计划和子 Agent，收起后继续轮询，旧轮记录仍可展开', async () => {
+it('计划、子 Agent 和工具统一在回答内，收起继续轮询，旧轮记录独立', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
   vi.mocked(api.getMessages).mockResolvedValue({ items: [first, old.message, current.message], has_more: false, active_run_id: 'r2' })
   const toolCalls = vi.mocked(getToolCalls)
-  toolCalls.mockImplementation(async id => id === 'r1' ? executionCalls(id, 'completed', '旧轮计划') : [{
-    id: 'progress', run_id: id, tool_name: 'report_progress', status: 'completed',
-    result: JSON.stringify({ message: '已收集附件' }), days: null, error_code: null, created_at: '', finished_at: null,
-  }])
+  toolCalls.mockImplementation(async id => executionCalls(id, id === 'r1' ? 'completed' : 'running', id === 'r1' ? '旧轮计划' : '当前计划'))
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
   await router.push('/chat/c1')
   const wrapper = mount(ChatView, { global: { plugins: [router] }, attachTo: document.body })
   await flushPromises()
-  const top = wrapper.get('.chat__top')
-  expect(top.find('[aria-label="本轮执行进度"]').exists()).toBe(false)
   const records = wrapper.findAll<HTMLDetailsElement>('.tool-calls')
-  records[1]!.element.open = false
-  await records[1]!.trigger('toggle')
-  toolCalls.mockImplementation(async id => executionCalls(id, id === 'r1' ? 'completed' : 'running', id === 'r1' ? '旧轮计划' : '当前计划'))
-  await vi.advanceTimersByTimeAsync(1000)
-  const progress = top.get('[aria-label="本轮执行进度"]')
-  const toggle = progress.get('button')
-  expect(toggle.attributes('aria-expanded')).toBe('true')
-  expect(progress.get('[aria-label="任务规划"]').text()).toContain('当前计划')
-  expect(progress.get('[aria-label="子 Agent 协作"]').text()).toContain('执行中')
-  expect(records[1]!.text()).not.toContain('当前计划')
-
-  await toggle.trigger('click')
+  const latest = records[1]!
+  expect(latest.element.open).toBe(false)
+  expect(latest.get('summary').text()).toContain('计划 0/1')
+  expect(latest.get('[aria-label="工作计划"]').text()).toContain('当前计划')
+  expect(latest.get('[aria-label="子 Agent 协作"]').text()).toContain('执行中')
   toolCalls.mockImplementation(async id => executionCalls(id, 'completed', id === 'r1' ? '旧轮计划' : '当前计划'))
   await vi.advanceTimersByTimeAsync(1000)
-  expect(toggle.attributes('aria-expanded')).toBe('false')
-  expect(toggle.text()).toContain('规划 1/1')
-  await toggle.trigger('click')
-  expect(progress.get('[aria-label="子 Agent 协作"]').text()).toContain('已完成')
+  expect(latest.element.open).toBe(false)
+  expect(latest.get('summary').text()).toContain('计划 1/1')
+  latest.element.open = true
+  await latest.trigger('toggle')
   vi.mocked(api.watchRun).mock.calls[0]![1]({
     run: { ...current.run, status: 'completed' }, message: { ...current.message, status: 'completed' },
   })
   await flushPromises()
-  expect(toggle.attributes('aria-expanded')).toBe('true')
+  expect(latest.element.open).toBe(true)
+  expect(latest.get('[aria-label="子 Agent 协作"]').text()).toContain('已完成')
   records[0]!.element.open = true
   await records[0]!.trigger('toggle')
   await flushPromises()
   expect(records[0]!.text()).toContain('旧轮计划')
-  expect(progress.text()).not.toContain('旧轮计划')
-  await progress.get('[aria-label="任务规划"]').trigger('keydown', { key: 'Escape' })
-  expect(toggle.attributes('aria-expanded')).toBe('false')
-  expect(document.activeElement).toBe(toggle.element)
-
+  expect(latest.text()).not.toContain('旧轮计划')
+  await latest.get('[aria-label="工作计划"]').trigger('keydown', { key: 'Escape' })
+  expect(latest.element.open).toBe(false)
+  expect(document.activeElement).toBe(latest.get('summary').element)
   vi.mocked(api.getMessages).mockResolvedValue({ items: [], has_more: false, active_run_id: null })
   await router.push('/chat/c2')
   await flushPromises()
-  expect(top.find('[aria-label="本轮执行进度"]').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain('当前计划')
   wrapper.unmount()
 })
 
-it('刷新已结束的对话后，可以从右上角查看最后一轮的执行进度', async () => {
+it('刷新后从回答内展开计划，已读取的执行记录不重复请求', async () => {
   vi.mocked(getToolCalls).mockResolvedValue(executionCalls('r1', 'failed', '已保存的计划'))
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
   await router.push('/chat/c1')
   const wrapper = mount(ChatView, { global: { plugins: [router] } })
   await flushPromises()
-  const progress = wrapper.get('.chat__top [aria-label="本轮执行进度"]')
-  const toggle = progress.get('button')
-  expect(toggle.attributes('aria-expanded')).toBe('false')
-  await toggle.trigger('click')
+  const progress = wrapper.get<HTMLDetailsElement>('.tool-calls')
+  expect(progress.element.open).toBe(false)
+  progress.element.open = true
+  await progress.trigger('toggle')
   expect(progress.text()).toContain('已保存的计划')
   expect(progress.get('[aria-label="子 Agent 协作"]').text()).toContain('失败')
   expect(getToolCalls).toHaveBeenCalledTimes(1)
+  wrapper.unmount()
+})
+
+const note = { id: 'memo1', project_id: 'p1', content: '请列出环比', version: 1, enabled: true, updated_at: '' }
+const memories = { enabled: true, items: [note], project_id: 'p1', project_name: '周报',
+  max_active: 4, max_per_scope: 20, max_content: 300 }
+async function memoryChat(path: string) {
+  vi.mocked(memoryApi.getMemories).mockResolvedValue(memories)
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push(path)
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  return { wrapper, router }
+}
+
+it('在项目新对话中发起记忆请求先预览，取消保留草稿，确认才保存且不创建空对话', async () => {
+  const { wrapper } = await memoryChat('/chat?project_id=p1')
+  const composer = wrapper.get('form.chat-composer')
+  const textarea = composer.get('textarea')
+  await textarea.setValue('请记住：请列出环比')
+  await composer.trigger('submit')
+  await flushPromises()
+  expect(memoryApi.getMemories).toHaveBeenCalledWith('', 'p1')
+  expect(wrapper.get('dialog textarea').element).toHaveProperty('value', note.content)
+  expect(memoryApi.saveMemory).not.toHaveBeenCalled()
+  await wrapper.get('[aria-label="关闭弹窗"]').trigger('click')
+  expect(textarea.element.value).toBe('请记住：请列出环比')
+  vi.mocked(memoryApi.saveMemory).mockResolvedValue(note)
+  await composer.trigger('submit')
+  await flushPromises()
+  await wrapper.get('dialog form').trigger('submit')
+  await flushPromises()
+  expect(memoryApi.saveMemory).toHaveBeenCalledWith({ project_id: 'p1', content: note.content })
+  expect(textarea.element.value).toBe('')
+  expect(wrapper.text()).toContain('已保存项目记忆')
+  expect(api.createConversation).not.toHaveBeenCalled()
+  expect(api.createRun).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('询问是否记住和仅发送原问题都不会写入记忆，选择原问题时草稿与确认框一致', async () => {
+  const { wrapper } = await memoryChat('/chat/c1')
+  const composer = wrapper.get('form.chat-composer')
+  vi.mocked(api.createRun).mockRejectedValue(new Error('测试保留草稿'))
+  await composer.get('textarea').setValue('记住我的偏好了吗？')
+  await composer.trigger('submit')
+  await flushPromises()
+  expect(memoryApi.getMemories).not.toHaveBeenCalled()
+  expect(api.createRun).toHaveBeenCalledTimes(1)
+  await composer.get('textarea').setValue('请记住：临时约定')
+  await composer.trigger('submit')
+  await flushPromises()
+  const justSend = wrapper.findAll('dialog button').find(item => item.text() === '仅发送原问题')!
+  await wrapper.get('dialog textarea').setValue('另一个草稿')
+  expect(justSend.attributes('disabled')).toBeDefined()
+  await wrapper.get('dialog textarea').setValue('临时约定')
+  await justSend.trigger('click')
+  await flushPromises()
+  expect(api.createRun).toHaveBeenLastCalledWith('c1', '请记住：临时约定', expect.any(String))
+  expect(memoryApi.saveMemory).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('回看项目记忆并只排除一轮，失败重试保持选择，受理后自动恢复', async () => {
+  const message: Message = { ...old.message, memory_refs: [{ id: note.id, scope: 'project', version: 1 }] }
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [first, message], has_more: false, active_run_id: null })
+  vi.mocked(api.getRun).mockResolvedValue({ ...old, message })
+  const { wrapper } = await memoryChat('/chat/c1')
+  expect(memoryApi.getMemories).not.toHaveBeenCalled()
+  await wrapper.get('[aria-label="保存为记忆"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('dialog textarea').element).toHaveProperty('value', first.content)
+  await wrapper.get('[aria-label="关闭弹窗"]').trigger('click')
+  expect(wrapper.get('.answer-message__memory').text()).toContain('已用项目记忆 · 1')
+  await wrapper.get('.answer-message__memory').trigger('click')
+  await flushPromises()
+  await wrapper.get('[aria-label="下次提问使用记忆 1"]').setValue(false)
+  await wrapper.findAll('button').find(item => item.text() === '应用到下次提问')!.trigger('click')
+  vi.mocked(api.createRun).mockRejectedValueOnce(new Error('超时')).mockResolvedValueOnce(old)
+  const composer = wrapper.get('form.chat-composer')
+  await composer.get('textarea').setValue('继续整理')
+  await composer.trigger('submit')
+  await flushPromises()
+  expect(api.createRun).toHaveBeenCalledWith('c1', '继续整理', expect.any(String), [], undefined,
+    undefined, undefined, { excluded_ids: [note.id] })
+  expect(composer.text()).toContain('本次排除 1 条')
+  await composer.trigger('submit')
+  await flushPromises()
+  expect(vi.mocked(api.createRun).mock.calls[1]).toEqual(vi.mocked(api.createRun).mock.calls[0])
+  expect(composer.text()).not.toContain('本次排除')
+  wrapper.unmount()
+})
+
+it('从工具菜单暂停下一轮，切换项目时不携带上个项目的选择', async () => {
+  const { wrapper, router } = await memoryChat('/chat?project_id=p1')
+  const click = (text: string) => wrapper.findAll('button').find(item => item.text() === text)!.trigger('click')
+  await wrapper.get('[aria-label="更多功能"]').trigger('click')
+  await click('长期记忆')
+  await flushPromises()
+  await click('仅调整下次提问')
+  await wrapper.get('.chat-memory__pause input').setValue(true)
+  await click('应用到下次提问')
+  expect(wrapper.text()).toContain('本次不用记忆')
+  await router.push('/chat?project_id=p2')
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('本次不用记忆')
+  wrapper.unmount()
+})
+
+it('对话顶部的新对话沿用服务器确认的项目，项目首页草稿与未分类隔离', async () => {
+  vi.mocked(api.getMessages).mockResolvedValue({ title: '产量', project_name: '生产', project_id: 'p1',
+    items: [first, old.message], has_more: false, active_run_id: null })
+  const target = document.createElement('div')
+  target.id = 'chat-new-target'
+  document.body.appendChild(target)
+  const { wrapper, router } = await memoryChat('/chat/c1?project_id=p2')
+  try {
+    expect(target.querySelector('a')?.getAttribute('href')).toBe('/chat?project_id=p1')
+    expect(wrapper.text()).toContain('生产')
+    await router.push('/chat?project_id=p1')
+    await flushPromises()
+    const input = wrapper.get('.chat-composer textarea')
+    await input.setValue('请记住：只属于这个项目')
+    await router.push('/chat')
+    await flushPromises()
+    expect(input.element).toHaveProperty('value', '')
+    await router.push('/chat?project_id=p1')
+    await flushPromises()
+    expect(input.element).toHaveProperty('value', '请记住：只属于这个项目')
+  } finally {
+    wrapper.unmount()
+    target.remove()
+  }
+})
+
+it('编辑原问题保留原话和草稿，明确提交后作为新一轮发送', async () => {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat/c1')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  const draft = wrapper.get('textarea')
+  await draft.setValue('继续保留的草稿')
+  await wrapper.get('[aria-label="编辑问题"]').trigger('click')
+  const editor = wrapper.get<HTMLTextAreaElement>('[aria-label="修改问题"]')
+  expect(editor.element.value).toBe('旧问题')
+  await editor.setValue('编辑后的问题')
+  expect(api.createRun).not.toHaveBeenCalled()
+  vi.mocked(api.createRun).mockRejectedValueOnce(new Error('重试测试'))
+  await wrapper.get('.question-message__submit').trigger('click')
+  await flushPromises()
+  expect(api.createRun).toHaveBeenCalledWith('c1', '编辑后的问题', expect.any(String))
+  expect(editor.element.value).toBe('编辑后的问题')
+  expect(draft.element.value).toBe('继续保留的草稿')
+  await editor.trigger('keydown', { key: 'Escape' })
+  expect(wrapper.text()).toContain('旧问题')
+  wrapper.unmount()
+})
+
+it('重答使用来源轮次和原附件，不混用未发送草稿，重试复用标识', async () => {
+  const message = { ...old.message, can_regenerate: true,
+    execution: { input_sequence: 1, continued_from: null, has_activity: false, started_at: null, finished_at: null } }
+  vi.mocked(api.getMessages).mockResolvedValue({ items: [{ ...first, attachments: [imageAttachment] }, message], has_more: false, active_run_id: null })
+  vi.mocked(api.getRun).mockResolvedValue({ ...old, message })
+  vi.mocked(api.createRun).mockRejectedValue(new Error('模拟断线'))
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat/c1')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  await wrapper.get('textarea').setValue('另一个问题')
+  const button = wrapper.get('[aria-label="重新生成"]')
+  await button.trigger('click')
+  await flushPromises()
+  await button.trigger('click')
+  await flushPromises()
+  expect(api.createRun).toHaveBeenCalledWith('c1', first.content, expect.any(String), ['f1'], undefined, undefined, 'r1')
+  expect(vi.mocked(api.createRun).mock.calls[0]?.[2]).toBe(vi.mocked(api.createRun).mock.calls[1]?.[2])
+  expect(wrapper.get('textarea').element.value).toBe('另一个问题')
   wrapper.unmount()
 })
 
@@ -1057,6 +1249,51 @@ it('从知识库进入时将可撤销的范围随问答提交', async () => {
   await flushPromises()
   expect(router.currentRoute.value.fullPath).toBe('/chat/c1')
   expect(wrapper.find('[aria-label="问答知识库"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('知识库服务未启用时资料范围提示原因，不向停用的接口发送请求', async () => {
+  vi.mocked(composerApi.getComposerOptions).mockResolvedValue({
+    skills: [], connectors: [], capacity: 1000, knowledge_available: false,
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat', component: ChatView }] })
+  await router.push('/chat')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  await wrapper.get('[aria-label="更多功能"]').trigger('click')
+  await wrapper.findAll('button').find(button => button.text().includes('资料范围 ·'))!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('知识库未启用')
+  expect(wrapper.text()).toContain('整理成表格')
+  expect(wrapper.text()).not.toContain('检索知识库')
+  expect(listAllKnowledgeBases).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('资料读取失败可单独重试，空列表显示提示，切换工作空间后不显示旧选项', async () => {
+  vi.mocked(listAllKnowledgeBases).mockRejectedValueOnce(new Error('超时'))
+    .mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'lib', name: '历史库', status: 'ready' } as KnowledgeBase])
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat', component: ChatView }] })
+  await router.push('/chat')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  async function openScope() {
+    await wrapper.get('[aria-label="更多功能"]').trigger('click')
+    await wrapper.findAll('button').find(button => button.text().includes('资料范围 ·'))!.trigger('click')
+    await flushPromises()
+  }
+  await openScope()
+  expect(wrapper.text()).toContain('无法读取可用知识库')
+  await wrapper.findAll('button').find(button => button.text() === '重试')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('暂无可选知识库')
+  await wrapper.get('.chat__choice').trigger('click')
+  await flushPromises()
+  await openScope()
+  expect(wrapper.text()).toContain('历史库')
+  useAuthStore().selectedWorkspaceId = 'w2'
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('历史库')
   wrapper.unmount()
 })
 
@@ -1258,13 +1495,18 @@ it('历史报表加载失败后可重试并查看表格、源文件及原始 Pyt
   await flushPromises()
   expect(getChatReport).toHaveBeenCalledTimes(2)
   expect(getChatReport).toHaveBeenCalledWith('c1', reportRef.id)
+  await card.get('.answer-table__plot').trigger('click')
   expect(card.find('report-chart-stub').exists()).toBe(true)
+  await card.get('button[aria-pressed="false"]').trigger('click')
   expect(card.get('[role="region"]').attributes('tabindex')).toBe('0')
   expect(card.get('th').attributes('scope')).toBe('col')
   expect(card.get('td').text()).toBe('一月 <img src=x>')
   expect(card.find('img, script').exists()).toBe(false)
   expect(card.text()).toContain('销量.csv')
   expect(card.get('pre > code').element.textContent).toBe(report.code)
+  expect(card.get('.markdown-body__copy').text()).toBe('复制代码')
+  await card.get('.markdown-body__wrap').trigger('click')
+  expect(card.get('pre').classes()).toContain('markdown-body__wrapped')
   wrapper.unmount()
 })
 

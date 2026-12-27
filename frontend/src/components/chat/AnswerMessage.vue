@@ -20,13 +20,17 @@ const props = defineProps<{
   statusLabel?: string
   followUpDisabled: boolean
   clarificationDisabled?: boolean
-  progressTarget?: HTMLElement | null
+  hasWork?: boolean
+  canRegenerate?: boolean
+  regenerateDisabled?: boolean
   reuseFilesDisabled: boolean
   draftFileIds: ReadonlySet<string>
 }>()
 const emit = defineEmits<{
   sources: [chunks: SourceChunk[], index: number | null, trigger: HTMLElement]
   followUp: []
+  memory: []
+  regenerate: []
   answer: [value: ClarificationAnswer]
   reuseFile: [file: ChatAttachment]
 }>()
@@ -35,6 +39,13 @@ const hasInlineCitation = computed(() => /\[[1-9]\d*\]/.test(props.message.conte
 const indices = computed(() => chunks.value.map(chunk => chunk.index))
 const copyStatus = ref('')
 const terminal = computed(() => props.message.status !== 'streaming')
+const memoryLabel = computed(() => {
+  const refs = props.message.memory_refs
+  if (!refs?.length) return props.message.memory_skipped ? '本次未用记忆' : ''
+  const scope = refs.every(ref => ref.scope === 'project') ? '项目'
+    : refs.every(ref => ref.scope === 'personal') ? '个人' : ''
+  return '已用' + scope + '记忆 · ' + refs.length
+})
 const answerContent = computed(() => props.message.content.trim() === props.message.clarification?.question
   ? '' : props.message.content)
 const timestamp = computed(() => Date.parse(props.message.created_at ?? ''))
@@ -80,10 +91,20 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
       aria-hidden="true"
     ><i /><i /><i /></span>
     <strong>{{ message.agent_name || '序列助手' }}</strong>
+    <button
+      v-if="memoryLabel"
+      type="button"
+      class="answer-message__memory"
+      title="查看本次提供给模型的记忆，调整下次提问"
+      aria-haspopup="dialog"
+      @click="emit('memory')"
+    >
+      {{ memoryLabel }} <span aria-hidden="true">›</span>
+    </button>
     <span
-      v-if="message.model || run?.model"
+      v-if="message.regenerated_from"
       class="answer-message__model"
-    >{{ message.model || run?.model }}</span>
+    >仅重答，未重新执行工具</span>
   </header>
   <div
     v-if="message.run_id && (!activityContinues || hasInlineCitation)"
@@ -98,12 +119,17 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
       :input-attachments="inputAttachments"
       :clarification="message.clarification"
       :summary="status"
-      :progress-target="progressTarget"
+      :has-work="hasWork"
       :preload="Boolean(run) || hasInlineCitation"
       @auto-chunks="chunks = $event"
-    />
+    >
+      <slot name="work-progress" />
+    </ToolCallList>
   </div>
-  <slot name="work-progress" />
+  <slot
+    v-if="!message.run_id || activityContinues"
+    name="work-progress"
+  />
   <p
     v-if="message.status === 'interrupted'"
     class="answer-message__notice"
@@ -201,9 +227,33 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
     <button
       v-if="answerContent"
       type="button"
+      aria-label="复制回答"
+      title="复制回答"
       @click="copy"
     >
-      复制
+      <svg
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+      ><rect
+        x="8"
+        y="8"
+        width="13"
+        height="13"
+        rx="3"
+      /><path d="M4 16a2 2 0 0 1-1-2V6a3 3 0 0 1 3-3h8a2 2 0 0 1 2 1" /></svg>
+    </button>
+    <button
+      v-if="canRegenerate && terminal && !activityContinues"
+      type="button"
+      aria-label="重新生成"
+      title="根据原问题和回答重新生成，不重新调用工具"
+      :disabled="regenerateDisabled"
+      @click="emit('regenerate')"
+    >
+      <svg
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+      ><path d="M20 10a8 8 0 0 0-14-3l-2 3m0-6v6h6M4 14a8 8 0 0 0 14 3l2-3m0 6v-6h-6" /></svg>
     </button>
     <button
       v-if="answerContent || message.reports?.length"
@@ -211,12 +261,19 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
       :disabled="followUpDisabled"
       @click="emit('followUp')"
     >
-      基于此回答追问
+      <svg
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+      ><path d="m10 6-6 6 6 6M4 12h10q6 0 6 7" /></svg>
+      <span>基于此回答追问</span>
     </button>
     <slot name="actions" />
     <details v-if="message.run_id">
       <summary>更多</summary>
       <div class="answer-message__run-id">
+        <div v-if="message.model || run?.model">
+          模型 {{ message.model || run?.model }}
+        </div>
         运行编号 <code>{{ message.run_id }}</code>
       </div>
     </details>
@@ -237,22 +294,42 @@ watch(() => props.message.run_id, () => { chunks.value = [] })
 <style scoped lang="scss">
 @use '../../styles/variables' as *;
 .answer-message {
-  &__heading { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; color: $ink; font-size: 15px; }
+  &__heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; color: $ink; font-size: 14px; }
+  &__heading strong { overflow-wrap: anywhere; font-weight: 600; }
+  &__memory {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; min-height: 26px; border: 0;
+    border-radius: 8px; color: $muted; background: transparent; font-size: 12px; cursor: pointer;
+    &:hover, &:focus-visible { color: $ink; background: $sidebar; }
+    span { font-size: 16px; line-height: 1; }
+  }
   &__model { color: $muted; font-size: 12px; overflow-wrap: anywhere; }
   &__avatar { display: grid; align-content: center; gap: 2px; width: 24px; height: 24px; }
   &__avatar i { width: 12px; height: 4px; background: $green; }
   &__avatar i:first-child { margin-left: 9px; }
   &__avatar i:nth-child(2) { margin-left: 5px; }
-  &__body { font-size: 15px; }
+  &__body.markdown-body {
+    font-size: clamp(15px, 1.2vw, 16px); line-height: 1.8;
+    :deep(h1), :deep(h2) { font-size: clamp(19px, 2.1vw, 23px); font-weight: 600; margin-block: 24px 10px; }
+    :deep(h3) { font-weight: 600; font-size: 17px; }
+    :deep(> :first-child), :deep(.markdown-body__fragment:first-child > :first-child) { margin-block-start: 0; }
+    :deep(p) { margin-bottom: 14px; }
+    :deep(p:last-child) { margin-bottom: 0; }
+    :deep(li) { margin: 6px 0; }
+    :deep(:not(pre) > code) { font-size: .88em; padding: 2px 5px; border-radius: 5px; }
+  }
   &__notice { margin: 0 0 8px; color: $log-warning; font-size: 12px; }
   &__sources { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 0; margin: 8px 0 0; list-style: none; }
   &__sources button { border: 0; padding: 4px 0; background: transparent; color: $green; font-size: 13px; text-align: start; overflow-wrap: anywhere; }
   &__sources button:hover { text-decoration: underline; }
   &__files { display: grid; gap: 6px; min-width: 0; margin-top: 14px; }
   &__files h3 { margin: 0; color: $ink; font-size: 13px; font-weight: 600; }
-  &__footer { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; margin-top: 14px; color: $muted; font-size: 12px; }
-  &__footer button { border: 0; padding: 4px 0; background: none; color: $green; font: inherit; }
-  &__footer :is(button:not(:disabled), summary):hover { text-decoration: underline; }
+  &__footer { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin: 10px 0 0 -6px; color: $muted; font-size: 13px; }
+  &__footer :is(button, summary) { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; border: 0; border-radius: 8px; padding: 4px 7px; background: none; color: inherit; font: inherit; }
+  &__footer :is(button:not(:disabled), summary):hover { background: $sidebar; color: $ink; }
+  &__footer svg { width: 17px; height: 17px; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+  &__footer details[open] { flex: 1 1 100%; }
+  &__footer details[open] summary { color: $ink; }
+  &__run-id { padding: 5px 8px; font-size: 12px; }
   &__footer button:disabled { color: $muted; opacity: 0.65; }
   &__footer summary { cursor: pointer; }
   &__meta { margin-inline-start: auto; display: flex; flex-wrap: wrap; gap: 4px 10px; overflow-wrap: anywhere; }

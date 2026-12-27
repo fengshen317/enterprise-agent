@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
 import { getChatReport, type ChatReport, type ChatReportRef } from '../../api/chatReports'
 import ReportChart from './ReportChart.vue'
+import MarkdownBody from '../MarkdownBody.vue'
+import AnswerTable from './AnswerTable.vue'
+import { reportGrid } from '../../utils/answerTables'
 
 const props = defineProps<{ conversationId: string; reportRef: ChatReportRef }>()
 const headingId = useId()
-const tableId = useId()
 const report = shallowRef<ChatReport>()
+const grid = computed(() => report.value && reportGrid(report.value))
 const error = ref('')
 let loadToken = 0
 
@@ -38,61 +41,29 @@ onBeforeUnmount(() => { loadToken++ })
       v-if="report"
       class="chat-report__content"
     >
-      <ReportChart
-        v-for="(chart, index) in report.charts"
-        :key="index"
-        :report="report"
-        :chart="chart"
-      />
-      <div class="chat-report__data">
-        <header class="chat-report__data-heading">
-          <h4 :id="tableId">
-            数据明细
-          </h4>
-          <span>{{ report.rows.length }} 行</span>
-        </header>
-        <div
-          v-if="report.columns.length"
-          class="chat-report__table"
-          role="region"
-          :aria-labelledby="tableId"
-          tabindex="0"
+      <AnswerTable
+        v-if="grid && grid.columns.length && grid.rows.length"
+        :grid="grid"
+        interactive
+      >
+        <template
+          v-if="report.charts.length"
+          #charts
         >
-          <table :aria-labelledby="tableId">
-            <thead>
-              <tr>
-                <th
-                  v-for="column in report.columns"
-                  :key="column"
-                  scope="col"
-                >
-                  {{ column }}
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="(row, rowIndex) in report.rows"
-                :key="rowIndex"
-              >
-                <td
-                  v-for="(cell, columnIndex) in row"
-                  :key="columnIndex"
-                  :class="{ 'chat-report__number': typeof cell === 'number' }"
-                >
-                  {{ cell ?? '—' }}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p
-          v-if="!report.rows.length"
-          class="chat-report__state"
-        >
-          没有符合条件的数据。
-        </p>
-      </div>
+          <ReportChart
+            v-for="(chart, index) in report.charts"
+            :key="index"
+            :report="report"
+            :chart="chart"
+          />
+        </template>
+      </AnswerTable>
+      <p
+        v-else
+        class="chat-report__state"
+      >
+        没有符合条件的数据。
+      </p>
       <details class="chat-report__details">
         <summary>计算说明</summary>
         <p v-if="report.explanation">
@@ -112,7 +83,13 @@ onBeforeUnmount(() => { loadToken++ })
       </details>
       <details class="chat-report__details">
         <summary>查看执行的 Python 代码</summary>
-        <pre tabindex="0"><code>{{ report.code }}</code></pre>
+        <MarkdownBody
+          class="chat-report__source"
+          :content="report.code"
+          python-source
+          enhance-blocks
+          can-copy-code
+        />
       </details>
     </div>
     <div
@@ -153,22 +130,6 @@ onBeforeUnmount(() => { loadToken++ })
   h3 { margin: 0; font-size: 16px; font-weight: 650; }
   h4 { margin: 0; font-size: 13px; font-weight: 600; }
   &__content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 12px; }
-  &__data-heading { display: flex; align-items: baseline; gap: 8px; margin: 0 0 6px; }
-  &__data-heading span { color: $muted; font-size: 12px; }
-  &__table {
-    max-height: 24rem;
-    overflow: auto;
-    border: 1px solid $line;
-    border-radius: $control-radius;
-    background: $surface;
-
-    table { min-width: 100%; width: max-content; border-spacing: 0; font-size: 13px; }
-    th, td { max-width: 18rem; padding: 7px 9px; border-bottom: 1px solid $line; text-align: start; }
-    th { position: sticky; z-index: 1; top: 0; background: $sidebar; font-weight: 600; }
-    tbody tr:nth-child(even) { background: $paper; }
-    tbody tr:last-child td { border-bottom: 0; }
-    td.chat-report__number { text-align: end; font-variant-numeric: tabular-nums; }
-  }
   &__details {
     border-top: 1px solid $line;
     padding-top: 9px;
@@ -177,21 +138,12 @@ onBeforeUnmount(() => { loadToken++ })
     summary { color: $green; cursor: pointer; }
     p { margin: 8px 0; white-space: pre-wrap; }
     ul { margin: 4px 0 0; padding-inline-start: 20px; }
-    pre {
-      max-height: 22rem;
-      margin: 8px 0 0;
-      padding: 10px 12px;
-      overflow: auto;
-      border-radius: $control-radius;
-      background: $ink;
-      color: $surface;
-      font: 12px/1.6 $log-mono;
-    }
-    code { font: inherit; }
+    .chat-report__source { margin-top: 8px; }
+    .chat-report__source :deep(pre) { max-height: 22rem; }
   }
   &__state { margin: 8px 0 0; color: $muted; font-size: 13px; }
   &__state--error { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; color: $log-error; }
   &__state button { padding: 0; border: 0; color: $green; background: none; text-decoration: underline; }
-  :is(summary, button, &__table, pre):focus-visible { outline: 2px solid $green; outline-offset: 2px; }
+  :is(summary, button, pre):focus-visible { outline: 2px solid $green; outline-offset: 2px; }
 }
 </style>

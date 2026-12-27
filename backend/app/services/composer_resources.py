@@ -23,11 +23,12 @@ class ComposerResources:
     skills: dict[UUID, SkillSnapshot]
     connectors: dict[str, str]
 
-    def options(self, capacity: int) -> ComposerOptions:
+    def options(self, capacity: int, *, knowledge_available: bool) -> ComposerOptions:
         """只向页面公开标识和展示名称。
 
         Args:
             capacity: 上下文的业务字符预算。
+            knowledge_available: 问答运行时是否装配了知识库服务，具体库的可见范围另行鉴权。
 
         Returns:
             可用选项列表。
@@ -36,6 +37,7 @@ class ComposerResources:
             skills=[ComposerOption(key=str(item.id), name=item.name) for item in self.skills.values()],
             connectors=[ComposerOption(key=key, name=name) for key, name in self.connectors.items()],
             capacity=capacity,
+            knowledge_available=knowledge_available,
         )
 
     def apply(self, assembly: AgentAssembly, selection: ComposerSelection, settings: Settings) -> dict[str, object]:

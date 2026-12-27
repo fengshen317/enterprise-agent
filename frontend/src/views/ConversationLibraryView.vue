@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import NavigationIcon from '../components/NavigationIcon.vue'
 import ChatDialog from '../components/chat/ChatDialog.vue'
+import ChatMemoryDialog from '../components/chat/ChatMemoryDialog.vue'
 import { useAuthStore } from '../stores/auth'
 import { listProjects, saveProject, searchConversations, updateConversation, type ConversationProject, type LibraryConversation } from '../api/conversationLibrary'
 
@@ -15,6 +16,7 @@ const query = ref('')
 const searchInput = ref<HTMLInputElement | null>(null)
 const status = computed(() => pinned.value ? 'active' : filter.value)
 const projectFilter = ref('')
+const memoryOpen = ref(false)
 const filter = ref('active')
 const pinned = computed(() => filter.value === 'pinned')
 function dayLabel(timestamp: string): string {
@@ -82,6 +84,7 @@ function filterChanged(): void {
 }
 watch([query, status, projectFilter, pinned], filterChanged)
 watch([() => auth.session?.user.id, () => auth.selectedWorkspaceId, projectId], () => {
+  memoryOpen.value = false
   revision++; items.value = []; projects.value = []; selected.value = null; projectForm.value = false
   query.value = ''; filter.value = 'active'; projectFilter.value = ''; page.value = 1
   clearTimeout(timer); void load()
@@ -145,6 +148,15 @@ async function turnPage(step: number): Promise<void> { page.value += step; await
         </p>
       </div>
       <div class="conversation-library__actions">
+        <button
+          v-if="currentProject"
+          type="button"
+          aria-label="项目记忆"
+          aria-haspopup="dialog"
+          @click="memoryOpen = true"
+        >
+          项目记忆
+        </button>
         <button
           v-if="currentProject"
           @click="openProject(true)"
@@ -263,6 +275,13 @@ async function turnPage(step: number): Promise<void> { page.value += step; await
         </button>
       </div>
     </footer>
+    <ChatMemoryDialog
+      v-if="memoryOpen && currentProject"
+      conversation-id=""
+      :project-id="currentProject.id"
+      manage-only
+      @close="memoryOpen = false"
+    />
     <ChatDialog
       v-if="selected || projectForm"
       :title="selected ? '管理对话' : editingProject ? '项目设置' : '新建项目'"

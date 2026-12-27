@@ -39,7 +39,9 @@ async def test_composer_scoped_choices_and_attachment_snapshot(
         assert skill.status_code == 201, skill.text
         skill_id = skill.json()["id"]
         choices = "/api/chat/composer-options"
-        assert not (await client.get(choices)).json()["skills"]
+        initial = (await client.get(choices)).json()
+        assert not initial["skills"]
+        assert initial["knowledge_available"] is False
         assert (await client.post(f"/api/skills/{skill_id}/publish", json={"version": 1})).status_code == 200
         assert (await client.get(choices)).json()["skills"] == [{"key": skill_id, "name": "逐项校对"}]
         agent = await client.post("/api/agents", json=agent_body())

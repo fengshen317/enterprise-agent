@@ -116,7 +116,9 @@ async def composer_options(
     assembly = await runtime.assembler.assemble(scope, agent_profile_id)
     async with runtime.database.session_factory() as session:
         resources = await available_resources(session, scope, assembly, runtime.settings)
-    return resources.options(runtime.settings.model_context_characters)
+    return resources.options(
+        runtime.settings.model_context_characters, knowledge_available=runtime.knowledge_service is not None,
+    )
 
 
 @router.get("/conversations/{conversation_id}/context")
@@ -303,7 +305,7 @@ async def _submit_run(
     scope: ResourceScope, uploads: list[PreparedAttachment] | None = None,
 ) -> RunSnapshot:
     """复用原有幂等、SSE 和诊断流程，事务提交后再生成。"""
-    snapshot = await runtime.create_run(conversation_id, body, scope, uploads=uploads)
+    snapshot = await runtime.create_run(conversation_id, body, scope, uploads=uploads, web_memory=True)
     if snapshot.run.status == "pending":
         request.state.diagnostic_run_id = snapshot.run.id
         runtime.schedule(snapshot.run.id, request.state.request_id)
@@ -500,6 +502,9 @@ async def run_trace(run_id: UUID, request: Request, scope: ScopeDependency, runt
     async with runtime.database.session_factory() as session:
         run = await session.scalar(select(Run).where(Run.id == run_id))
         snapshot = dict(run.agent_snapshot) if run is not None and isinstance(run.agent_snapshot, dict) else {}
+        # 轨迹只披露交给模型的版本引用，不暴露排队候选和主动排除的条目。
+        snapshot.pop("memory_candidates", None)
+        snapshot.pop("memory_choice", None)
     calls = await list_tool_calls(runtime.database.session_factory, run_id, scope)
     approvals = await approval_service(request).list_for_run(scope, run_id)
     return RunTrace(

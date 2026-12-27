@@ -1,7 +1,12 @@
 import { ApiError, requestJson } from './client'
 
 export interface ComposerOption { key: string; name: string }
-export interface ComposerOptions { skills: ComposerOption[]; connectors: ComposerOption[]; capacity: number }
+export interface ComposerOptions {
+  skills: ComposerOption[]
+  connectors: ComposerOption[]
+  capacity: number
+  knowledge_available?: boolean
+}
 export interface ComposerSelection { model?: string; skills?: string[]; connectors?: string[]; knowledge_base_id?: string }
 export interface ContextUsage {
   characters: number
@@ -21,7 +26,10 @@ export async function getComposerOptions(agentId: string | null): Promise<Compos
   const body = await requestJson('/api/chat/composer-options' + (agentId ? '?agent_profile_id=' + encodeURIComponent(agentId) : ''))
   if (!isRecord(body) || !isOptionList(body.skills) || !isOptionList(body.connectors)
     || typeof body.capacity !== 'number' || body.capacity <= 0) throw new ApiError('问答能力响应格式无效', 502)
-  return { skills: body.skills, connectors: body.connectors, capacity: body.capacity }
+  return {
+    skills: body.skills, connectors: body.connectors, capacity: body.capacity,
+    ...(typeof body.knowledge_available === 'boolean' ? { knowledge_available: body.knowledge_available } : {}),
+  }
 }
 function context(value: unknown): ContextUsage {
   if (!isRecord(value) || typeof value.characters !== 'number' || typeof value.capacity !== 'number' || value.capacity <= 0

@@ -31,7 +31,7 @@ export function decorateMarkdownBlocks(sanitizedHtml: string, canCopy: boolean, 
 
   const first = template.content.firstElementChild
   const emphasis = first?.firstElementChild
-  if (first?.tagName === 'P' && emphasis?.tagName === 'STRONG' && template.content.querySelector('button[data-cite], .markdown-body__draft')) {
+  if (first?.tagName === 'P' && emphasis?.tagName === 'STRONG' && template.content.querySelector('button[data-cite], .markdown-body__draft, table')) {
     const wholeConclusion = Array.from(first.childNodes).every(node => node === emphasis
       || !node.textContent?.trim() || (node instanceof Element && node.matches('button[data-cite]')))
     if (wholeConclusion) first.classList.add('markdown-body__lead')
@@ -40,6 +40,7 @@ export function decorateMarkdownBlocks(sanitizedHtml: string, canCopy: boolean, 
   for (const pre of template.content.querySelectorAll('pre')) {
     const code = pre.querySelector<HTMLElement>(':scope > code')
     if (!code) continue
+    pre.tabIndex = 0
 
     const language = Array.from(code.classList).map(name => LANGUAGE_CLASS.exec(name)?.[1]).find(Boolean)
     const text = code.textContent ?? ''
@@ -61,12 +62,24 @@ export function decorateMarkdownBlocks(sanitizedHtml: string, canCopy: boolean, 
       button.className = 'markdown-body__copy'
       button.textContent = '复制代码'
       header.append(button)
+      const wrap = document.createElement('button')
+      wrap.type = 'button'
+      wrap.className = 'markdown-body__wrap'
+      wrap.setAttribute('aria-pressed', 'false')
+      wrap.textContent = '换行'
+      const download = document.createElement('button')
+      download.type = 'button'
+      download.className = 'markdown-body__download'
+      download.textContent = '下载'
+      download.title = '保存代码为文本文件'
+      header.append(wrap, download)
     }
     pre.before(block)
     block.append(header, pre)
   }
 
   for (const table of template.content.querySelectorAll('table')) {
+    if (table.parentNode === template.content) continue
     const scroll = document.createElement('div')
     scroll.className = 'markdown-body__table'
     scroll.tabIndex = 0

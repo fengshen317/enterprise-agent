@@ -133,7 +133,10 @@ class ContextBuilder:
         history = assemble_history(state.summary, messages)
         limit = self.settings.model_context_characters
         trigger = int(limit * self.settings.context_compression_trigger_ratio)
-        if self.settings.context_compression_enabled and sum(len(text) for _, text in history) >= trigger:
+        # 重答只包含一个选定的历史轮次，不能将它当成连续历史写回整段对话的摘要。
+        if not state.regenerating and self.settings.context_compression_enabled and sum(
+            len(text) for _, text in history
+        ) >= trigger:
             history = await self._compress(state, messages, trigger)
         if sum(len(text) for _, text in history) > limit:
             raise ApplicationError("CONTEXT_TOO_LONG", "摘要与当前问题仍超过上下文限制，请缩短问题或新建对话", 422)

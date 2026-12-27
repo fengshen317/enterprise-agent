@@ -20,13 +20,13 @@ const props = withDefaults(defineProps<{
   priorRuns?: TimelineRun[]
   inputAttachments?: ChatAttachment[]
   clarification?: Clarification | null
-  progressTarget?: HTMLElement | null
+  hasWork?: boolean
 }>(), {
-  hasActivity: undefined, summary: '', priorRuns: () => [], inputAttachments: () => [], clarification: null, progressTarget: null,
+  hasActivity: undefined, summary: '', priorRuns: () => [], inputAttachments: () => [], clarification: null,
 })
 const emit = defineEmits<{ 'auto-chunks': [chunks: SourceChunk[]] }>()
 const calls = ref<ToolCall[]>([])
-const opened = ref(props.messageStatus === 'streaming')
+const opened = ref(false)
 const loading = ref(false)
 const error = ref('')
 const previousCalls = ref<Record<string, ToolCall[]>>({})
@@ -40,7 +40,9 @@ const runs = computed(() => [
 const callsByRun = computed(() => ({ ...previousCalls.value, [props.runId]: calls.value }))
 const orderedCalls = computed(() => runs.value.flatMap(run => callsByRun.value[run.runId] ?? []))
 const timeline = computed(() => timelineRows(runs.value, callsByRun.value))
-const showProcess = computed(() => Boolean(timeline.value.length || props.priorRuns.length ||
+const unsuccessful = computed(() => timeline.value.filter(item => item.call
+  && ['failed', 'denied', 'expired', 'cancelled'].includes(item.call.status)).length)
+const showProcess = computed(() => Boolean(timeline.value.length || props.priorRuns.length || props.hasWork || steps.value.length || agents.value.length ||
   error.value || historyError.value || (!hasLoaded.value && props.hasActivity !== false)))
 const icons: Record<ActivityIcon, string> = {
   attachment: 'M6 3h8l4 4v14H6zM14 3v5h4M9 12h6M9 16h5',
@@ -224,21 +226,26 @@ function retry(): void {
   if (error.value) void load()
   if (historyError.value) void loadHistory()
 }
+function collapse(event: KeyboardEvent): void {
+  const details = event.currentTarget as HTMLDetailsElement
+  details.open = false
+  opened.value = false
+  details.querySelector('summary')?.focus({ preventScroll: true })
+}
 function toggle(event: Event): void {
   if (event.target !== event.currentTarget) return
   const open = (event.target as HTMLDetailsElement).open
   if (open === opened.value) return
   opened.value = open
-  if (open && props.hasActivity !== false && !loading.value) void load()
+  if (open && props.hasActivity !== false && !hasLoaded.value && !loading.value) void load()
 }
 watch([opened, priorIds], () => { void loadHistory() }, { immediate: true })
 function shouldLoad(): boolean {
   return props.messageStatus === 'streaming' ||
-    (props.hasActivity !== false && Boolean(opened.value || props.preload || props.progressTarget))
+    (props.hasActivity !== false && Boolean(opened.value || props.preload))
 }
 onMounted(() => { if (shouldLoad()) void load() })
-watch(() => [props.messageStatus, props.preload, props.progressTarget, props.hasActivity] as const, ([status], [previous]) => {
-  if (previous === 'streaming' && status !== 'streaming') opened.value = false
+watch(() => [props.messageStatus, props.preload, props.hasActivity] as const, (_, [previous]) => {
   if (shouldLoad() || previous === 'streaming') void load()
 })
 onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearTimeout(timer) })
@@ -250,9 +257,15 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
     class="tool-calls"
     :open="opened"
     @toggle="toggle"
+    @keydown.esc.stop="collapse"
   >
     <summary class="tool-calls__heading">
       <span v-if="activeStage || summary">{{ activeStage || summary }} · </span>
+      <span v-if="steps.length">计划 {{ steps.filter(step => step.status === 'completed').length }}/{{ steps.length }} · </span>
+      <span v-if="agents.length">子 Agent {{ agents.length }} · </span>
+      <span v-if="error || historyError">记录读取失败 · </span>
+      <span v-else-if="unsuccessful">{{ unsuccessful }} 步未完成 · </span>
+      <span v-else-if="timeline.length && (!priorRuns.length || opened)">{{ timeline.length }} 步 · </span>
       {{ opened ? '收起执行过程' : '查看执行过程' }}
       <i
         aria-hidden="true"
@@ -279,11 +292,15 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
       正在读取执行记录…
     </p>
     <p
-      v-else-if="!timeline.length && !error && !historyError"
+      v-else-if="!timeline.length && !error && !historyError && !hasWork && !steps.length && !agents.length"
       class="tool-calls__hint"
     >
       本次回答尚无工具调用记录。
     </p>
+    <ExecutionProgress
+      :steps="steps"
+      :agents="agents"
+    />
     <ol
       v-if="timeline.length"
       class="tool-calls__list"
@@ -391,20 +408,7 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
         </div>
       </li>
     </ol>
-    <Teleport
-      :to="progressTarget ?? 'body'"
-      :disabled="!progressTarget"
-    >
-      <ExecutionProgress
-        :in-header="Boolean(progressTarget)"
-        :streaming="messageStatus === 'streaming'"
-        :steps="steps"
-        :agents="agents"
-        :error="error"
-        :loading="loading"
-        @retry="load"
-      />
-    </Teleport>
+    <slot />
   </details>
   <p
     v-else-if="messageStatus === 'interrupted'"
@@ -432,9 +436,9 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
 @use '../styles/variables' as *;
 .tool-calls {
   margin: 10px 0 16px; min-width: 0; font-size: 13px;
-  &[open] { padding: 12px clamp(12px, 2vw, 20px) 15px; border: 1px solid $line; border-radius: $panel-radius; background: $paper; }
+  &[open] { padding-bottom: 10px; border-bottom: 1px solid $line; }
   &__heading {
-    display: flex; align-items: center; gap: 4px; min-height: 24px; width: fit-content;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 28px; width: fit-content;
     color: $muted; cursor: pointer; list-style: none;
     &::-webkit-details-marker { display: none; }
     &:focus-visible { outline: 2px solid $green; outline-offset: 3px; }
@@ -442,6 +446,7 @@ onBeforeUnmount(() => { alive = false; generation++; historyGeneration++; clearT
   &__chevron { width: 7px; height: 7px; margin: 0 3px 3px 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
   &[open] > &__heading &__chevron { margin-bottom: -3px; transform: rotate(225deg); }
   &__list { padding: 0; margin: 12px 0 0; list-style: none; }
+  &__heading:hover { color: $ink; }
   &__item { position: relative; display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 12px; }
   &__item:not(:last-child) { padding-bottom: 18px; }
   &__item:not(:last-child)::after { position: absolute; inset: 24px auto 0 12px; width: 2px; content: ''; background: $line; }

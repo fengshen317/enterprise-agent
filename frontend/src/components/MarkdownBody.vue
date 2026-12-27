@@ -2,17 +2,27 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { renderMarkdown, renderCitations } from '../utils/markdown'
 import { decorateMarkdownBlocks } from '../utils/markdownBlocks'
+import { splitAnswerTables } from '../utils/answerTables'
+import AnswerTable from './chat/AnswerTable.vue'
 import type { highlightCode } from '../utils/codeHighlight'
 
 defineOptions({ inheritAttrs: false })
-const props = defineProps<{ content: string; citationIndices?: number[]; enhanceBlocks?: boolean; canCopyCode?: boolean; userMessage?: boolean }>()
+const props = defineProps<{ content: string; citationIndices?: number[]; enhanceBlocks?: boolean; canCopyCode?: boolean; userMessage?: boolean; pythonSource?: boolean }>()
 const emit = defineEmits<{ cite: [index: number, trigger: HTMLElement, cited: number[]] }>()
-const sanitized = computed(() => renderMarkdown(props.content, props.userMessage))
+const sanitized = computed(() => {
+  if (!props.pythonSource) return renderMarkdown(props.content, props.userMessage)
+  // 报表代码可能包含任意 Markdown 围栏或 HTML，始终按文本装入代码块。
+  const code = document.createElement('code')
+  code.className = 'language-python'
+  code.textContent = props.content
+  return '<pre>' + code.outerHTML + '</pre>'
+})
 const rendered = computed(() => renderCitations(sanitized.value, props.citationIndices ?? []))
 const highlight = shallowRef<typeof highlightCode>()
 const html = computed(() => props.enhanceBlocks
   ? decorateMarkdownBlocks(rendered.value.html, props.canCopyCode === true, highlight.value)
   : rendered.value.html)
+const parts = computed(() => props.enhanceBlocks && html.value.includes('<table') ? splitAnswerTables(html.value) : null)
 const copyAnnouncement = ref('')
 let lastCopyButton: HTMLButtonElement | undefined
 
@@ -28,6 +38,24 @@ async function handleClick(event: MouseEvent): Promise<void> {
   if (target.dataset.cite) {
     emit('cite', Number(target.dataset.cite), target, rendered.value.cited)
     return
+  }
+  const pre = target.closest('.markdown-body__code-header')?.nextElementSibling
+  if (props.canCopyCode && pre instanceof HTMLPreElement) {
+    if (target.classList.contains('markdown-body__wrap')) {
+      const wrap = pre.classList.toggle('markdown-body__wrapped')
+      target.setAttribute('aria-pressed', String(wrap))
+      target.textContent = wrap ? '取消换行' : '换行'
+      return
+    }
+    if (target.classList.contains('markdown-body__download')) {
+      // 始终保存为纯文本，不让回答中的语言标记决定可执行文件扩展名。
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(new Blob([pre.textContent ?? ''], { type: 'text/plain;charset=utf-8' }))
+      link.download = '代码片段.txt'
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+      return
+    }
   }
   const isDraft = target.classList.contains('markdown-body__copy-draft')
   if (!props.canCopyCode || (!isDraft && !target.classList.contains('markdown-body__copy'))) return
@@ -67,6 +95,29 @@ function draftText(quote: HTMLElement): string {
 <template>
   <!-- eslint-disable vue/no-v-html -- 内容已由 DOMPurify 白名单清洗 -->
   <div
+    v-if="parts"
+    class="markdown-body"
+    v-bind="$attrs"
+    @click="handleClick"
+  >
+    <template
+      v-for="(part, index) in parts"
+      :key="index"
+    >
+      <AnswerTable
+        v-if="'grid' in part"
+        :grid="part.grid"
+        :interactive="canCopyCode === true"
+      />
+      <div
+        v-else
+        class="markdown-body__fragment"
+        v-html="part.html"
+      />
+    </template>
+  </div>
+  <div
+    v-else
     class="markdown-body"
     v-bind="$attrs"
     @click="handleClick"
@@ -102,13 +153,14 @@ function draftText(quote: HTMLElement): string {
   :deep(th) { background: $paper; color: $muted; font-weight: 500; }
   :deep(tr:nth-child(even)) { background: $paper; }
   :deep(code) { background: $sidebar; border-radius: 3px; padding: 1px 5px; font-family: 'Cascadia Code', Consolas, monospace; font-size: 12px; }
-  :deep(pre) { background: $ink; color: $surface; border-radius: 7px; margin: 12px 0; padding: 13px 15px; overflow-x: auto; }
-  :deep(pre code) { background: none; color: inherit; padding: 0; font-size: 12px; }
+  :deep(pre) { background: $code-background; color: $code-ink; border-radius: 7px; margin: 12px 0; padding: 15px 17px; overflow-x: auto; line-height: 1.65; }
+  :deep(pre code) { background: none; color: inherit; padding: 0; font-size: 13px; }
+  :deep(pre.markdown-body__wrapped) { white-space: pre-wrap; overflow-wrap: anywhere; }
   :deep(blockquote) { border-left: 3px solid $line; color: $muted; margin: 12px 0; padding: 2px 0 2px 13px; }
   :deep(a) { color: $green; text-decoration: underline; }
   :deep(hr) { border: 0; border-top: 1px solid $line; margin: 18px 0; }
   :deep(strong) { font-weight: 600; }
-  :deep(.markdown-body__lead) { margin-bottom: 8px; font-size: clamp(20px, 2vw, 24px); line-height: 1.5; }
+  :deep(.markdown-body__lead) { margin-bottom: 8px; font-size: clamp(18px, 1.6vw, 22px); line-height: 1.55; text-wrap: balance; }
   :deep(.markdown-body__draft) {
     margin: 16px 0 10px; padding: 12px 16px; border-inline-start: 3px solid $green;
     border-radius: $control-radius; background: $sidebar;
@@ -145,12 +197,13 @@ function draftText(quote: HTMLElement): string {
 
   :deep(.markdown-body__code) {
     max-width: 100%;
-    margin: 12px 0;
+    margin: 18px 0;
     border: 1px solid $line;
-    border-radius: $control-radius;
-    background: $sidebar;
+    border-radius: 15px;
+    background: $code-background;
+    overflow: hidden;
 
-    pre { margin: 0; border-radius: 0 0 $control-radius $control-radius; }
+    pre { margin: 0; border-radius: 0; scrollbar-width: thin; }
     .hljs-comment { color: $code-comment; }
     :is(.hljs-keyword, .hljs-selector-tag, .hljs-meta) { color: $code-keyword; }
     :is(.hljs-string, .hljs-regexp, .hljs-attr) { color: $code-string; }
@@ -160,25 +213,28 @@ function draftText(quote: HTMLElement): string {
   :deep(.markdown-body__code-header) {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 4px 10px;
-    color: $ink;
-    font-size: 12px;
+    flex-wrap: wrap;
+    gap: 2px;
+    padding: 7px 10px 7px 16px;
+    color: $code-muted;
+    border-bottom: 1px solid $code-line;
+    font-size: 13px;
+    user-select: none;
+    span { margin-right: auto; font-weight: 600; }
   }
 
-  :deep(.markdown-body__copy) {
+  :deep(.markdown-body__code-header button) {
     flex: none;
     min-height: 28px;
     padding: 2px 7px;
     border: 1px solid transparent;
     border-radius: $control-radius;
     background: transparent;
-    color: $green;
+    color: inherit;
     font: inherit;
     cursor: pointer;
 
-    &:hover { background: $selection; }
+    &:hover, &[aria-pressed='true'] { background: $code-line; color: $code-ink; }
   }
 
   :deep(:is(.markdown-body__table, .markdown-body__copy):focus-visible) {
