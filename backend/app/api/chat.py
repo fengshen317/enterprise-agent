@@ -22,6 +22,7 @@ from app.schemas.chat import (
     ContextUsage,
     ConversationAgentInput,
     ConversationCreate,
+    ConversationStatus,
     ConversationView,
     MessagePage,
     RunCreate,
@@ -231,18 +232,21 @@ async def conversations(
     runtime: RuntimeDependency,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    status: ConversationStatus | None = None,
 ) -> list[ConversationView]:
     """读取对话列表。
 
     Args:
+        scope: 当前用户与工作空间。
         runtime: 应用执行器。
-        offset: 偏移量。
+        offset: 筛选后的偏移量。
         limit: 最大数量。
+        status: 限定对话状态，未指定时兼容原有全量查询。
 
     Returns:
         按最近更新时间递减的对话。
     """
-    return await runtime.store.list_conversations(offset, limit, scope)
+    return await runtime.store.list_conversations(offset, limit, scope, status=status)
 
 
 @router.get("/conversations/{conversation_id}/messages", response_model=MessagePage)

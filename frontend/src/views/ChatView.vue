@@ -27,7 +27,7 @@ import SourceDrawer from '../components/chat/SourceDrawer.vue'
 import QuestionMessage from '../components/chat/QuestionMessage.vue'
 import AnswerSelection from '../components/chat/AnswerSelection.vue'
 import { buildReplyEntries } from '../utils/replyThreads'
-import { bindConversationAgent, cancelRun, clarificationTextLimit, createConversation, createRun, createRunWithFiles, getMessages, getRun, isActive, listConversations, watchRun, type ClarificationAnswer, type Conversation, type Message, type Run, type Snapshot } from '../api/chat'
+import { bindConversationAgent, cancelRun, clarificationTextLimit, conversationPageSize, createConversation, createRun, createRunWithFiles, getMessages, getRun, isActive, listConversations, watchRun, type ClarificationAnswer, type Conversation, type Message, type Run, type Snapshot } from '../api/chat'
 import { isWaitingForChatWorkCard, retryChatWork, type ChatWork } from '../api/chatWork'
 import { attachmentAccept, attachmentOnlyQuestion, chatAttachmentUrl, isAttachmentImage, maxAttachmentBytes, maxAttachmentCount, maxTotalAttachmentBytes, type ChatAttachment } from '../api/chatAttachments'
 import { getMaterial, materialFileUrl } from '../api/materials'
@@ -279,10 +279,10 @@ async function refreshList(append = false): Promise<void> {
   historyLoading.value = true
   historyFailed.value = false
   try {
-    const items = await listConversations(append ? conversations.value.length : 0)
+    const items = await listConversations(append ? conversations.value.length : 0, 'active')
     if (!current()) return
     conversations.value = append ? [...conversations.value, ...items] : items
-    more.value = items.length === 50
+    more.value = items.length === conversationPageSize
   } catch {
     // 历史列表刷新失败不能让已成功发送的问题显示为发送失败。
     if (current()) historyFailed.value = true

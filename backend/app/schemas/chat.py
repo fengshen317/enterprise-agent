@@ -12,6 +12,7 @@ from app.schemas.model_profiles import ModelSelection
 from app.schemas.report import ReportRef
 
 RunStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
+ConversationStatus = Literal["active", "archived"]
 MAX_CHAT_ATTACHMENTS = 4
 MAX_CLARIFICATION_OPTIONS = 8
 ClarificationOption = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]

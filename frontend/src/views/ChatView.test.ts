@@ -137,6 +137,32 @@ beforeEach(() => {
   vi.mocked(workApi.listPendingWork).mockResolvedValue([])
 })
 
+it('首页和历史翻页只读取活跃对话，已归档记录不抢占最近三个位置', async () => {
+  const items = Array.from({ length: 51 }, (_, index) => ({
+    id: 'active-' + index, title: '在用对话 ' + index, status: 'active', updated_at: '',
+  }))
+  const archived = { id: 'archived', title: '已归档的验收记录', status: 'archived', updated_at: '' }
+  vi.mocked(api.listConversations).mockImplementation(async (offset = 0, status) => {
+    const rows = status === 'active' ? items : [archived, ...items]
+    return rows.slice(offset, offset + 50)
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })
+  await router.push('/chat')
+  const wrapper = mount(ChatView, { global: { plugins: [router] } })
+  await flushPromises()
+  expect(wrapper.findAll('.chat__recent .chat__row strong').map(node => node.text())).toEqual([
+    '在用对话 0', '在用对话 1', '在用对话 2',
+  ])
+  await wrapper.get('.chat__recent header button').trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '加载更多')!.trigger('click')
+  await flushPromises()
+  expect(api.listConversations).toHaveBeenLastCalledWith(50, 'active')
+  expect(wrapper.text()).toContain('在用对话 50')
+  expect(wrapper.text()).not.toContain(archived.title)
+  wrapper.unmount()
+})
+
 it('对话列表加载失败不影响模型且可单独重试', async () => {
   vi.mocked(api.listConversations).mockRejectedValueOnce(new Error('超时'))
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/chat/:conversationId?', component: ChatView }] })

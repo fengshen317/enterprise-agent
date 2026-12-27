@@ -1,10 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createRun, createRunWithFiles, parseSnapshot, watchRun, type Snapshot } from './chat'
+import { createRun, createRunWithFiles, listConversations, parseSnapshot, watchRun, type Snapshot } from './chat'
 
 const snapshot: Snapshot = { run: { id: 'run-1', conversation_id: 'conv-1', status: 'running', model: 'test', error_code: null, error_message: null }, message: { id: 'msg-1', conversation_id: 'conv-1', run_id: 'run-1', sequence: 2, role: 'assistant', content: '部分回答', status: 'streaming' } }
 
 afterEach(() => vi.unstubAllGlobals())
 describe('问答接口', () => {
+  it('按请求显式传递对话状态，保留未指定状态的旧调用', async () => {
+    const fetcher = vi.fn().mockImplementation(async () => new Response('[]'))
+    vi.stubGlobal('fetch', fetcher)
+    await listConversations(50, 'active')
+    await listConversations()
+    const page = new URL(fetcher.mock.calls[0]![0], 'http://localhost')
+    expect(page.pathname).toBe('/api/conversations')
+    expect(page.searchParams.get('status')).toBe('active')
+    expect(page.searchParams.get('offset')).toBe('50')
+    expect(new URL(fetcher.mock.calls[1]![0], 'http://localhost').searchParams.has('status')).toBe(false)
+  })
   it('校验历史和快照共用的执行元数据，兼容缺少该字段的旧回复', () => {
     const execution = { continued_from: 'prev', input_sequence: 3, started_at: null, finished_at: null, has_activity: true }
     expect(parseSnapshot({ ...snapshot, message: { ...snapshot.message, execution } }).message.execution).toEqual(execution)

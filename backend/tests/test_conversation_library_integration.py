@@ -58,6 +58,37 @@ async def test_project_conversation_lifecycle(chat: tuple[FastAPI, AsyncClient, 
         assert organization is not None and organization.project_id == UUID(project_id)
 
 
+async def test_chat_filters_before_pagination(chat: tuple[FastAPI, AsyncClient, ControlledProvider]) -> None:
+    """归档不占首页名额，历史仍可直达，恢复后重新参与活跃分页。
+
+    Args:
+        chat: 隔离数据库中的应用、已登录客户端和受控模型。
+    """
+    _, client, _ = chat
+    for _ in range(5):
+        await new_conversation(client)
+    ordered = [item["id"] for item in (await client.get("/api/conversations")).json()]
+    assert len(ordered) == 5
+    for item_id in ordered[:2]:
+        response = await client.patch(f"{PREFIX}/conversations/{item_id}", json={"status": "archived"})
+        assert response.status_code == 200
+
+    page = await client.get("/api/conversations", params={"status": "active", "limit": 2})
+    assert [item["id"] for item in page.json()] == ordered[2:4]
+    tail = await client.get("/api/conversations", params={"status": "active", "offset": 2, "limit": 2})
+    assert [item["id"] for item in tail.json()] == ordered[4:]
+    archived = await client.get("/api/conversations", params={"status": "archived"})
+    assert {item["id"] for item in archived.json()} == set(ordered[:2])
+    assert len((await client.get("/api/conversations")).json()) == 5
+    assert (await client.get(f"/api/conversations/{ordered[0]}/messages")).status_code == 200
+    assert (await client.get("/api/conversations", params={"status": "unknown"})).status_code == 422
+
+    restored = await client.patch(f"{PREFIX}/conversations/{ordered[0]}", json={"status": "active"})
+    assert restored.status_code == 200
+    current = (await client.get("/api/conversations", params={"status": "active"})).json()
+    assert {item["id"] for item in current} == set(ordered) - {ordered[1]}
+
+
 async def test_content_search_pagination_and_validation(chat: tuple[FastAPI, AsyncClient, ControlledProvider]) -> None:
     """通过问答保存正文，验证搜索、字面量转义、稳定分页和失败回滚。"""
     _, client, _ = chat

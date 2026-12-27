@@ -33,6 +33,7 @@ from app.schemas.chat import (
     ClarificationAnswer,
     ClarificationRequest,
     ClarificationView,
+    ConversationStatus,
     ConversationView,
     MessageExecution,
     MessagePage,
@@ -190,24 +191,28 @@ class ChatStore:
         await session.flush()
         return conversation
 
-    async def list_conversations(self, offset: int, limit: int, scope: ResourceScope) -> list[ConversationView]:
+    async def list_conversations(
+        self, offset: int, limit: int, scope: ResourceScope, *, status: ConversationStatus | None = None,
+    ) -> list[ConversationView]:
         """按稳定顺序列出对话。
 
         Args:
-            offset: 跳过数量。
-            scope: 当前用户与空间。
+            offset: 筛选后跳过的数量。
             limit: 页面大小。
+            scope: 当前用户与空间。
+            status: 可选的对话状态。
 
         Returns:
             对话列表。
         """
         async with self.factory() as session:
             await require_membership(session, scope)
+            statement = owned_conversations(scope)
+            if status is not None:
+                # 先筛选再分页，避免最近归档的记录挤掉更早的活跃对话。
+                statement = statement.where(Conversation.status == status)
             items = await session.scalars(
-                owned_conversations(scope)
-                .order_by(Conversation.updated_at.desc(), Conversation.id.desc())
-                .offset(offset)
-                .limit(limit)
+                statement.order_by(Conversation.updated_at.desc(), Conversation.id.desc()).offset(offset).limit(limit)
             )
             return [ConversationView.model_validate(item) for item in items]
 

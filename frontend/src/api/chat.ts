@@ -127,8 +127,11 @@ export function parseSnapshot(value: unknown): Snapshot {
   return snapshot
 }
 export function isActive(run: Run): boolean { return run.status === 'pending' || run.status === 'running' }
-export async function listConversations(offset = 0): Promise<Conversation[]> {
-  const body = await requestJson('/api/conversations?offset=' + offset + '&limit=50')
+export const conversationPageSize = 50
+export async function listConversations(offset = 0, status?: 'active' | 'archived'): Promise<Conversation[]> {
+  const params = new URLSearchParams({ offset: String(offset), limit: String(conversationPageSize) })
+  if (status) params.set('status', status)
+  const body = await requestJson('/api/conversations?' + params.toString())
   if (!Array.isArray(body)) return invalid()
   return body.map(parseConversation)
 }
