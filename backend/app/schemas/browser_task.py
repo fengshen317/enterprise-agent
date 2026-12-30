@@ -142,7 +142,7 @@ class BrowserWorkflowTable(BaseModel):
     """限制每一页回传的可见表格数据。"""
 
     columns: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(min_length=1, max_length=20)
-    rows: list[list[Annotated[str, Field(max_length=100)]]] = Field(max_length=12)
+    rows: list[list[Annotated[str, Field(max_length=100)]]] = Field(max_length=100)
     truncated: bool
 
     @model_validator(mode="after")
@@ -182,6 +182,9 @@ class BrowserTaskView(BaseModel):
     cloud_enabled: bool
     message: str = ""
     blocker: BrowserTaskBlocker | None = None
+    browserskill: bool = False
+    confirm_action: str = ""
+    dispatched: bool = False
 
 
 class BrowserDeviceTask(BrowserTaskArgs):

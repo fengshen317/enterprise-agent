@@ -4,7 +4,9 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import httpx
@@ -17,7 +19,8 @@ from app.agents.provider import DeepSeekProvider
 from app.core.errors import ApplicationError
 from app.main import create_app
 from app.models.browser import BrowserRecord
-from app.models.identity import Workspace
+from app.models.identity import User, Workspace
+from app.schemas.browser_task import BrowserWorkflowState, BrowserWorkflowTable
 from app.schemas.chat import ClarificationAnswer, RunCreate
 from app.services.browser_read import BrowserReadService
 from app.services.browser_tasks import direct_browser_overview_url, requested_browser_mode, user_named_browser_page
@@ -297,6 +300,137 @@ async def workflow_chat(
         workspace = app.state.test_scope.workspace_id
         async with app.state.database.session_factory.begin() as db:
             await db.execute(delete(BrowserRecord).where(BrowserRecord.workspace_id == workspace))
+
+
+async def pair_browser_agent(app: FastAPI) -> None:
+    """为当前测试用户开启本机浏览器和工具调度，外部请求由各用例单独约束。"""
+    service = app.state.browser_read_service
+    service.settings = service.settings.model_copy(update={
+        "browserskill_enabled": True, "browser_pilot_enabled": True,
+        "deepseek_api_key": SecretStr("test-only"),
+        "browser_runner_url": "http://unused.test", "browser_runner_token": SecretStr("test-only"),
+    })
+    # 单网址直接交接依赖正常的工具装配，纯文本夹具不会进入浏览器路径。
+    app.state.chat_runtime.settings = service.settings
+    app.state.chat_runtime.provider = DeepSeekProvider(service.settings)
+    scope = app.state.test_scope
+    async with app.state.database.session_factory.begin() as db:
+        user = await db.get_one(User, scope.user_id)
+        db.add(BrowserRecord(
+            user_id=scope.user_id, workspace_id=scope.workspace_id, kind="bsk_device",
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            payload={"name": "BrowserSkill · 测试", "session_version": user.session_version, "browser_id": "test"},
+        ))
+
+
+@pytest.mark.integration
+async def test_browser_menu_memory_lifetime(
+    workflow_chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider],
+) -> None:
+    """路径跨事务可见，重新学习替换旧值，过期或被撤销的设备不能再命中。"""
+    from app.agents.browser_navigation import MENU_KIND, recall, remember, route_key
+
+    app, _, _ = workflow_chat
+    scope = app.state.test_scope
+    factory = app.state.database.session_factory
+    home = "https://example.test/"
+    target = "事件明细"
+    key = route_key(scope, home, "first", target)
+    async with factory.begin() as db:
+        assert await recall(db, scope, key, target) == []
+        await remember(db, scope, key, ["旧入口", target])
+    async with factory.begin() as db:
+        assert await recall(db, scope, key, target) == ["旧入口", target]
+        assert not await recall(db, scope, route_key(scope, home, "new", target), target)
+        await remember(db, scope, key, ["监控", target])
+    async with factory.begin() as db:
+        row = (await db.scalars(select(BrowserRecord).where(
+            BrowserRecord.kind == MENU_KIND, BrowserRecord.lookup == key,
+        ))).one()
+        assert row.payload == {"labels": ["监控", target]}
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    async with factory() as db:
+        assert not await recall(db, scope, key, target)
+
+
+@pytest.mark.integration
+async def test_single_message_browser_query(
+    workflow_chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模型非法选择不派发，修正后在一个问答内完成查询、翻页和分析。"""
+    from app.services.browserskill_page import controls
+
+    app, client, _ = workflow_chat
+    await pair_browser_agent(app)
+    phases: list[str] = []
+
+    async def observe(
+        browser: BrowserReadService, identifier: UUID, binding: str, data: dict[str, Any],
+    ) -> BrowserWorkflowState:
+        """只对实际到达的步骤提供对应页面，提前读取数据会导致断言失败。"""
+        assert binding == "test"
+        phase = data["agent_phase"]
+        phases.append(phase)
+        data["page_signals"] = {"dates": {}}
+        tables = []
+        if phase != "observe":
+            row = "1" if phase == "query" else "2"
+            tables.append(BrowserWorkflowTable(columns=["编号"], rows=[[row]], truncated=False))
+        return BrowserWorkflowState(
+            url=data["url"], title="设备", tables=tables, available_headers=[["编号"]],
+            controls=controls('@e1 button "查询"\n@e2 button "下一页"'),
+        )
+
+    monkeypatch.setattr("app.agents.browser_agent.perform", observe)
+    model = Mock(ainvoke=AsyncMock(side_effect=[
+        Mock(content='{"label":"@e5 删除"}', tool_calls=[]),
+        Mock(content='{"label":"@e1 查询","column":"编号"}', tool_calls=[]),
+        Mock(content='{"label":"@e2 下一页","column":"编号"}', tool_calls=[]),
+        Mock(content="编号连续。", tool_calls=[]),
+    ]))
+    monkeypatch.setattr("app.agents.browser_query.create_llm", Mock(return_value=model))
+    conversation = await new_conversation(client)
+    run = await submit(client, conversation, "请用本机浏览器访问 https://example.test/devices ，查询前两页编号之和")
+    snapshot = await settled(client, run["run"]["id"])
+    assert snapshot["run"]["status"] == "completed" and not snapshot.get("clarification")
+    assert phases == ["observe", "query", "page"]
+    answer = snapshot["message"]["content"]
+    assert "编号之和为 3" in answer and "编号连续" in answer
+    work = (await client.get(f"/api/conversations/{conversation}/work")).json()
+    assert len(work[0]["steps"]) == 4 and work[0]["steps"][-1]["title"] == "整理与交付"
+
+
+@pytest.mark.integration
+async def test_skill_routes_only_new_local_tasks(
+    workflow_chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """选择本机后旧扩展不能抢任务；切换到云端必须移除设备和确认状态。"""
+    app, client, _ = workflow_chat
+    await pair_browser_agent(app)
+    target = "https://example.test/orders"
+    conversation = await new_conversation(client)
+    run = await submit(client, conversation, target)
+    card = (await settled(client, run["run"]["id"]))["clarification"]
+    path = f"/api/browser/tasks/{card['browser_task_id']}"
+    assert (await client.get(path)).json()["status"] == "choose_mode"
+    task = (await client.post(path + "/mode", json={"mode": "local"})).json()
+    assert task["browserskill"] and not task["confirm_action"]
+    code = (await client.post("/api/browser/pairing")).json()["code"]
+    device = (await client.post("/api/browser/pairing/claim", json={"code": code, "name": "Chrome"})).json()
+    headers = {"Authorization": f"Bearer {device['token']}"}
+    received = await client.post(
+        "/api/browser/device/tasks", headers=headers, json={"url": target, "overview_supported": True},
+    )
+    assert received.json() == []
+
+    async def offline(*args: object, **kwargs: object) -> None:
+        """不访问外部执行器，只验证失败时的卡片仍属于云端。"""
+        raise ApplicationError("BROWSER_UNAVAILABLE", "云端暂不可用", 503)
+
+    monkeypatch.setattr(BrowserReadService, "open_task_cloud", offline)
+    cloud = await client.post(path + "/mode", json={"mode": "cloud"})
+    assert cloud.status_code == 200, cloud.text
+    assert cloud.json()["mode"] == "cloud" and not cloud.json()["browserskill"]
 
 
 @pytest.mark.integration

@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
-  executeBrowserTask, getBrowserTask, getCloudBrowserSession, retryLocalBrowserTask, sendCloudBrowserInput, setBrowserTaskMode,
+  executeBrowserSkill, executeBrowserTask, getBrowserTask, getCloudBrowserSession, retryLocalBrowserTask,
+  sendCloudBrowserInput, setBrowserTaskMode,
   type BrowserMode, type BrowserTask, type CloudBrowserInput, type CloudBrowserSession,
 } from '../../api/browser'
 import { requestBrowserBridge } from '../../api/browserBridge'
@@ -49,7 +50,7 @@ let activeLoginCheck: Promise<boolean> | null = null
 let localBridgeController: AbortController | null = null
 const current = () => alive && scope === getWorkspaceId()
 const canOperate = computed(() => props.pending && !props.disabled)
-const pendingDeviceTaskId = computed(() => canOperate.value && task.value?.status === 'waiting_device'
+const pendingDeviceTaskId = computed(() => canOperate.value && !task.value?.browserskill && task.value?.status === 'waiting_device'
   && task.value.id === props.taskId ? task.value.id : null)
 const sessionId = computed(() => canOperate.value && task.value?.status === 'waiting_cloud'
   ? task.value.cloud_session_id : null)
@@ -199,6 +200,25 @@ watch(() => canOperate.value && !busy.value && task.value?.status === 'completed
   // 每张卡只自动接续一次。网络失败时保留按钮，原有提交链会沿用幂等键。
   if (ready && !automaticallyContinued) continueAnswer()
 })
+
+const skillTask = computed(() => canOperate.value && task.value?.browserskill
+  && task.value.status === 'waiting_device' && task.value.id === props.taskId ? task.value : null)
+
+async function runBrowserSkill(confirmed = false): Promise<void> {
+  const target = skillTask.value
+  if (!target || target.dispatched || !current()) return
+  await update('retry-local', () => executeBrowserSkill(target.id, confirmed))
+}
+
+watch(() => skillTask.value?.id, (id, _, onCleanup) => {
+  if (!id) return
+  const target = skillTask.value
+  if (target && !target.confirm_action && !target.message) void runBrowserSkill()
+  const timer = window.setInterval(() => {
+    if (skillTask.value?.dispatched && !skillTask.value.blocker) void update('poll', () => getBrowserTask(id))
+  }, pollIntervalMs)
+  onCleanup(() => window.clearInterval(timer))
+}, { flush: 'post' })
 
 async function runLocalBridge(): Promise<void> {
   const signal = localBridgeController?.signal
@@ -369,6 +389,33 @@ onBeforeUnmount(() => { alive = false })
         >
           当前没有可用的执行方式。
         </p>
+      </template>
+      <template v-else-if="pending && task.status === 'waiting_device' && task.browserskill">
+        <p
+          class="browser-task__hint"
+          role="status"
+        >
+          BrowserSkill · {{ task.message || task.confirm_action || '正在读取本机浏览器…' }}
+        </p>
+        <p
+          v-if="task.confirm_action && task.message"
+          class="browser-task__hint"
+        >
+          {{ task.confirm_action }}
+        </p>
+        <div class="browser-task__actions">
+          <button
+            v-if="!task.dispatched && (task.confirm_action || task.message || error)"
+            type="button"
+            :disabled="disabled || !!busy"
+            @click="runBrowserSkill(true)"
+          >
+            {{ task.confirm_action ? '确认执行此步' : task.blocker === 'login_required' ? '已登录，继续' : '重新读取' }}
+          </button>
+          <RouterLink :to="{ path: '/capabilities', query: { tab: 'connectors', connector: 'browser' } }">
+            管理配对设备
+          </RouterLink>
+        </div>
       </template>
       <template v-else-if="pending && task.status === 'waiting_device'">
         <p

@@ -15,6 +15,7 @@ from sqlalchemy import text, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from app.agents.browser_agent import run_browser_query
 from app.agents.llm import vision_model
 from app.agents.provider import DeepSeekProvider, PrefetchedToolResult, StreamProvider
 from app.capabilities.registry import ToolRegistry, build_default_registry
@@ -600,10 +601,21 @@ class ChatRuntime:
                         not state.browser_result_ready or state.browser_workflow_active
                     ),
                 )
-                if state.direct_browser_target and BROWSER_TASK_TOOL in executor.assembly.tool_keys and (
+                browser_available = BROWSER_TASK_TOOL in executor.assembly.tool_keys and (
                     not isinstance(choice, dict) or not choice.get("connectors")
                     or BROWSER_CONNECTOR_KEY in choice["connectors"]
-                ):
+                )
+                if (browser_available and not state.browser_result_ready and not state.browser_workflow_active
+                        and not scheduled and not text_channel and not state.images and not rss_arguments):
+                    outcome = await run_browser_query(executor, state.query or "")
+                    if isinstance(outcome, BrowserTaskClarification):
+                        clarification = outcome
+                        content = outcome.question
+                        return
+                    if outcome is not None:
+                        content = outcome
+                        return
+                if state.direct_browser_target and browser_available:
                     # 明确只要求查看一个 URL 时先完成可信工具交接，避免模型跳过调用并猜测执行结果。
                     receipt = json.loads(await executor.invoke(BROWSER_TASK_TOOL, {"url": state.direct_browser_target}))
                     if not receipt["ok"]:

@@ -58,6 +58,8 @@ async def _start_task(context: ToolContext, arguments: BaseModel) -> object:
         "completed": "浏览器任务已完成，正在继续原问题。",
         "cancelled": "浏览器任务已取消。",
     }[task.status]
+    if task.browserskill and task.confirm_action:
+        question = "请在任务卡核对目标网页和本次操作，确认后才会执行。"
     if task.blocker == "login_required":
         question = "目标网站需要登录。请在任务卡中的浏览器完成登录，确认后我会继续原问题。"
     if not task.url:
@@ -74,12 +76,13 @@ def _task_audit(arguments: BaseModel, result: object) -> dict[str, object]:
 
 
 def browser_task_spec(settings: Settings) -> ToolSpec:
-    """注册可在网页问答中接续、仅允许读取和表单预览的内置连接器。"""
+    """工具只创建任务，BrowserSkill 写入授权由当前用户在任务卡单独确认。"""
     return ToolSpec(
         key=BROWSER_TASK_TOOL, version=1, display_name="执行浏览器任务",
         description=("用户给出网页 URL 要求查看或读取时使用。只给网址时传 URL，默认 overview 读取标题、正文和表头。"
                      "明确指定表格列时用 read 和 columns，填表预览用 fill_preview 和字段标签、拟填值 fields。"
                      "需要切换栏目、查询筛选或翻页时使用 workflow。第一步只传 URL 并观察页面。"
+                     "用户要求本机真实填表时也先用 workflow 观察，BrowserSkill 可逐项确认输入，不提交。"
                      "用户指定指标时，在初始及后续读取中都用 table_focus 指定指标词，例如 运转率。"
                      "结果可以来自匹配的表格或已显示的图表。没有匹配数据时重新观察或说明缺项。"
                      "用户明确要求读取当前本机标签页时，可省略 URL，等待用户在浏览器扩展确认页面。"

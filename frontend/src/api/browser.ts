@@ -56,6 +56,9 @@ export interface BrowserWorkflowState {
 }
 
 export interface BrowserTask extends BrowserCapabilities {
+  browserskill?: boolean
+  confirm_action?: string
+  dispatched?: boolean
   id: string
   url: string
   operation: 'overview' | 'read' | 'fill_preview' | 'workflow'
@@ -165,6 +168,9 @@ function parseTask(value: unknown, id: string): BrowserTask {
   const result = value.result == null ? null : parse[value.operation](value.result)
   return {
     id, url: value.url, operation: value.operation, mode: value.mode, status: value.status,
+    ...(value.browserskill === true ? {
+      browserskill: true, confirm_action: String(value.confirm_action ?? ''), dispatched: value.dispatched === true,
+    } : {}),
     cloud_session_id: value.cloud_session_id, result, local_enabled: value.local_enabled, cloud_enabled: value.cloud_enabled,
     message: value.message, blocker: value.blocker,
   }
@@ -195,6 +201,26 @@ export async function createBrowserPairing(): Promise<BrowserPairing> {
   const value = await requestJson(path + '/pairing', { method: 'POST', body: '{}' })
   if (!record(value) || typeof value.code !== 'string' || typeof value.expires_at !== 'string') return invalid()
   return { code: value.code, expires_at: value.expires_at }
+}
+
+export async function browserSkillEnabled(): Promise<boolean> {
+  const data = await requestJson(path + '/bsk')
+  return record(data) && data.enabled === true
+}
+
+export async function pairBrowserSkill(): Promise<BrowserPairing> {
+  const data = await requestJson(path + '/bsk/pairing', { method: 'POST', body: '{}' })
+  if (!record(data) || typeof data.code !== 'string' || typeof data.expires_at !== 'string') return invalid()
+  return { code: data.code, expires_at: data.expires_at }
+}
+
+export async function revokeBrowserSkill(id: string): Promise<void> {
+  await requestJson(path + '/bsk/devices/' + encodeURIComponent(id), { method: 'DELETE' })
+}
+
+export async function executeBrowserSkill(id: string, confirmed = false): Promise<BrowserTask> {
+  const url = path + '/bsk/tasks/' + encodeURIComponent(id) + (confirmed ? '?confirmed=true' : '')
+  return parseTask(await requestJson(url, { method: 'POST', body: '{}' }, cloudRequestTimeoutMs), id)
 }
 
 export async function listBrowserDevices(): Promise<BrowserDevice[]> {

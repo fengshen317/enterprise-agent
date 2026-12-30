@@ -29,6 +29,7 @@ from app.schemas.browser_task import (
     BrowserWorkflowState,
 )
 from app.services.browser_read import READ_TTL, BrowserReadService, _digest, _now, _owned
+from app.services.browserskill_tasks import device_for, routing
 
 _LOCAL = r"(?:本地|本机|这台电脑)(?:的)?(?:浏览器)?"
 _CLOUD = r"(?:远端|远程|云端)(?:的)?(?:浏览器)?"
@@ -37,6 +38,7 @@ _EITHER = r"\s*(?:还是|或者|或|和|与|/|、)\s*"
 _DEVICE_LIMIT = 10
 _TASK_SCAN_LIMIT = 40
 _MAX_WORKFLOW_STEPS = 10
+_MAX_BSK_STEPS = 30
 _URL_SAFE = "/?:%#[]@!$&'()*+,;=-._~"
 _PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 _USER_PAGE_URL = re.compile(r'''https?://[^\s<>"'`，。；、？！【】（）“”]+''', re.IGNORECASE)
@@ -176,7 +178,7 @@ async def workflow_evidence(db: AsyncSession, task: BrowserRecord) -> list[dict[
         BrowserRecord.payload["conversation_id"].astext == task.payload["conversation_id"],
         BrowserRecord.payload["status"].astext == "completed",
         BrowserRecord.payload["workflow_step"].as_integer() < task.payload["workflow_step"],
-    ).order_by(BrowserRecord.payload["workflow_step"].as_integer()).limit(_MAX_WORKFLOW_STEPS))
+    ).order_by(BrowserRecord.payload["workflow_step"].as_integer()).limit(_MAX_BSK_STEPS))
     revision = task.payload.get("data_epoch", 0)
     return [
         {
@@ -258,6 +260,17 @@ class BrowserTaskService:
                         carry["cloud_session_id"] = previous.payload["cloud_session_id"]
                     if previous.payload.get("automatic_device_id"):
                         carry["workflow_device_id"] = previous.payload["automatic_device_id"]
+                    if previous.payload.get("browserskill"):
+                        bound = await device_for(db, scope, previous.payload["bsk_device"])
+                        if not bound or not self.browser.settings.browserskill_enabled:
+                            raise ApplicationError("BSK_GONE", "原设备不可用，请重新发起浏览器任务。", 409)
+                        carry.update(routing(bound, arguments.action, True))
+                        for key in ("bsk_session", "bsk_tab", "bsk_context"):
+                            carry[key] = previous.payload[key]
+                        if arguments.action and arguments.action.kind == "click" and not re.search(
+                            r"下一页|上一页|\b(next|previous)\b", arguments.action.label, re.I
+                        ):
+                            carry["data_epoch"] = previous.payload.get("data_epoch", 0) + 1
                 elif arguments.action is not None:
                     raise ApplicationError("BROWSER_OBSERVATION_REQUIRED", "请先读取目标页面的可用查询控件", 422)
                 else:
@@ -265,6 +278,12 @@ class BrowserTaskService:
             if not target and mode != "local":
                 raise ApplicationError("BROWSER_TARGET_REQUIRED", "需要网站地址，或请用户指定使用当前本机标签页", 422)
             status = "waiting_device" if mode == "local" else "waiting_cloud" if mode == "cloud" else "choose_mode"
+            if (mode == "local" and self.browser.settings.browserskill_enabled and target
+                    and arguments.operation != "fill_preview"
+                    and carry.get("workflow_step", 1) == 1):
+                device = await device_for(db, scope)
+                if device:
+                    carry.update(routing(device, None, user_named_browser_page(target, messages)))
             record = BrowserRecord(
                 id=task_id, workspace_id=scope.workspace_id, user_id=scope.user_id, kind="task", lookup=lookup,
                 expires_at=_now() + READ_TTL,
@@ -299,7 +318,8 @@ class BrowserTaskService:
             return None
         if target and _tab_key(previous.payload["url"]) != _tab_key(target):
             raise ApplicationError("BROWSER_WRONG_PAGE", "请沿用原任务的起始网页地址", 422)
-        if previous.payload["workflow_step"] >= _MAX_WORKFLOW_STEPS:
+        limit = _MAX_BSK_STEPS if previous.payload.get("browserskill") else _MAX_WORKFLOW_STEPS
+        if previous.payload["workflow_step"] >= limit:
             raise ApplicationError("BROWSER_WORKFLOW_LIMIT", "已达到本次网页任务的步骤上限，请根据已读数据回答", 409)
         return previous
 
@@ -345,15 +365,23 @@ class BrowserTaskService:
             view = self._view(record)
             if view.mode is not None and view.mode != mode and (
                 view.cloud_session_id is not None or record.payload.get("workflow_step", 1) > 1
+                or view.dispatched or record.payload.get("bsk_session")
             ):
                 raise ApplicationError("BROWSER_TASK_MODE_SELECTED", "此任务已选择执行位置", 409)
-            if view.status == "completed":
+            if view.status == "completed" or (view.browserskill and view.mode == mode == "local"):
                 return view
             if not (view.local_enabled if mode == "local" else view.cloud_enabled):
                 raise ApplicationError("BROWSER_DISABLED", "此执行方式暂未配置", 409)
             if not view.url and mode == "cloud":
                 raise ApplicationError("BROWSER_TARGET_REQUIRED", "请先提供需要在云端打开的网址", 422)
-            record.payload = {**record.payload, "mode": mode,
+            payload = dict(record.payload)
+            if mode == "cloud":
+                for key in ("browserskill", "bsk_device", "confirm_action"):
+                    payload.pop(key, None)
+            elif (self.browser.settings.browserskill_enabled and view.url and view.operation != "fill_preview"
+                  and view.mode != "local" and (device := await device_for(db, scope))):
+                payload.update(routing(device, None, payload.get("automatic_target_confirmed", False)))
+            record.payload = {**payload, "mode": mode,
                               "status": "waiting_device" if mode == "local" else "waiting_cloud",
                               "message": "", "blocker": None}
             view = self._view(record)
@@ -364,6 +392,8 @@ class BrowserTaskService:
         async with self.browser.factory.begin() as db:
             record = await self._get(db, scope, identifier, active=True, lock=True)
             payload = record.payload
+            if payload.get("browserskill"):
+                raise ApplicationError("BROWSER_DEVICE_MISMATCH", "请通过 BrowserSkill 任务卡继续。", 409)
             if not payload.get("automatic_target_confirmed"):
                 raise ApplicationError("BROWSER_TASK_CONFIRM_PAGE", "请先打开目标网页后从扩展继续", 409)
             if payload.get("status") != "waiting_device" or (
@@ -452,9 +482,13 @@ class BrowserTaskService:
             account = await db.get(User, scope.user_id)
             if account is None:
                 return []
-            devices = await db.scalars(_owned(scope, "device").where(
+            devices = list(await db.scalars(_owned(scope, "device").where(
                 BrowserRecord.payload["session_version"].as_integer() == account.session_version,
-            ).order_by(BrowserRecord.created_at.desc()).limit(_DEVICE_LIMIT))
+            ).order_by(BrowserRecord.created_at.desc()).limit(_DEVICE_LIMIT)))
+            if self.browser.settings.browserskill_enabled:
+                devices[:0] = list(await db.scalars(_owned(scope, "bsk_device").where(
+                    BrowserRecord.payload["session_version"].as_integer() == account.session_version,
+                ).order_by(BrowserRecord.created_at.desc()).limit(_DEVICE_LIMIT)))
             return [self._device_view(row) for row in devices]
 
     async def device_status(self, token: str) -> BrowserDeviceView:
@@ -473,6 +507,7 @@ class BrowserTaskService:
             await self._require_workspace(db, scope)
             query = _active_task(_owned(scope, "task")).where(
                 BrowserRecord.payload["status"].astext == "waiting_device",
+                BrowserRecord.payload["browserskill"].as_boolean().is_not(True),
             )
             if not overview_supported:
                 query = query.where(BrowserRecord.payload["operation"].astext != "overview")
@@ -508,6 +543,8 @@ class BrowserTaskService:
             record = await self._get(db, scope, identifier, active=True, lock=True)
             payload = record.payload
             claimed_device = payload.get("automatic_device_id")
+            if payload.get("browserskill"):
+                raise ApplicationError("BROWSER_DEVICE_MISMATCH", "任务已绑定 BrowserSkill。", 409)
             if payload.get("status") != "waiting_device" or (claimed_device and not (
                 resume_login and claimed_device == str(device.id)
                 and payload.get("blocker") == "login_required" and payload.get("automatic_deferred")
@@ -569,7 +606,7 @@ class BrowserTaskService:
                 bool(payload["url"]) and page_origin(result.url) == page_origin(payload["url"]) if workflow
                 else _tab_key(result.url) == _tab_key(payload["url"])
             )
-            if payload.get("mode") != "local" or not expected_page or (workflow and
+            if payload.get("browserskill") or payload.get("mode") != "local" or not expected_page or (workflow and
                     payload.get("automatic_device_id") != str(device.id)):
                 raise ApplicationError("BROWSER_WRONG_PAGE", "当前标签页与问答任务不匹配", 409)
             if record.payload.get("status") == "completed":

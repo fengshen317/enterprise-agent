@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { createBrowserPairing, type BrowserDevice, type BrowserPairing } from '../../api/browser'
+import {
+  browserSkillEnabled, createBrowserPairing, pairBrowserSkill, revokeBrowserSkill,
+  type BrowserDevice, type BrowserPairing,
+} from '../../api/browser'
 import { requestBrowserBridge, type BrowserBridgeResponse } from '../../api/browserBridge'
 import ChatDialog from '../../components/chat/ChatDialog.vue'
 import { browserError } from '../../components/chat/useCloudBrowserPreview'
@@ -17,6 +20,9 @@ const emit = defineEmits<{ close: []; refresh: [] }>()
 const origin = window.location.origin
 const pairing = ref<BrowserPairing | null>(null)
 const pairingBusy = ref(false)
+const skillEnabled = ref(false)
+const skillPairing = ref<BrowserPairing | null>(null)
+const skillError = ref('')
 const pairingError = ref('')
 const extensionStatus = ref<BrowserBridgeResponse | null>(null)
 const checkingExtension = ref(false)
@@ -59,7 +65,33 @@ async function checkExtension(): Promise<void> {
   }
 }
 
-onMounted(checkExtension)
+async function updateSkill(device?: BrowserDevice): Promise<void> {
+  if (pairingBusy.value) return
+  pairingBusy.value = true
+  skillError.value = ''
+  skillPairing.value = null
+  try {
+    if (device) {
+      await revokeBrowserSkill(device.id)
+      emit('refresh')
+    } else {
+      skillPairing.value = await pairBrowserSkill()
+    }
+  } catch (reason) {
+    skillError.value = browserError(reason)
+  } finally {
+    pairingBusy.value = false
+  }
+}
+
+onMounted(async () => {
+  void checkExtension()
+  try {
+    skillEnabled.value = await browserSkillEnabled()
+  } catch {
+    skillEnabled.value = false
+  }
+})
 onBeforeUnmount(() => {
   alive = false
   extensionCheck.abort()
@@ -79,65 +111,124 @@ onBeforeUnmount(() => {
           <dd>{{ cloudEnabled ? '可用' : cloudEnabled === false ? '未启用' : '待确认' }}</dd>
         </div>
       </dl>
-      <section class="browser-setup__section">
-        <h3>安装本机扩展</h3>
+      <section
+        v-if="skillEnabled"
+        class="browser-setup__section"
+      >
+        <h3>BrowserSkill · 本机浏览器</h3>
         <ol>
           <li>
             <a
-              href="/downloads/sequence-browser-extension.zip"
-              download="sequence-browser-extension.zip"
-            >下载 Chrome / Edge 扩展</a>并解压到本地。
+              href="https://github.com/Tencent/BrowserSkill/releases/tag/ext-v0.7.1"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              获取官方扩展 0.7.1
+            </a>，选择 Chrome 压缩包，在 Chrome 或 Edge 扩展管理页加载解压目录。
           </li>
-          <li>在浏览器地址栏打开 <code>chrome://extensions</code> 或 <code>edge://extensions</code>，启用开发者模式。</li>
-          <li>选择「加载已解压的扩展程序」，打开包含 <code>manifest.json</code> 的文件夹。</li>
+          <li>打开扩展的「远程连接」，粘贴下方一次性链接并保存。请勿分享链接。</li>
+          <li>刷新设备。新网址任务将使用最近配对的 BrowserSkill，在独立窗口访问已登录的网站。</li>
         </ol>
-      </section>
-      <section class="browser-setup__section">
-        <h3>配对到当前工作空间</h3>
-        <p>打开「序列浏览器扩展」，将下列地址填入 Sequence 服务地址，再输入一次性配对码。</p>
-        <code class="browser-setup__origin">{{ origin }}</code>
         <div class="browser-setup__actions">
           <button
             type="button"
-            :disabled="!localEnabled || pairingBusy"
-            @click="pair"
+            :disabled="pairingBusy || !localEnabled"
+            @click="updateSkill()"
           >
-            {{ pairingBusy ? '正在生成…' : '生成配对码' }}
+            生成配对链接
           </button>
-          <div
-            v-if="pairing"
-            class="browser-setup__code"
-            role="status"
+          <button
+            type="button"
+            :disabled="loading"
+            @click="emit('refresh')"
           >
-            <code>{{ pairing.code }}</code>
-            <small>有效至 {{ timeLabel(pairing.expires_at) }}</small>
-          </div>
+            刷新设备
+          </button>
+        </div>
+        <div
+          v-if="skillPairing"
+          class="browser-setup__code"
+        >
+          <input
+            readonly
+            aria-label="BrowserSkill 配对链接"
+            :value="skillPairing.code"
+            @focus="($event.target as HTMLInputElement).select()"
+          />
+          <small>有效至 {{ timeLabel(skillPairing.expires_at) }}</small>
         </div>
         <p
-          v-if="pairingError"
-          class="browser-setup__error"
+          v-if="skillError"
           role="alert"
+          class="browser-setup__error"
         >
-          {{ pairingError }}
+          {{ skillError }}
         </p>
       </section>
-      <section class="browser-setup__section">
-        <h3>本机自动执行</h3>
-        <p>配对后，在扩展中点击「允许访问所有网站」（一次），以后序列可以自动将浏览器任务交给当前浏览器。</p>
-        <div class="browser-setup__actions">
-          <button
-            type="button"
-            :disabled="checkingExtension"
-            @click="checkExtension"
+      <details :open="!skillEnabled">
+        <summary v-if="skillEnabled">
+          旧版扩展 · 当前标签页与填表预览
+        </summary>
+        <section class="browser-setup__section">
+          <h3>安装本机扩展</h3>
+          <ol>
+            <li>
+              <a
+                href="/downloads/sequence-browser-extension.zip"
+                download="sequence-browser-extension.zip"
+              >下载 Chrome / Edge 扩展</a>并解压到本地。
+            </li>
+            <li>在浏览器地址栏打开 <code>chrome://extensions</code> 或 <code>edge://extensions</code>，启用开发者模式。</li>
+            <li>选择「加载已解压的扩展程序」，打开包含 <code>manifest.json</code> 的文件夹。</li>
+          </ol>
+        </section>
+        <section class="browser-setup__section">
+          <h3>配对到当前工作空间</h3>
+          <p>打开「序列浏览器扩展」，将下列地址填入 Sequence 服务地址，再输入一次性配对码。</p>
+          <code class="browser-setup__origin">{{ origin }}</code>
+          <div class="browser-setup__actions">
+            <button
+              type="button"
+              :disabled="!localEnabled || pairingBusy"
+              @click="pair"
+            >
+              {{ pairingBusy ? '正在生成…' : '生成配对码' }}
+            </button>
+            <div
+              v-if="pairing"
+              class="browser-setup__code"
+              role="status"
+            >
+              <code>{{ pairing.code }}</code>
+              <small>有效至 {{ timeLabel(pairing.expires_at) }}</small>
+            </div>
+          </div>
+          <p
+            v-if="pairingError"
+            class="browser-setup__error"
+            role="alert"
           >
-            检查扩展
-          </button>
-          <span role="status">当前浏览器 · {{ extensionLabel }}</span>
-        </div>
-        <p v-if="!checkingExtension && !extensionStatus">
-          首次安装或配对后，可以刷新序列页面再检查。
-        </p>
-      </section>
+            {{ pairingError }}
+          </p>
+        </section>
+        <section class="browser-setup__section">
+          <h3>本机自动执行</h3>
+          <p>配对后，在扩展中点击「允许访问所有网站」（一次），以后序列可以自动将浏览器任务交给当前浏览器。</p>
+          <div class="browser-setup__actions">
+            <button
+              type="button"
+              :disabled="checkingExtension"
+              @click="checkExtension"
+            >
+              检查扩展
+            </button>
+            <span role="status">当前浏览器 · {{ extensionLabel }}</span>
+          </div>
+          <p v-if="!checkingExtension && !extensionStatus">
+            首次安装或配对后，可以刷新序列页面再检查。
+          </p>
+        </section>
+      </details>
       <section class="browser-setup__section">
         <div class="browser-setup__device-heading">
           <h3>已配对设备</h3>
@@ -166,6 +257,14 @@ onBeforeUnmount(() => {
           >
             <strong>{{ device.name }}</strong>
             <span>已配对 · 有效至 {{ timeLabel(device.expires_at) }}</span>
+            <button
+              v-if="skillEnabled && device.name.startsWith('BrowserSkill · ')"
+              type="button"
+              :disabled="pairingBusy"
+              @click="updateSkill(device)"
+            >
+              解除配对
+            </button>
           </li>
         </ul>
         <p v-else-if="devices && !loading && !statusError">
@@ -203,7 +302,9 @@ onBeforeUnmount(() => {
   &__code code { font-weight: 650; }
   &__actions, &__code, &__device-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
   &__device-heading { justify-content: space-between; width: 100%; }
-  &__actions button, &__device-heading button { @include secondary-action; }
+  &__actions button, &__device-heading button, &__devices button { @include secondary-action; }
+  &__code input { min-width: 0; width: 100%; color: $ink; border: 1px solid $line; padding: 6px; }
+  summary { cursor: pointer; color: $muted; margin-bottom: 8px; }
   &__error { color: $log-error; }
   &__devices { padding: 0; margin: 0; width: 100%; list-style: none; }
   &__devices li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; padding: 8px 0; border-bottom: 1px solid $line; }

@@ -44,17 +44,45 @@ RUN uv export --locked --no-dev --no-emit-project --output-file /tmp/requirement
     && uv venv \
     && uv pip sync --default-index "$EA_PYPI_INDEX_URL" --require-hashes /tmp/requirements.txt
 
+FROM python:3.13-slim-bookworm AS browserskill
+ARG TARGETARCH
+# 固定 CLI 和扩展配套版本，只提取校验通过的单个程序。
+RUN python - <<'PY'
+import hashlib
+import io
+import os
+import tarfile
+from pathlib import Path
+from urllib.request import urlopen
+
+arch, digest = {
+    "amd64": ("x86_64", "79e1ef6d86752585430c9baf49abbc3dbce35a6a29b77254c6701be8e49540fe"),
+    "arm64": ("aarch64", "cba170d571fed0cd468fa1e0694f88d659b52dc8d4eeabbb2107bc3bc4723e00"),
+}[os.environ.get("TARGETARCH") or "amd64"]
+url = f"https://github.com/Tencent/BrowserSkill/releases/download/cli-v0.7.1/bsk-v0.7.1-{arch}-unknown-linux-musl.tar.gz"
+with urlopen(url, timeout=120) as response:
+    archive = response.read()
+if hashlib.sha256(archive).hexdigest() != digest:
+    raise SystemExit("BrowserSkill 发布校验失败")
+with tarfile.open(fileobj=io.BytesIO(archive)) as package:
+    Path("/usr/local/bin/bsk").write_bytes(package.extractfile("bsk").read())
+Path("/usr/local/bin/bsk").chmod(0o755)
+PY
+
 FROM python:3.13-slim-bookworm AS runtime
 # 微信密钥保存在 API 主目录的持久卷中，镜像升级可沿用已安装的 Compose。
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    EA_BROWSERSKILL_ENABLED=true \
     EA_CHANNEL_TOKEN_KEY_FILE=/home/enterprise-agent/.enterprise-agent/wechat-token.key \
     EA_YANGJIBAO_CLI_PATH=/usr/local/bin/fundpeek
 RUN groupadd --gid 10001 enterprise-agent \
     && useradd --uid 10001 --gid enterprise-agent --create-home enterprise-agent
 WORKDIR /app
 COPY --from=dependencies /app/.venv ./.venv
+COPY --from=browserskill /usr/local/bin/bsk /usr/local/bin/bsk
+COPY third_party/BrowserSkill-LICENSE.txt /usr/share/doc/browserskill/LICENSE
 COPY --from=fundpeek /go/bin/fundpeek /usr/local/bin/fundpeek
 COPY --from=meeting /usr/local/bin/tmeet /usr/local/bin/tmeet
 COPY --from=meeting /opt/tmeet/node_modules/@tencentcloud/tmeet/LICENSE /usr/share/doc/tencentmeeting-cli/LICENSE

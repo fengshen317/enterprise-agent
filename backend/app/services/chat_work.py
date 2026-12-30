@@ -49,6 +49,22 @@ def _browser_facts(payload: dict[str, object], result: dict[str, object], includ
             if fact := _fact(f"请求 · {label}", action.get("value")):
                 facts.append(fact)
     controls = result.get("controls")
+    signals = payload.get("page_signals")
+    if recovery := _fact("恢复", payload.get("recovery")):
+        facts.append(recovery)
+    if isinstance(signals, dict):
+        pager = signals.get("pager")
+        if isinstance(pager, dict) and pager.get("number"):
+            facts.append(WorkFact(label="分页", value=f"第 {pager['number']} 页 · 共 {pager['total']} 条"))
+        selected = signals.get("selections")
+        if isinstance(selected, dict):
+            for key, value in selected.items():
+                if fact := _fact(f"筛选 · {key}", value):
+                    facts.append(fact)
+    if isinstance(signals, dict) and isinstance(signals.get("dates"), dict):
+        for key, value in signals["dates"].items():
+            if fact := _fact(f"页面 · {key}", value):
+                facts.append(fact)
     if isinstance(controls, list):
         for control in controls:
             if isinstance(control, dict) and control.get("kind") == "filter":
@@ -96,7 +112,11 @@ def _browser_step(record: BrowserRecord, owner: Run, include_samples: bool) -> W
     result = payload.get("result") or {}
     action = payload.get("action") or {}
     title = BROWSER_LABELS.get(str(payload.get("operation")), "读取网页")
-    if action.get("kind") == "click":
+    if payload.get("agent_phase") == "observe":
+        title = "观察查询页面"
+    elif payload.get("agent_phase") == "jump":
+        title = f"跳到第 {action.get('value')} 页"
+    elif action.get("kind") == "click":
         title = f"点击「{action.get('label', '')}」"
     elif action.get("kind") == "filter":
         title = f"设置「{action.get('label', '')}」"
@@ -226,12 +246,18 @@ async def list_work(
                         & (Message.sequence == root.input_sequence) & (Message.role == "user"))
                   .where(root.id.in_(work_ids), root.conversation_id.in_(conversations)))).all()
     titles = {identifier: content for identifier, content in title_rows}
-    records_by_run = {item.payload["run_id"]: item for item in browsers}
+    by_run: dict[str, list[BrowserRecord]] = defaultdict(list)
+    for item in browsers:
+        by_run[item.payload["run_id"]].append(item)
     steps: dict[UUID | None, list[WorkStep]] = defaultdict(list)
     for run, reply in history:
-        if browser_enabled and (record := records_by_run.get(str(run.id))) is not None:
-            steps[run.work_id].append(_browser_step(record, run, conversation_id is not None))
+        if browser_enabled:
+            for record in by_run[str(run.id)]:
+                steps[run.work_id].append(_browser_step(record, run, conversation_id is not None))
         if step := _reply_step(run, reply):
+            if browser_enabled and by_run[str(run.id)] and by_run[str(run.id)][-1].payload.get("agent_phase"):
+                # 一个问答内的浏览器操作先于交付，按最后一次回执排列。
+                step = step.model_copy(update={"started_at": by_run[str(run.id)][-1].created_at})
             steps[run.work_id].append(step)
     work_by_run = {run.id: run.work_id for run, _ in history}
     for report_id, title, created_at, owner_id in reports:
@@ -246,7 +272,7 @@ async def list_work(
     views = []
     for run, reply, next_sequence in current:
         assert run.work_id is not None
-        browser = records_by_run.get(str(run.id))
+        browser = by_run[str(run.id)][-1] if by_run[str(run.id)] else None
         status, reason = _work_state(run, reply, reply.sequence == next_sequence - 1, browser,
                                      run.work_id in approvals, browser_enabled)
         if conversation_id is None and status not in {"waiting_login", "waiting_input", "waiting_browser", "retryable"}:

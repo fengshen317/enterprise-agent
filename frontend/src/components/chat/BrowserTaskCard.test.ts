@@ -1,13 +1,14 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
-  executeBrowserTask, getBrowserTask, getCloudBrowserFrame, getCloudBrowserSession, retryLocalBrowserTask,
+  executeBrowserSkill, executeBrowserTask, getBrowserTask, getCloudBrowserFrame, getCloudBrowserSession, retryLocalBrowserTask,
   sendCloudBrowserInput, type BrowserTask, type CloudBrowserSession,
 } from '../../api/browser'
 import BrowserTaskCard from './BrowserTaskCard.vue'
 import CloudBrowserControl from './CloudBrowserControl.vue'
 
 vi.mock('../../api/browser', () => ({
+  executeBrowserSkill: vi.fn(),
   executeBrowserTask: vi.fn(), getBrowserTask: vi.fn(), getCloudBrowserSession: vi.fn(),
   getCloudBrowserFrame: vi.fn(), retryLocalBrowserTask: vi.fn(), sendCloudBrowserInput: vi.fn(),
 }))
@@ -57,6 +58,7 @@ beforeEach(() => {
   vi.mocked(getBrowserTask).mockReset().mockResolvedValue(waiting)
   vi.mocked(retryLocalBrowserTask).mockReset().mockResolvedValue(waiting)
   vi.mocked(executeBrowserTask).mockReset()
+  vi.mocked(executeBrowserSkill).mockReset()
   vi.mocked(getCloudBrowserSession).mockReset()
   vi.mocked(getCloudBrowserFrame).mockReset()
   vi.mocked(sendCloudBrowserInput).mockReset()
@@ -66,6 +68,31 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   vi.useRealTimers()
+})
+
+it('BrowserSkill 读取只派发一次，完成后接续原问题', async () => {
+  vi.mocked(getBrowserTask).mockResolvedValue({ ...waiting, browserskill: true })
+  vi.mocked(executeBrowserSkill).mockResolvedValue({ ...waiting, browserskill: true, status: 'completed' })
+  const wrapper = mountCard()
+  await flushPromises()
+  expect(executeBrowserSkill).toHaveBeenCalledExactlyOnceWith(taskId, false)
+  expect(wrapper.emitted('answer')).toHaveLength(1)
+  wrapper.unmount()
+})
+
+it('BrowserSkill 涉及页面写入时等用户确认且不通过旧扩展重放', async () => {
+  const target = { ...waiting, browserskill: true, confirm_action: '填写物料编码 M123' }
+  vi.mocked(getBrowserTask).mockResolvedValue(target)
+  vi.mocked(executeBrowserSkill).mockResolvedValue({ ...target, dispatched: true })
+  const wrapper = mountCard()
+  await flushPromises()
+  expect(executeBrowserSkill).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('填写物料编码 M123')
+  await wrapper.findAll('button').find(b => b.text() === '确认执行此步')!.trigger('click')
+  await flushPromises()
+  expect(executeBrowserSkill).toHaveBeenCalledExactlyOnceWith(taskId, true)
+  expect(wrapper.text()).not.toContain('确认执行此步')
+  wrapper.unmount()
 })
 
 it('已一次授权时自动交接当前任务，并按服务端回执续答', async () => {

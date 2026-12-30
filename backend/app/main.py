@@ -18,6 +18,7 @@ from app.api.agents import router as agent_router
 from app.api.auth import SESSION_SLOT_HEADER
 from app.api.auth import router as auth_router
 from app.api.browser import router as browser_router
+from app.api.browserskill import router as browserskill_router
 from app.api.channels import router as channel_router
 from app.api.chat import router as chat_router
 from app.api.chat_memory import router as chat_memory_router
@@ -61,6 +62,7 @@ from app.services.agents import AgentService
 from app.services.approvals import ApprovalService
 from app.services.auth import AuthService
 from app.services.browser_read import BrowserReadService
+from app.services.browserskill import daemon as browserskill_daemon
 from app.services.chat_runtime import ChatRuntime
 from app.services.config_service import ConfigService
 from app.services.document_control import DocumentControlService
@@ -256,7 +258,8 @@ def create_app(
         app.state.provider_health = health
         health_worker = asyncio.create_task(health.monitor(config_service, app.state.embedding_profiles))
         try:
-            yield
+            async with browserskill_daemon(config):
+                yield
         finally:
             try:
                 health_worker.cancel()
@@ -359,6 +362,7 @@ def create_app(
     app.include_router(router)
     app.include_router(auth_router)
     app.include_router(browser_router)
+    app.include_router(browserskill_router)
     app.include_router(initial_setup_router)
     app.include_router(admin_router)
     from app.api.conversation_library import router as conversation_library_router

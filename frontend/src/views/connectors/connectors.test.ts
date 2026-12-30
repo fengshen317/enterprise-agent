@@ -4,7 +4,9 @@ import { toDataURL } from 'qrcode'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import * as api from '../../api/connectors'
-import { createBrowserPairing, getBrowserCapabilities, listBrowserDevices } from '../../api/browser'
+import {
+  browserSkillEnabled, createBrowserPairing, getBrowserCapabilities, listBrowserDevices, pairBrowserSkill,
+} from '../../api/browser'
 import { useAuthStore } from '../../stores/auth'
 import { useConnectorsStore } from '../../stores/connectors'
 import ConnectorNotice from '../../components/ConnectorNotice.vue'
@@ -12,7 +14,10 @@ import ConnectorConfigDialog from './ConnectorConfigDialog.vue'
 import ConnectorsView from './ConnectorsView.vue'
 
 vi.mock('qrcode', () => ({ toDataURL: vi.fn() }))
-vi.mock('../../api/browser', () => ({ createBrowserPairing: vi.fn(), getBrowserCapabilities: vi.fn(), listBrowserDevices: vi.fn() }))
+vi.mock('../../api/browser', () => ({
+  createBrowserPairing: vi.fn(), getBrowserCapabilities: vi.fn(), listBrowserDevices: vi.fn(),
+  browserSkillEnabled: vi.fn(), pairBrowserSkill: vi.fn(), revokeBrowserSkill: vi.fn(),
+}))
 vi.mock('../../api/connectors', async original => ({
   ...await original<typeof api>(), listConnectors: vi.fn(), getConnector: vi.fn(),
   authenticateConnector: vi.fn(), getConnectorAuthStatus: vi.fn(), testConnector: vi.fn(),
@@ -176,6 +181,8 @@ it('内置浏览器显示安装与配对步骤，并只展示当前工作空间�
     { id: 'device', name: 'Chrome 测试设备', expires_at: '2099-01-01T00:00:00Z' },
   ]).mockResolvedValue([])
   vi.mocked(createBrowserPairing).mockResolvedValue({ code: 'SINGLE-USE', expires_at: '2099-01-01T00:00:00Z' })
+  vi.mocked(browserSkillEnabled).mockResolvedValue(true)
+  vi.mocked(pairBrowserSkill).mockResolvedValue({ code: 'wss://test/extension#one', expires_at: '2099-01-01T00:00:00Z' })
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/capabilities', component: ConnectorsView }],
@@ -190,6 +197,9 @@ it('内置浏览器显示安装与配对步骤，并只展示当前工作空间�
   expect(dialog.text()).toContain('edge://extensions')
   expect(dialog.text()).toContain('在扩展中点击「允许访问所有网站」（一次）')
   expect(dialog.text()).toContain('当前浏览器 · 自动执行未启用')
+  await dialog.findAll('button').find(button => button.text() === '生成配对链接')!.trigger('click')
+  await flushPromises()
+  expect(dialog.get<HTMLInputElement>('[aria-label="BrowserSkill 配对链接"]').element.value).toBe('wss://test/extension#one')
   extensionGranted = true
   await dialog.findAll('button').find(button => button.text() === '检查扩展')!.trigger('click')
   await flushPromises()
@@ -204,6 +214,7 @@ it('内置浏览器显示安装与配对步骤，并只展示当前工作空间�
   useAuthStore().selectedWorkspaceId = 'w2'
   await flushPromises()
   expect(wrapper.get('dialog').text()).not.toContain('SINGLE-USE')
+  expect(wrapper.get('dialog').find('[aria-label="BrowserSkill 配对链接"]').exists()).toBe(false)
   expect(wrapper.get('dialog').text()).not.toContain('Chrome 测试设备')
   wrapper.unmount()
 })

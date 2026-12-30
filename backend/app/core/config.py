@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:8686", "http://127.0.0.1:8686"]
     tools_enabled: bool = True
     browser_pilot_enabled: bool = True
+    browserskill_enabled: bool = False
+    browserskill_cli: str = "bsk"
+    browserskill_home: Path = Path.home() / ".enterprise-agent" / "browserskill"
+    browserskill_port: int = Field(default=52818, ge=1024, le=65535)
     browser_allowed_origin: str = ""
     browser_runner_url: str = ""
     browser_runner_token: SecretStr = SecretStr("")
