@@ -1,5 +1,6 @@
 """首页菜单只能提供导航提示，不得扩大当前任务的授权。"""
 
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -10,7 +11,7 @@ from app.agents.browser_agent import BrowserAgent, alarm_advice
 from app.agents.browser_query import Query, choose
 from app.core.errors import ApplicationError
 from app.schemas.auth import ResourceScope
-from app.schemas.browser_task import BrowserPageAction, BrowserWorkflowState
+from app.schemas.browser_task import BrowserPageAction, BrowserWorkflowState, BrowserWorkflowTable
 
 ROOT = "https://example.test/"
 GOAL = "请用本机浏览器从系统首页进入，自主探索菜单找到异常告警，筛选状态为已确认，查询全部页"
@@ -89,6 +90,54 @@ async def test_replay_rebinds_and_falls_back(monkeypatch: pytest.MonkeyPatch) ->
     rank.assert_awaited_once()
     with pytest.raises(ApplicationError):
         await stale.pick(MagicMock(), '@e1 menuitem "删除"')
+
+
+async def test_semantic_leaf_excludes_reports_and_dangerous_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """质量问题匹配页面用途，模型只能从当前明细候选选择一次点击。"""
+    rank = AsyncMock(return_value="@e24")
+    monkeypatch.setattr(nav, "ask", rank)
+    plan = nav.MenuPlan(nav.QUALITY_TOPIC, [], roots={"生产管理"}, module="生产管理", route=["生产管理"])
+    text = MENU + '\n@e21 menuitem "不合格分析"\n@e22 menuitem "删除不良"\n@e24 menuitem "缺陷明细"'
+    assert await plan.pick(MagicMock(), text) == ("@e24", "缺陷明细")
+    assert rank.await_args.args[-1]["候选菜单"] == {"@e24": "缺陷明细"}
+    assert plan.route == ["生产管理", "缺陷明细"]
+
+
+async def test_quality_item_counts_and_privacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同单多项保留，复测通过项单列，判定不符时不得扩大统计范围。"""
+    query = Query("查本月质量问题", ROOT, "2026-12-01", 10, end="2026-12-31", quality=True)
+    agent = BrowserAgent(MagicMock(), query, MagicMock(), MagicMock(), focus="检验日期")
+    window = {"label": "检验日期", "from": query.day, "to": query.end}
+    data = {"agent_phase": "query", "page_signals": {"dates": {}, "windows": {"a": window}}}
+    table = BrowserWorkflowTable(
+        columns=["检验日期", "检验单号", "检验项目", "检验结果"], truncated=False,
+        rows=[[query.day, "单甲", "项目一", "不合格"], [query.day, "单甲", "项目二", "复测合格"]],
+    )
+    state = BrowserWorkflowState(url=ROOT, title="", controls=[], tables=[table])
+    agent._accept(state, data)
+    ask = AsyncMock(return_value="建议复检。")
+    monkeypatch.setattr("app.agents.browser_agent.ask", ask)
+    answer = await agent._answer("已到末页")
+    assert "1 张检验单" in answer and "不合格 1 项" in answer and "复测合格 1 项" in answer
+    assert "项目一" in answer and "项目二" not in answer
+    assert ask.await_args.args[-1] == {"任务": "质量问题复核建议", "检验项目降序分组（同组并列）": [["ITEM_01"]]}
+    agent.query = replace(query, all_pages=True)
+    agent.pager = {"number": 1, "total": 4, "size": 2, "jump": "@e1"}
+    signals = {**data["page_signals"], "pager": {**agent.pager, "number": 2}}
+    assert agent._reposition(state, {"agent_phase": "page", "page_signals": signals}) == 1
+    assert agent._reposition(state, {"agent_phase": "jump", "page_signals": signals}) == 1
+    agent.history = [BrowserPageAction(kind="filter", label="@e1 跳转页码", value="2")] * 2
+    assert agent._reposition(state, {"agent_phase": "jump", "page_signals": signals}) is None
+    assert agent._reposition(state, {"agent_phase": "jump", "page_signals": {**signals, "pager": agent.pager}}) == 2
+    drift = {**signals, "selections": {"a": 1}}
+    assert agent._reposition(state, {"agent_phase": "page", "page_signals": drift}) is None
+    agent.pager = {}
+    table.rows[0][0] = "2026-11-30"
+    with pytest.raises(ApplicationError, match="日期"):
+        agent._accept(state, data)
+    window["to"] = "2027-01-01"
+    with pytest.raises(ApplicationError, match="起止日期"):
+        agent._accept(state, data)
 
 
 async def test_form_reuses_locked_column(monkeypatch: pytest.MonkeyPatch) -> None:

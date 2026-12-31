@@ -35,6 +35,9 @@ _LOCAL = r"(?:本地|本机|这台电脑)(?:的)?(?:浏览器)?"
 _CLOUD = r"(?:远端|远程|云端)(?:的)?(?:浏览器)?"
 _EXPLICIT = r"(?<!不)(?<!别)(?<!不要)(?:请用|使用|用|通过|在|选择|走)\s*"
 _EITHER = r"\s*(?:还是|或者|或|和|与|/|、)\s*"
+_REFUSE_MODE = re.compile(
+    rf"(?:不要|别|禁止|不能|不想|不必|无需|不)\s*(?:再)?(?:使用|用|通过|在|选择|走)?\s*(?P<mode>{_LOCAL}|{_CLOUD})"
+)
 _DEVICE_LIMIT = 10
 _TASK_SCAN_LIMIT = 40
 _MAX_WORKFLOW_STEPS = 10
@@ -42,6 +45,7 @@ _MAX_BSK_STEPS = 30
 _URL_SAFE = "/?:%#[]@!$&'()*+,;=-._~"
 _PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 _USER_PAGE_URL = re.compile(r'''https?://[^\s<>"'`，。；、？！【】（）“”]+''', re.IGNORECASE)
+_CURRENT_PAGE = re.compile(r"当前(?:的)?(?:网页|页面|标签)|这个页面")
 
 
 _CHINESE_LINK_SUFFIX = re.compile(
@@ -112,14 +116,35 @@ def _browser_target(value: str, messages: list[str]) -> str:
 
 
 def requested_browser_mode(message: str) -> BrowserMode | None:
-    """只从用户原话识别明确的执行位置，其他情况通过卡片确认。"""
+    """仅提取明确选择，避免把无关的普通对话识别为浏览器任务。"""
     if re.search(f"{_LOCAL}{_EITHER}{_CLOUD}|{_CLOUD}{_EITHER}{_LOCAL}", message):
         return None
     local = re.search(_EXPLICIT + _LOCAL, message) or re.search(r"^\s*" + _LOCAL + r"\s*(?:执行|运行|跑)", message)
-    cloud = re.search(_EXPLICIT + _CLOUD, message) or re.search(r"^\s*" + _CLOUD + r"\s*(?:执行|运行|跑)", message)
+    cloud = re.search(_EXPLICIT + _CLOUD, message) or re.search(
+        r"^\s*" + _CLOUD + r"\s*(?:执行|运行|跑|打开|访问|查看|读取|查询)", message,
+    )
     if bool(local) == bool(cloud):
         return None
     return "local" if local else "cloud"
+
+
+def browser_task_mode(messages: list[str]) -> BrowserMode | None:
+    """仅在浏览器任务中默认本机，先看最新指令，再看原目标，禁止把否定指令当授权。"""
+    for message in messages:
+        text = _USER_PAGE_URL.sub(" ", message)
+        excluded = {
+            "local" if re.fullmatch(_LOCAL, match["mode"]) else "cloud"
+            for match in _REFUSE_MODE.finditer(text)
+        }
+        mode = requested_browser_mode(_REFUSE_MODE.sub(" ", text))
+        if mode and mode not in excluded:
+            return mode
+        if "local" in excluded:
+            # 不能未经指定将站点交给云端。
+            return None
+        if "cloud" in excluded:
+            return "local"
+    return "local"
 
 
 def _tab_key(value: str) -> tuple[tuple[str, str | None, int], str, str, str]:
@@ -143,6 +168,32 @@ def user_named_browser_page(target: str, messages: list[str]) -> bool:
             except ApplicationError:
                 continue
     return False
+
+
+async def conversation_entry(
+    db: AsyncSession, scope: ResourceScope, conversation: UUID, device: UUID,
+) -> tuple[str, tuple[str, str] | None]:
+    """只复用同一会话、账号和设备仍有效的用户指定入口，派生任务不能延长原授权。"""
+    payload = BrowserRecord.payload
+    tasks = _owned(scope, "task").where(
+        payload["conversation_id"].astext == str(conversation),
+        payload["mode"].astext == "local", payload["bsk_device"].astext == str(device),
+        payload["automatic_target_confirmed"].as_boolean().is_(True),
+        payload["status"].astext == "completed", payload["operation"].astext.in_(("overview", "read", "workflow")),
+    )
+    entries = list(await db.scalars(tasks.where(
+        payload["inherited_entry"].as_boolean().is_not(True),
+        payload["agent_phase"].astext.is_(None) | payload["agent_phase"].astext.in_(("query", "page", "jump")),
+    ).with_only_columns(payload["url"].astext).distinct().limit(2)))
+    if len(entries) != 1 or not entries[0]:
+        return "", None
+    latest = await db.scalar(tasks.order_by(BrowserRecord.created_at.desc()).limit(1))
+    if not latest or latest.payload.get("url") != entries[0]:
+        return "", None
+    bounds = latest.payload.get("quality_dates")
+    if isinstance(bounds, list) and len(bounds) == 2 and all(isinstance(item, str) for item in bounds):
+        return entries[0], (bounds[0], bounds[1])
+    return entries[0], None
 
 
 def _active_task(query: Select[tuple[BrowserRecord]]) -> Select[tuple[BrowserRecord]]:
@@ -238,7 +289,7 @@ class BrowserTaskService:
                 Message.conversation_id == conversation_id, Message.sequence.in_(sequences), Message.role == "user",
             ).order_by(Message.sequence.desc())))
             target = _browser_target(arguments.url, messages) if arguments.url else ""
-            mode = next((value for content in messages if (value := requested_browser_mode(content))), None)
+            mode = browser_task_mode(messages)
             task_id = uuid4()
             carry: dict[str, str | int | bool | list[str]] = {}
             if arguments.operation == "workflow":
@@ -278,7 +329,10 @@ class BrowserTaskService:
                     raise ApplicationError("BROWSER_OBSERVATION_REQUIRED", "请先读取目标页面的可用查询控件", 422)
                 else:
                     carry = {"workflow_id": str(task_id), "workflow_step": 1, "data_epoch": 0}
-            if not target and mode != "local":
+            if not target and (mode != "local" or not any(
+                requested_browser_mode(message) == "local" or _CURRENT_PAGE.search(message)
+                for message in messages
+            )):
                 raise ApplicationError("BROWSER_TARGET_REQUIRED", "需要网站地址，或请用户指定使用当前本机标签页", 422)
             status = "waiting_device" if mode == "local" else "waiting_cloud" if mode == "cloud" else "choose_mode"
             if (mode == "local" and self.browser.settings.browserskill_enabled and target
@@ -286,7 +340,18 @@ class BrowserTaskService:
                     and carry.get("workflow_step", 1) == 1):
                 device = await device_for(db, scope)
                 if device:
-                    carry.update(routing(device, None, user_named_browser_page(target, messages)))
+                    confirmed = user_named_browser_page(target, messages)
+                    if (not confirmed and arguments.operation == "workflow" and not arguments.action
+                            and len(messages) == 1):
+                        # 再从当前用户原话复核，模型传入的地址本身不构成授权。
+                        from app.agents.browser_query import Query
+
+                        entry, dates = await conversation_entry(db, scope, conversation_id, device.id)
+                        query = Query.from_goal(messages[0], entry=entry, previous=dates)
+                        if query and query.quality and entry == target == query.url:
+                            confirmed = True
+                            carry.update(automatic_target_confirmed=True, inherited_entry=True)
+                    carry.update(routing(device, None, confirmed))
             record = BrowserRecord(
                 id=task_id, workspace_id=scope.workspace_id, user_id=scope.user_id, kind="task", lookup=lookup,
                 expires_at=_now() + READ_TTL,

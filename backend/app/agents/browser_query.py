@@ -3,15 +3,25 @@
 import json
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from app.agents.llm import create_llm
 from app.core.errors import ApplicationError
 from app.schemas.browser_task import BrowserPageAction, BrowserPageControl, BrowserWorkflowState
 from app.services.browser_metrics import MAX_PAGES
-from app.services.browser_tasks import _bare_page_urls, requested_browser_mode, user_named_browser_page
-from app.services.browserskill_page import DATE_FIELDS, JUMP, PICKERS, SEARCH_ACTIONS, picker_name
+from app.services.browser_tasks import _bare_page_urls, browser_task_mode, user_named_browser_page
+from app.services.browserskill_page import (
+    BATCH_SIZE,
+    DATE_FIELDS,
+    JUMP,
+    PAGE_SIZE,
+    PICKERS,
+    QUALITY_COLUMNS,
+    SEARCH_ACTIONS,
+    picker_name,
+)
 from app.services.chat_agent import ChatAgentExecutor
 
 _DAY = re.compile(r"(?<!\d)(20\d\d)\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?(?!\d)")
@@ -27,11 +37,50 @@ _OPTION_FIELDS = {"车间", "工序", "设备", "产线", "班次", "区域", "�
 SETUP_STEPS = 20
 _RANGE = re.compile(r"第\s*(\d{1,8})\s*页?\s*(?:到|至|[-~—])\s*第?\s*(\d{1,8})\s*页")
 _SINGLE = re.compile(r"(?:第|跳到|跳至|跳转到)\s*(\d{1,8})\s*页")
+_RELATIVE = re.compile(r"今天|今日|昨天|昨日|本周|这周|本月|这个月|上个月|上月|(?:最近|近)\s*[7七]\s*天")
+_QUALITY = re.compile(r"不合格|质量.{0,8}(?:问题|异常|缺陷|明细)|质检.{0,6}(?:问题|异常|明细)")
+_FOLLOW = re.compile(r"^(?:那|再|继续|请|帮我|看看|查下|查一下|按|统计|分析|汇总|哪个|哪些|的|问题|最多|呢|分布|"
+                     r"检验项目|工序|产线|车间|异常代码|不合格|明细|[，。？?\s])+$")
+
+
+def date_window(text: str, today: date) -> tuple[str, str] | None:
+    """按业务时区一次解析闭区间，未识别的限定或冲突日期不能忽略。"""
+    absolute = list(_DAY.finditer(text))
+    relative = _RELATIVE.findall(text)
+    remainder = re.sub(r"\s+", "", _RELATIVE.sub("", _DAY.sub("", text)))
+    if re.search(r"\d月|\d年|\d日|[至到~—-]\d{1,2}(?:日|月)|最近|过去|上周|前天|今年|季度|近\d+天", remainder):
+        return None
+    if len(relative) > 1 or len(absolute) > 2 or (relative and absolute):
+        return None
+    if absolute:
+        try:
+            days = [date(*map(int, m.groups())).isoformat() for m in absolute]
+        except ValueError:
+            return None
+        if len(days) == 1:
+            return days[0], ""
+        if days[0] > days[1] or text[absolute[0].end():absolute[1].start()].strip() not in {"至", "到", "~", "-", "—"}:
+            return None
+        return days[0], days[1]
+    if not relative:
+        return "", ""
+    token = relative[0]
+    if token in {"昨天", "昨日", "今天", "今日"}:
+        return (today - timedelta(days=int(token in {"昨天", "昨日"}))).isoformat(), ""
+    end = today
+    if token in {"上月", "上个月"}:
+        end = today.replace(day=1) - timedelta(days=1)
+        start = end.replace(day=1)
+    elif token in {"本月", "这个月"}:
+        start = today.replace(day=1)
+    else:
+        start = today - timedelta(days=today.weekday() if token in {"本周", "这周"} else 6)
+    return start.isoformat(), end.isoformat()
 
 
 @dataclass(frozen=True)
 class Query:
-    """只使用用户明示的本机查询，不从网页或模型推断权限。"""
+    """默认在本机执行用户给出网址的只读查询，不从网页或模型推断授权。"""
 
     goal: str
     url: str
@@ -39,33 +88,41 @@ class Query:
     limit: int
     start: int = 1
     all_pages: bool = False
+    end: str = ""
+    quality: bool = False
 
     @classmethod
-    def from_goal(cls, goal: str) -> "Query | None":
-        """要求唯一网址，范围歧义交回普通问答。"""
-        if requested_browser_mode(goal) != "local" or _UNSAFE.search(goal):
+    def from_goal(
+        cls, goal: str, *, entry: str = "", today: date | None = None, previous: tuple[str, str] | None = None,
+    ) -> "Query | None":
+        """仅允许当前原话或同对话已核实的唯一入口，范围歧义交回普通问答。"""
+        if browser_task_mode([goal]) != "local" or _UNSAFE.search(goal):
             return None
         urls = {value for _, value in _bare_page_urls(goal)}
-        if len(urls) != 1:
+        if len(urls) > 1 or (not urls and (not entry or re.search(r"https?[:：]|www\.", goal, re.I))):
             return None
-        url = urls.pop()
+        url = next(iter(urls), entry)
         try:
-            if not user_named_browser_page(url, [goal]):
+            if urls and not user_named_browser_page(url, [goal]):
                 return None
         except ApplicationError:
             return None
         text = goal.replace(url, " ")
-        if not re.search(r"查|筛选|统计|汇总|分析|翻页|前.{1,3}页", text):
+        follow = bool(previous and not urls and _FOLLOW.fullmatch(text) and re.search(
+            "产线|工序|项目|异常代码|明细|不合格", text,
+        ))
+        quality = bool(_QUALITY.search(text)) or follow
+        if not urls and not quality:
             return None
-        matches = _DAY.findall(text)
-        if len(matches) > 1 or re.search(r"昨天|今天|上周|本月|昨日|最近|上月|过去|本周|前天", text):
+        if not follow and not re.search(r"查|筛选|统计|汇总|分析|翻页|前.{1,3}页|看下|看看", text):
             return None
-        remainder = re.sub(r"\s+", "", _DAY.sub("", text))
-        if re.search(r"\d月|\d年|(?:到|至|~|—|-)\d{1,2}(?:日|月)|\d{1,2}日", remainder):
+        window = date_window(text, today or datetime.now(ZoneInfo("Asia/Shanghai")).date())
+        if window is None:
             return None
-        try:
-            day = date(*map(int, matches[0])).isoformat() if matches else ""
-        except ValueError:
+        day, end = window
+        if quality and not day and previous and not urls:
+            day, end = previous
+        if quality and not day:
             return None
         page_text = re.sub(r"(?<=第)[一二两三四五六七八九十](?=页|到|至)", lambda m: str(_PAGES[m[0]]), text)
         requested = _PAGE_COUNT.search(page_text)
@@ -73,6 +130,8 @@ class Query:
         single = _SINGLE.search(page_text)
         start = 1
         all_pages = bool(re.search(r"(?:所有|全部)(?:分页|页|记录|数据)|逐页|翻完|查全|读取全部|查询全部", text))
+        if quality and not (pages or single or requested):
+            all_pages = True
         if not pages and len(_SINGLE.findall(page_text)) > 1:
             return None
         if pages:
@@ -92,7 +151,7 @@ class Query:
             return None
         if not (day or limit > 1 or start > 1 or re.search("筛选|查询|停机时长", text)):
             return None
-        return cls(text.strip(), url, day, limit, start, all_pages)
+        return cls(text.strip(), url, day, limit, start, all_pages, end or (day if quality else ""), quality)
 
 
 def name(action: BrowserPageAction) -> str:
@@ -104,6 +163,10 @@ def phase(action: BrowserPageAction | None) -> str:
     """按执行动作推进状态，不能由模型直接宣告完成。"""
     if not action:
         return "observe"
+    if name(action) == PAGE_SIZE:
+        return "size_open"
+    if name(action) == f"{BATCH_SIZE}条/页":
+        return "size_select"
     if name(action) == JUMP:
         return "jump"
     if action.kind == "filter":
@@ -184,6 +247,55 @@ def dropdown_actions(
     return triggers
 
 
+def batch_action(
+    state: BrowserWorkflowState, signals: dict[str, Any], history: list[BrowserPageAction],
+) -> BrowserPageAction | None:
+    """只在初始分页器和其弹层均可验证时扩容，单独的同名按钮不能触发。"""
+    pager = signals.get("pager") or {}
+    if not history and pager.get("selector") and pager["size"] < BATCH_SIZE and pager["total"] > BATCH_SIZE:
+        label = f"{pager['selector']} {PAGE_SIZE}"
+        if sum(c.kind == "click" and c.label == label for c in state.controls) == 1:
+            return BrowserPageAction(kind="click", label=label)
+    if history and phase(history[-1]) == "size_open":
+        label = f"{BATCH_SIZE}条/页"
+        options = [c for c in state.controls if c.kind == "click" and name(c) == label
+                   and signals["choices"].get(c.label.split()[0]) == label]
+        if not options:
+            raise ApplicationError("BSK_FILTER", "没有找到可验证的分页容量选项。", 409)
+        return BrowserPageAction(kind="click", label=options[0].label)
+    if history and phase(history[-1]) == "size_select" and pager.get("size") != BATCH_SIZE:
+        raise ApplicationError("BSK_FILTER", "分页容量未按预期回显。", 409)
+    return None
+
+
+def checked_window(query: Query, signals: dict[str, Any]) -> dict[str, str]:
+    """优先用业务标签定位日期区间，拒绝重复、混合筛选和含时刻的控件。"""
+    windows = list(signals.get("windows", {}).values())
+    matches = [w for w in windows if not query.quality or w["label"] == "检验日期"]
+    if len(matches) != 1 or any(w is not matches[0] and (w["from"] or w["to"]) for w in windows):
+        raise ApplicationError("BSK_DATE", "无法唯一核实业务日期范围，或其他日期条件已生效。", 409)
+    if any(len(matches[0][key]) > 10 for key in ("from", "to")):
+        raise ApplicationError("BSK_DATE", "页面需要具体起止时刻，不能按自然日直接填写。", 409)
+    return dict(matches[0])
+
+
+def window_actions(
+    query: Query, state: BrowserWorkflowState, signals: dict[str, Any], history: list[BrowserPageAction],
+) -> list[BrowserPageAction]:
+    """依次核实两个端点，与上一帧不符时不能重复输入或退回无条件查询。"""
+    window = checked_window(query, signals)
+    for key, current, expected in (("start", "from", query.day), ("end", "to", query.end)):
+        if window[current] == expected:
+            continue
+        if any(a.kind == "filter" and a.label.split()[0] == window[key] for a in history):
+            raise ApplicationError("BSK_DATE", "日期区间未按预期回显，已停止。", 409)
+        fields = [c for c in state.controls if c.kind == "filter" and c.label.split()[0] == window[key]]
+        if len(fields) != 1:
+            raise ApplicationError("BSK_DATE", "未核实日期输入框，已停止。", 409)
+        return [BrowserPageAction(kind="filter", label=fields[0].label, value=expected)]
+    return []
+
+
 def candidates(
     query: Query, state: BrowserWorkflowState, signals: dict[str, Any], history: list[BrowserPageAction],
 ) -> list[BrowserPageAction]:
@@ -208,7 +320,10 @@ def candidates(
     targets = requested_options(query)
     if targets and (dropdowns := dropdown_actions(clicks, signals, history, targets, done)):
         return dropdowns
-    if query.day and done & DATE_FIELDS:
+    if query.end:
+        if actions := window_actions(query, state, signals, history):
+            return actions
+    elif query.day and done & DATE_FIELDS:
         if signals.get("calendar"):
             if signals["calendar"] != query.day[:7] or any(phase(a) == "calendar" for a in history):
                 raise ApplicationError("BSK_DATE", "日历没有切换至目标月份或选日未生效，已停止。", 409)
@@ -221,8 +336,8 @@ def candidates(
             raise ApplicationError("BSK_DATE", "日期输入后页面没有回显目标值，已停止。", 409)
     fields = [BrowserPageAction(kind="filter", label=c.label, value=value)
               for c in state.controls if c.kind == "filter" and name(c) not in done
-              and (value := _filter_value(query, c))]
-    if query.day and not done & DATE_FIELDS:
+              and not (query.end and name(c) in DATE_FIELDS) and (value := _filter_value(query, c))]
+    if query.day and not query.end and not done & DATE_FIELDS:
         dates = [a for a in fields if name(a) in DATE_FIELDS]
         if not dates:
             raise ApplicationError("BSK_DATE", "页面未提供可核实的日期筛选框。", 409)
@@ -262,6 +377,8 @@ async def ask(executor: ChatAgentExecutor, instruction: str, context: dict[str, 
 def unique_columns(query: Query, headers: list[list[str]]) -> list[str]:
     """先限定能唯一定位一张表的列，优先匹配汇总目标，避免将筛选项当作输出指标。"""
     columns = [col for group in headers for col in group if sum(row.count(col) for row in headers) == 1]
+    if query.quality:
+        columns = [col for col in columns if col in QUALITY_COLUMNS]
     objective = re.split("汇总|统计|计算", query.goal, maxsplit=1)[-1]
     matches = [col for col in columns if len(col) >= 2 and col in objective]
     if not matches:
@@ -284,9 +401,9 @@ async def choose(
         "目标": query.goal, "已锁定列": focus,
         "候选": [{"label": a.label} for a in options], "可选定位列": fields,
     }
-    if history:
-        context["近期操作"] = [a.label for a in history[-12:]]
-    if query.day:
+    if recent := [a.label for a in history[-12:] if phase(a) not in {"size_open", "size_select"}]:
+        context["近期操作"] = recent
+    if query.day and not query.end:
         context.update(当前日期和区间=signals.get("dates"), 日历=signals.get("calendar"))
     prompt = (
         '从候选中选一个必要的下一步，只输出 JSON {"label":"完整候选标签","column":"目标表的一个实际列名"}。'

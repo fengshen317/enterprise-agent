@@ -1,5 +1,7 @@
 """自动查询只在明确的只读目标下执行，日期、分页和统计均从页面回执复核。"""
 
+from datetime import date
+
 import pytest
 
 from app.agents.browser_query import Query, candidates, unique_columns
@@ -28,6 +30,60 @@ def test_scope_and_pages() -> None:
         assert Query.from_goal(text) is None
     spaced = Query.from_goal(GOAL.replace("2026年12月3日", "2026 年 12 月 3 日"))
     assert spaced and spaced.day == "2026-12-03"
+
+
+def test_query_defaults_to_local_without_silently_dropping_filters() -> None:
+    """不写执行位置也能进入自动查询，不能把整月误当作网页默认日期。"""
+    goal = f"从系统首页 {URL} 找到异常告警，查询前两页并分析"
+    query = Query.from_goal(goal)
+    assert query and query.limit == 2 and query.url == URL
+    assert Query.from_goal("请使用云端浏览器" + goal) is None
+    assert Query.from_goal("别用本地浏览器，" + goal) is None
+    month = Query.from_goal(goal.replace("查询", "查询这个月的"), today=date(2026, 12, 20))
+    assert month and (month.day, month.end) == ("2026-12-01", "2026-12-20")
+
+
+def test_quality_intent_and_time_bounds() -> None:
+    """自然语句只允许绑定已验证入口，整月按当地日历计算到今天。"""
+    goal = "帮我查下这个月的工厂质量相关的问题"
+    assert Query.from_goal(goal) is None
+    for phrase, start, end in (
+        ("这个月", "2024-03-01", "2024-03-03"), ("本周", "2024-02-26", "2024-03-03"),
+        ("上月", "2024-02-01", "2024-02-29"), ("最近7天", "2024-02-26", "2024-03-03"),
+        ("昨天", "2024-03-02", "2024-03-02"), ("今天", "2024-03-03", "2024-03-03"),
+        ("2024-01-01至2024-01-20", "2024-01-01", "2024-01-20"),
+    ):
+        query = Query.from_goal(goal.replace("这个月", phrase), entry=URL, today=date(2024, 3, 3))
+        assert query and query.quality and query.all_pages and (query.day, query.end) == (start, end)
+    for text in (goal + "并删除", goal + "以及昨天", goal + "用云端浏览器", "今天有什么新闻", "查询订单",
+                 goal.replace("这个月", "2024-01-03到2024-01-01"), "不要" + goal):
+        assert Query.from_goal(text, entry=URL) is None
+
+
+def test_range_pairs_with_repeated_names() -> None:
+    """开始和结束时间重名时必须核实检验日期，未回显不得继续。"""
+    query = Query.from_goal("帮我查下这个月的工厂质量相关的问题", entry=URL, today=date(2026, 12, 31))
+    assert query
+    vom = '\n'.join([
+        'LabelText "完成检验时间："', '@e1 textbox "开始时间"', '@e2 textbox "结束时间"',
+        'LabelText "检验日期："', '@e3 textbox "开始时间"', 'StaticText "-"', '@e4 textbox "结束时间"',
+        '@e5 button "查询"',
+    ])
+    state = BrowserWorkflowState(url=URL, title="", controls=controls(vom), tables=[])
+    start, = candidates(query, state, page_signals(vom), [])
+    assert start.label == "@e3 开始时间" and start.value == "2026-12-01"
+    with pytest.raises(ApplicationError, match="回显"):
+        candidates(query, state, page_signals(vom), [start])
+    with pytest.raises(ApplicationError, match="唯一"):
+        candidates(query, state, page_signals(vom.replace("完成检验时间", "检验日期")), [])
+    vom = vom.replace('@e3 textbox "开始时间"', '@e3 textbox "开始时间" [filled] ="2026-12-01"')
+    end, = candidates(query, state, page_signals(vom), [start])
+    assert end.label == "@e4 结束时间" and end.value == "2026-12-31"
+    vom = vom.replace('@e4 textbox "结束时间"', '@e4 textbox "结束时间" [filled] ="2026-12-31"')
+    submit, = candidates(query, state, page_signals(vom), [start, end])
+    assert submit.label == "@e5 查询"
+    follow = Query.from_goal("再按工序统计", entry=URL, previous=(query.day, query.end))
+    assert follow and follow.quality and follow.end == query.end
 
 
 def test_disambiguate_tables_before_acting() -> None:

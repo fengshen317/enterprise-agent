@@ -23,7 +23,13 @@ from app.models.identity import User, Workspace
 from app.schemas.browser_task import BrowserWorkflowState, BrowserWorkflowTable
 from app.schemas.chat import ClarificationAnswer, RunCreate
 from app.services.browser_read import BrowserReadService
-from app.services.browser_tasks import direct_browser_overview_url, requested_browser_mode, user_named_browser_page
+from app.services.browser_tasks import (
+    browser_task_mode,
+    conversation_entry,
+    direct_browser_overview_url,
+    requested_browser_mode,
+    user_named_browser_page,
+)
 from tests.auth_helpers import add_identity, copied_headers
 from tests.test_chat_agent_integration import response
 from tests.test_chat_integration import ControlledProvider, new_conversation, settled, submit
@@ -36,8 +42,22 @@ from tests.test_chat_integration import chat as chat
     ("别用本地，用远端浏览器读取", "cloud"),
 ])
 def test_browser_execution_mode_from_user_text(text: str, mode: str | None) -> None:
-    """没有明确方向时等待用户选择，识别用户明确给出的执行位置。"""
+    """区分明确指定的执行位置与浏览器任务自身的默认值。"""
     assert requested_browser_mode(text) == mode
+
+
+@pytest.mark.parametrize(("messages", "expected"), [
+    (["帮我查下这个月的工厂质量相关的问题 https://factory.test/"], "local"),
+    (["读取这个网页"], "local"), (["你决定用本地还是远端"], "local"),
+    (["云端浏览器打开 https://example.test"], "cloud"),
+    (["已确认", "请用云端浏览器查询"], "cloud"),
+    (["用本机浏览器", "请用远端读取"], "local"),
+    (["不要用本机浏览器"], None), (["别使用本地，用云端浏览器查询"], "cloud"),
+    (["不要用云端浏览器"], "local"), (["https://example.test/用云端浏览器"], "local"),
+])
+def test_browser_task_defaults(messages: list[str], expected: str | None) -> None:
+    """本机默认值只在解析完原话后应用，不覆盖执行位置约束。"""
+    assert browser_task_mode(messages) == expected
 
 
 @pytest.mark.parametrize(("message", "confirmed"), [
@@ -185,10 +205,11 @@ async def test_browser_task_sdk_and_resume(
         card = initial["clarification"]
         path = f"/api/browser/tasks/{card['browser_task_id']}"
         queued = (await client.get(path)).json()
-        assert queued["mode"] == (mode if explicit else None)
+        assert queued["mode"] == (mode if explicit else "local")
         assert queued["operation"] == operation and queued["url"] == target
         if not explicit:
-            assert queued["status"] == "choose_mode"
+            assert queued["status"] == "waiting_device"
+        if not explicit and mode == "cloud":
             selected = await client.post(f"{path}/mode", json={"mode": mode})
             assert selected.status_code == 200, selected.text
             queued = selected.json()
@@ -354,6 +375,51 @@ async def test_browser_menu_memory_lifetime(
 
 
 @pytest.mark.integration
+async def test_quality_history_is_conversation_and_device_scoped(
+    workflow_chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider],
+) -> None:
+    """派生任务不续期原始授权，入口冲突、换设备或对话均不得静默调用。"""
+    from uuid import uuid4
+
+    app, client, _ = workflow_chat
+    await pair_browser_agent(app)
+    scope = app.state.test_scope
+    factory = app.state.database.session_factory
+    conv = UUID(await new_conversation(client))
+    url = "https://factory.test/"
+    async with factory.begin() as db:
+        device = (await db.scalars(select(BrowserRecord.id).where(
+            BrowserRecord.kind == "bsk_device", BrowserRecord.user_id == scope.user_id,
+        ))).one()
+        payload = {"url": url, "mode": "local", "conversation_id": str(conv), "operation": "overview",
+                   "status": "completed", "automatic_target_confirmed": True, "bsk_device": str(device)}
+        entry = BrowserRecord(user_id=scope.user_id, workspace_id=scope.workspace_id, kind="task",
+                              expires_at=datetime.now(UTC) + timedelta(hours=1), payload=payload)
+        db.add(entry)
+        await db.flush()
+        assert await conversation_entry(db, scope, conv, device) == (url, None)
+        assert await conversation_entry(db, scope, uuid4(), device) == ("", None)
+        assert await conversation_entry(db, scope, conv, uuid4()) == ("", None)
+    async with factory.begin() as db:
+        dates = ("2026-11-01", "2026-11-30")
+        recent = BrowserRecord(user_id=scope.user_id, workspace_id=scope.workspace_id, kind="task",
+                               expires_at=datetime.now(UTC) + timedelta(hours=1),
+                               payload={**payload, "inherited_entry": True, "operation": "workflow",
+                                        "quality_dates": list(dates), "agent_phase": "query"})
+        db.add(recent)
+        await db.flush()
+        assert await conversation_entry(db, scope, conv, device) == (url, dates)
+        recent.payload = {**payload, "url": "https://another.test/"}
+        await db.flush()
+        assert await conversation_entry(db, scope, conv, device) == ("", None)
+        recent.payload = {**payload, "inherited_entry": True}
+        original = await db.get_one(BrowserRecord, entry.id)
+        original.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await db.flush()
+        assert await conversation_entry(db, scope, conv, device) == ("", None)
+
+
+@pytest.mark.integration
 async def test_single_message_browser_query(
     workflow_chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -390,7 +456,7 @@ async def test_single_message_browser_query(
     ]))
     monkeypatch.setattr("app.agents.browser_query.create_llm", Mock(return_value=model))
     conversation = await new_conversation(client)
-    run = await submit(client, conversation, "请用本机浏览器访问 https://example.test/devices ，查询前两页编号之和")
+    run = await submit(client, conversation, "访问 https://example.test/devices ，查询前两页编号之和")
     snapshot = await settled(client, run["run"]["id"])
     assert snapshot["run"]["status"] == "completed" and not snapshot.get("clarification")
     assert phases == ["observe", "query", "page"]
@@ -489,8 +555,8 @@ async def test_skill_routes_only_new_local_tasks(
     run = await submit(client, conversation, target)
     card = (await settled(client, run["run"]["id"]))["clarification"]
     path = f"/api/browser/tasks/{card['browser_task_id']}"
-    assert (await client.get(path)).json()["status"] == "choose_mode"
-    task = (await client.post(path + "/mode", json={"mode": "local"})).json()
+    task = (await client.get(path)).json()
+    assert task["status"] == "waiting_device" and task["mode"] == "local"
     assert task["browserskill"] and not task["confirm_action"]
     code = (await client.post("/api/browser/pairing")).json()["code"]
     device = (await client.post("/api/browser/pairing/claim", json={"code": code, "name": "Chrome"})).json()
@@ -606,7 +672,7 @@ async def test_workflow_keeps_run_and_browser_selection(
     monkeypatch.setattr(BrowserReadService, "_runner", runner)
     conversation = await new_conversation(client)
     goal = (
-        f"用本机浏览器查当前网页中 {report_date} 的精益早会日报" if local
+        f"查当前网页中 {report_date} 的精益早会日报" if local
         else f"用云端浏览器查 {report_date} 的精益早会日报设备详情 {target}"
     )
     first_result = await settled(client, (await submit(client, conversation, goal))["run"]["id"])

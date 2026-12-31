@@ -17,6 +17,11 @@ MAX_ANALYSIS_ROWS = 100
 ID_COLUMNS = ("告警记录编号", "记录编号", "编号", "ID")
 
 
+def page_signature(table: BrowserWorkflowTable) -> bytes:
+    """用同一行内容摘要判断分页延迟和跨页重复。"""
+    return hashlib.sha256(json.dumps(table.rows, ensure_ascii=False).encode()).digest()
+
+
 def minutes(value: str) -> int | None:
     """单位不明确的时长不能按零或按分钟猜测。"""
     parsed = _DURATION.fullmatch(value.replace(" ", ""))
@@ -118,7 +123,7 @@ class PageSet:
         """按完整页和业务编号两层去重，冲突时保留证据但禁止输出有歧义的汇总。"""
         if self.pages and table.columns != self.columns:
             raise ApplicationError("BSK_COLUMNS", "翻页后表头已变，停止合并。", 409)
-        signature = hashlib.sha256(json.dumps(table.rows, ensure_ascii=False).encode()).digest()
+        signature = page_signature(table)
         if signature in self.signatures:
             raise ApplicationError("BSK_DUPLICATE", "翻页前后数据相同，已停止重复读取。", 409)
         if len(self.pages) >= MAX_PAGES:

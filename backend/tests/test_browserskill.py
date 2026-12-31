@@ -221,6 +221,22 @@ async def test_loaded_table_preserves_rows_and_coverage(monkeypatch: pytest.Monk
     assert result.truncated and len(result.rows) == 20 and result.rows[-1] == ["19", "设备"]
 
 
+async def test_quality_projection_omits_unneeded_long_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    """备注超过通用单元格上限也不能丢掉同一行的检验结果。"""
+    from app.services.browserskill_page import QUALITY_COLUMNS
+
+    target = {"kind": "table", "columns": ["检验日期", "异常描述"], "frame_url": URL, "target_id": "t"}
+    table = {
+        "source": {"page_url": URL, "frame_url": URL},
+        "columns": [{"name": "检验日期", "key": "a"}, {"name": "异常描述", "key": "b"}],
+        "coverage": {"truncated": False}, "rows": [{"a": "2026-12-01", "b": "备注" * 100}],
+    }
+    sender = AsyncMock(side_effect=[({"source": {"page_url": URL}, "targets": [target]}, ""), (table, "")])
+    monkeypatch.setattr("app.services.browserskill_page.invoke", sender)
+    result, = await extract(AsyncMock(), "s", URL, ["检验日期"], exact=True, projection=QUALITY_COLUMNS)
+    assert not result.truncated and result.rows == [["2026-12-01"]]
+
+
 async def test_overview_excludes_field_values_and_body_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     """概览只允许返回同站点表头，不拼入输入值、表格正文或嵌套页面。"""
     target = {"kind": "table", "columns": ["编号", "设备"], "frame_url": URL}

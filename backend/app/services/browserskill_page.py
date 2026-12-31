@@ -44,6 +44,7 @@ _LOADING_GROUP = re.compile(
 DATE_FIELDS = {"请选择日期", "选择日期", "日期", "查询日期", "报表日期", "统计日期", "业务日期", "日期选择"}
 SEARCH_ACTIONS = {"查询", "搜索", "search", "筛选", "filter"}
 _WINDOW_FIELDS = {"开始时间", "结束时间", "开始日期", "结束日期"}
+_RANGE_LABEL = re.compile(r'^\s*LabelText "(检验日期|业务日期|查询日期|统计日期|发生日期|日期)[：:]?"$')
 _DATE_VALUE = re.compile(r' ="(\d{4}-\d\d-\d\d(?: \d\d:\d\d(?::\d\d)?)?)"')
 MAX_TABLE_CHARS = 20000
 MAX_ROWS = 100
@@ -51,6 +52,10 @@ MAX_CONTROLS = 80
 MAX_TABLES = 4
 MAX_CELLS = 20
 MAX_CELL_LENGTH = 100
+QUALITY_COLUMNS = frozenset({
+    "检验类型", "检验单号", "检验日期", "班次", "车间", "产线", "设备", "工序", "产品型号", "检验项目",
+    "检验结果", "异常代码", "完成检验时间",
+})
 SETTLE_SECONDS = 0.35
 # 前几次尽早检查真实回执，后续恢复原轮询间隔，慢页面仍享有原等待预算。
 EARLY_POLLS = (0.06, 0.12, 0.24)
@@ -65,6 +70,8 @@ PICKERS = {
 }
 PICKER_ALIASES = {"车间/产线": "所属产线"}
 JUMP = "跳转页码"
+PAGE_SIZE = "每页条数"
+BATCH_SIZE = 50
 PAGER_PATTERN = re.compile(
     r'(?m)^\s*StaticText "共\s*(\d{1,10})\s*条"\s+'
     r'@e\d+ textbox "请选择" \[readonly\] \[filled\][^\n]* ="(\d{1,4})条/页"\s+'
@@ -86,7 +93,9 @@ def pagination(vom: str) -> dict[str, Any]:
     numbers = list(map(int, labels.split()))
     if numbers != sorted(set(numbers)) or numbers[0] != 1 or numbers[-1] != last or int(number) not in numbers:
         return {}
+    selector = re.search(r'(@e\d+) textbox "请选择"', matches[0][0])
     return {"total": int(total), "size": int(size), "number": int(number), "last": last,
+            "selector": selector[1] if selector else "",
             "jump": jump, "next": ref if not disabled and int(number) < last else ""}
 
 
@@ -94,6 +103,37 @@ def picker_name(label: str) -> str:
     """归一化下拉提示中的字段名，保留控件的原始标签用于实际点击。"""
     field = label.removeprefix("请选择")
     return PICKER_ALIASES.get(field, field)
+
+
+def range_fields(vom: str) -> dict[str, dict[str, str]]:
+    """只配对同一标签下相邻的起止框，避免把另一组完成时间误当业务日期。"""
+    label = ""
+    fields: dict[str, dict[str, str]] = {}
+    pending: dict[str, str] = {}
+    for line in vom.splitlines():
+        if "LabelText " in line:
+            match = _RANGE_LABEL.fullmatch(line)
+            label = match[1] if match else ""
+            pending = {}
+        node = _NODE.fullmatch(line)
+        if not node or node[3] not in _WINDOW_FIELDS or node[2] not in _INPUT or "readonly" in node[4]:
+            if node:
+                pending = {}
+                label = ""
+            continue
+        key = "start" if node[3].startswith("开始") else "end"
+        value = _DATE_VALUE.search(node[4])
+        if "disabled" in node[4] or _PRIVATE.search(node[4]) or ("[filled]" in node[4] and not value):
+            pending = {}
+            label = ""
+            continue
+        if key == "start":
+            pending = {"label": label, "start": node[1], "from": value[1] if value else ""}
+        elif pending:
+            fields[pending["start"]] = {**pending, "end": node[1], "to": value[1] if value else ""}
+            pending = {}
+            label = ""
+    return fields
 
 
 def page_signals(vom: str) -> dict[str, Any]:
@@ -147,7 +187,7 @@ def page_signals(vom: str) -> dict[str, Any]:
     if days:
         calendar = f"{next(iter(years))}-{next(iter(months))}" if len(years) == len(months) == 1 else "unknown"
     return {"dates": {key: next(iter(items)) for key, items in dates.items() if len(items) == 1},
-            "calendar": calendar, "days": days[:90], "pager": pagination(vom),
+            "windows": range_fields(vom), "calendar": calendar, "days": days[:90], "pager": pagination(vom),
             "selections": selections, "choices": choices, "menus": menus}
 
 
@@ -159,6 +199,9 @@ def controls(vom: str) -> list[BrowserPageControl]:
     signals = page_signals(vom)
     day_refs = set(signals["days"])
     next_ref = signals["pager"].get("next")
+    if selector := signals["pager"].get("selector"):
+        result.append(BrowserPageControl(kind="click", label=f"{selector} {PAGE_SIZE}"))
+        scores.append(0)
     if jump := signals["pager"].get("jump"):
         result.append(BrowserPageControl(kind="filter", label=f"{jump} {JUMP}"))
         scores.append(0)
@@ -200,7 +243,7 @@ def controls(vom: str) -> list[BrowserPageControl]:
         label = f"{ref} {name[:65]}" + (f" · {area}" if area else "")
         kind: Literal["filter", "click"] = "filter" if role in _INPUT or options else "click"
         result.append(BrowserPageControl(kind=kind, label=label[:100], options=options))
-        if (_QUERY.fullmatch(name) or name in DATE_FIELDS or name.startswith("请选择")
+        if (_QUERY.fullmatch(name) or name in DATE_FIELDS | _WINDOW_FIELDS or name.startswith("请选择")
                 or ref in signals["choices"] or ref in signals["menus"]):
             scores.append(0)
         elif ref in day_refs:
@@ -297,6 +340,9 @@ async def interact(
     field = matches[0]
     ref = field.label.split(" ", 1)[0]
     params: dict[str, Any] = {"ref": ref}
+    date_pair = next((w for w in range_fields(vom).values()
+                      if w["end"] == ref and w["label"] and w["from"]
+                      and f'button "-" [ctx: {w["label"]}： -]' in vom), None)
     if jump:
         pager = pagination(vom)
         if (ref != pager.get("jump") or field.label != f"{ref} {JUMP}" or not action.value
@@ -317,6 +363,15 @@ async def interact(
         method == "select" and result.get("selected_values") != params["values"]
     ):
         raise ApplicationError("BSK_UNCONFIRMED", "实际输入与预期不一致，请人工核对。", 409)
+    if date_pair and method == "fill" and re.fullmatch(r"\d{4}-\d\d-\d\d", action.value or ""):
+        # 双框日期组件输入后还要确认编辑，回车只交给已复核的原日期范围控件。
+        current, text = await observe(client, sid, state["state"]["url"])
+        if (current["context_id"] != state["context_id"] or current["tab_id"] != state["tab_id"]
+                or current["state"]["url"] != state["state"]["url"]
+                or range_fields(text).get(date_pair["start"]) != {**date_pair, "to": action.value}):
+            raise ApplicationError("BSK_UNCONFIRMED", "日期区间未稳定，未发送回车。", 409)
+        await invoke(client, "interact", "press", session=sid, context=state["context_id"],
+                     params={"ref": ref, "key": "Enter"})
     if jump:
         current, text = await observe(client, sid, state["state"]["url"])
         if (current["context_id"] != state["context_id"] or current["tab_id"] != state["tab_id"]
@@ -365,7 +420,7 @@ def _partial_overview_ready(text: str) -> bool:
 async def settle(
     client: ClientSession, sid: str, url: str, before: str = "", *, initial_query: bool = False,
     departed: str = "", expected_page: int | None = None, dropdown: bool = False, selection: str = "",
-    previous_total: int | None = None, overview: bool = False,
+    previous_total: int | None = None, overview: bool = False, wait_initial_rows: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """在可核实回执的步骤提前观察，只有同一文档的两次稳定快照才可用于后续动作。"""
     last = ""
@@ -373,7 +428,9 @@ async def settle(
     consecutive = 0
     picker = page_signals(before) if dropdown or selection else None
     early = EARLY_POLLS if departed or picker or expected_page is not None or previous_total is not None else ()
-    attempts = INITIAL_ATTEMPTS if initial_query else STABLE_ATTEMPTS
+    # 明细查询与翻页可能等待慢接口，多留观察时间，但不延长单步总超时。
+    waiting_for_data = previous_total is not None or expected_page is not None
+    attempts = INITIAL_ATTEMPTS if initial_query or waiting_for_data else STABLE_ATTEMPTS
     for attempt, delay in enumerate(early + (SETTLE_SECONDS,) * attempts):
         await asyncio.sleep(min(delay, SETTLE_SECONDS))
         state, text = await observe(client, sid, url)
@@ -400,6 +457,10 @@ async def settle(
             # 报表壳可能连续多帧不变。只再次观察，不重新导航或重复点击。
             if initial_query:
                 if departed and current_url == departed:
+                    continue
+                # 有些检验列表先显示零条的占位分页，再返回默认数据。避免在两者之间规划筛选。
+                if (wait_initial_rows and re.search(r'StaticText "共\s*0\s*条"', text)
+                        and attempt < attempts - 1):
                     continue
                 # SPA 的查询栏会早于默认数据渲染。分页器未出现时多看两帧，兼容确实没有分页的表格。
                 if departed and consecutive < UNPAGED_READY_FRAMES and not pagination(text):
@@ -428,6 +489,7 @@ async def discover(client: ClientSession, sid: str, target: str) -> list[dict[st
 
 async def extract(
     client: ClientSession, sid: str, target: str, focus: list[str], *, exact: bool = False,
+    projection: frozenset[str] | None = None,
 ) -> list[BrowserWorkflowTable]:
     """按发现的表格 ID 读取已加载数据，不将分页或虚拟列表声明为全量。"""
     matches = [
@@ -447,6 +509,9 @@ async def extract(
         verify_page(data["source"]["page_url"], target)
         verify_page(data["source"]["frame_url"], target)
         cols = data["columns"]
+        if projection is not None:
+            # 明细统计不需要人员、附件或自由文本，避免无关长文本截断整页。
+            cols = [col for col in cols if col["name"] in projection]
         if not cols or len(cols) > MAX_CELLS or any(not col["name"] or len(col["name"]) > 100 for col in cols):
             continue
         truncated = bool(data["coverage"]["truncated"])
@@ -501,7 +566,9 @@ async def result_for(
         )
     if operation == "workflow":
         payload["page_signals"] = page_signals(text)
-        if payload.get("agent_phase") in {"observe", "filter", "calendar", "dropdown", "option", "locate"}:
+        if payload.get("agent_phase") in {
+            "observe", "filter", "calendar", "dropdown", "option", "locate", "size_open", "size_select",
+        }:
             # 查询前仅发现表头，防止默认筛选结果被当作目标日期的业务数据。
             targets = await discover(client, sid, url)
             headers = [[c for c in item["columns"] if c] for item in targets if any(item["columns"])
@@ -509,7 +576,10 @@ async def result_for(
                        and all(isinstance(c, str) and len(c) <= MAX_CELL_LENGTH for c in item["columns"])]
             return BrowserWorkflowState(url=url, title=title, controls=controls(text), tables=[],
                                         available_headers=headers[:12])
-    tables = await extract(client, sid, url, payload["table_focus"], exact=bool(payload.get("agent_phase")))
+    tables = await extract(
+        client, sid, url, payload["table_focus"], exact=bool(payload.get("agent_phase")),
+        projection=QUALITY_COLUMNS if payload.get("quality_query") else None,
+    )
     if operation == "read":
         names = payload["columns"]
         matching = [t for t in tables if all(t.columns.count(name) == 1 for name in names)]

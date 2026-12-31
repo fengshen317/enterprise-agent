@@ -132,7 +132,7 @@ async def invoke(client: ClientSession, tool: str, action: str, **args: Any) -> 
     elif (tool, action) == ("interact", "press"):
         params = args.get("params", {})
         if params.get("key") != "Enter" or set(params) != {"key", "ref"} or not params["ref"].startswith("@e"):
-            raise ApplicationError("BSK_FORBIDDEN", "仅允许在经过验证的分页输入框确认页码。", 403)
+            raise ApplicationError("BSK_FORBIDDEN", "仅允许在经过验证的分页或日期范围输入框确认。", 403)
     elif (tool, action) not in {
         ("session", "start"), ("session", "stop"), ("session", "sync"), ("page", "navigate"),
         ("inspect", "extract"), ("interact", "click"), ("interact", "fill"), ("interact", "select"),

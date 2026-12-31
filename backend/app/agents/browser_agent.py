@@ -2,18 +2,21 @@
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.browser_navigation import menu_target, navigate, remember, route_key
+from app.agents.browser_navigation import QUALITY_TOPIC, menu_target, navigate, remember, route_key
 from app.agents.browser_query import (
     SETUP_STEPS,
     Query,
     ask,
+    batch_action,
     candidates,
+    checked_window,
     choose,
     matches_selection,
     name,
@@ -25,13 +28,16 @@ from app.models.browser import BrowserRecord
 from app.schemas.auth import ResourceScope
 from app.schemas.browser_task import BROWSER_TASK_TOOL, BrowserPageAction, BrowserWorkflowState
 from app.schemas.chat import BrowserTaskClarification
-from app.services.browser_metrics import PageSet
+from app.services.browser_metrics import PageSet, page_signature
 from app.services.browser_read import READ_TTL, BrowserReadService, _digest, _now
-from app.services.browser_tasks import BrowserTaskService
-from app.services.browserskill_page import DATE_FIELDS
+from app.services.browser_tasks import BrowserTaskService, _bare_page_urls, conversation_entry
+from app.services.browserskill_page import DATE_FIELDS, JUMP
 from app.services.browserskill_tabs import release_borrowed
 from app.services.browserskill_tasks import device_for, perform
 from app.services.chat_agent import ChatAgentExecutor
+
+MAX_REPOSITIONS = 3
+MAX_ROW_POLLS = 10
 
 
 def alarm_advice(answer: str, first: list[str]) -> str:
@@ -61,6 +67,10 @@ class BrowserAgent:
     focus: str = ""
     pager: dict[str, Any] = field(default_factory=dict)
     selections: dict[str, str] | None = None
+    quality_groups: dict[str, Counter[str]] = field(default_factory=dict)
+    inspection_orders: set[str] = field(default_factory=set)
+    menu_path: list[str] = field(default_factory=list)
+    last_signature: bytes = b""
     _active_task: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
 
     async def _binding(self, db: AsyncSession, data: dict[str, Any]) -> str:
@@ -93,7 +103,8 @@ class BrowserAgent:
                     raise ApplicationError("BSK_CLAIM", "任务步骤已改变。", 409)
                 self.service._validate_workflow_action(action, record)
                 data = {key: value for key, value in data.items()
-                        if key not in {"result", "completed_at", "bsk_sent", "message", "blocker", "recovery"}}
+                        if key not in {"result", "completed_at", "bsk_sent", "message", "blocker", "recovery",
+                                       "recovery_page"}}
                 step = data["workflow_step"] + 1
                 data.update(action=action.model_dump(), workflow_step=step, table_focus=[self.focus],
                             data_epoch=int(phase(action) in {"query", "page", "jump"}))
@@ -103,6 +114,8 @@ class BrowserAgent:
                 )
                 db.add(record)
             data.update(status="waiting_device", dispatched=True, agent_phase=phase(action))
+            if self.query.quality:
+                data["quality_query"] = True
             if phase(action) == "query" and self.query.start > 1:
                 data.update(agent_phase="locate", data_epoch=0)
             record.payload = dict(data)
@@ -118,7 +131,12 @@ class BrowserAgent:
         if data["agent_phase"] not in {"query", "page", "jump"}:
             return
         dates = data["page_signals"]["dates"]
-        if self.query.day and not any(dates.get(key) == self.query.day for key in DATE_FIELDS):
+        if self.query.end:
+            window = checked_window(self.query, data["page_signals"])
+            if (window["from"], window["to"]) != (self.query.day, self.query.end):
+                raise ApplicationError("BSK_DATE", "查询后的起止日期与任务不一致。", 409)
+            dates = {"开始日期": window["from"], "结束日期": window["to"]}
+        elif self.query.day and not any(dates.get(key) == self.query.day for key in DATE_FIELDS):
             raise ApplicationError("BSK_DATE", "查询后的日期与目标不符，未汇总。", 409)
         start = dates.get("开始时间") or dates.get("开始日期")
         if self.query.day and start and start[:10] != self.query.day:
@@ -151,10 +169,73 @@ class BrowserAgent:
                 raise ApplicationError("BSK_PAGE", "页码不连续或数据总数改变。", 409)
             if len(table.rows) != min(pager["size"], pager["total"] - (expected - 1) * pager["size"]):
                 raise ApplicationError("BSK_PAGE", "行数与页面分页不符。", 409)
+        if self.query.quality:
+            required = ("检验日期", "检验项目", "检验结果")
+            if not all(table.columns.count(col) == 1 for col in required):
+                raise ApplicationError("BSK_COLUMNS", "未核实质量明细列，已停止。", 409)
+            for row in table.rows:
+                day = row[table.columns.index("检验日期")]
+                result = row[table.columns.index("检验结果")]
+                if not (self.query.day <= day <= self.query.end and result in {"不合格", "不良", "NG", "复测合格"}):
+                    raise ApplicationError("BSK_FILTER", "明细日期或检验结果与查询条件冲突。", 409)
         self.readings.append(table, dates)
+        self.last_signature = page_signature(table)
+        if self.query.quality and not self.readings.issue and not self.readings.truncated:
+            self.menu_path = data.get("menu_path", [])
+            data["quality_dates"] = [self.query.day, self.query.end]
+            # 一张检验单可包含多项不合格，按检验项统计，不按单号合并。
+            if "检验单号" in table.columns:
+                self.inspection_orders.update(row[table.columns.index("检验单号")] for row in table.rows)
+            for column in ("检验结果", "检验项目", "异常代码", "工序", "产线", "车间"):
+                if column in table.columns:
+                    index = table.columns.index(column)
+                    counts = self.quality_groups.setdefault(column, Counter())
+                    counts.update(row[index] or "未标注" for row in table.rows
+                                  if column == "检验结果" or row[table.columns.index("检验结果")] != "复测合格")
         self.pager = pager
         self.selections = selected
         self.dates = dates
+
+    def _awaiting_rows(self, state: BrowserWorkflowState, data: dict[str, Any]) -> bool:
+        """有些列表先更新页码，再异步替换表格，旧行不能证明下一页已就绪。"""
+        if data.get("agent_phase") not in {"page", "jump"} or not self.pager or not data.get("bsk_session"):
+            return False
+        pager = data["page_signals"].get("pager", {})
+        if (pager.get("number") != self.pager["number"] + 1 or pager.get("total") != self.pager["total"]
+                or pager.get("size") != self.pager["size"] or len(state.tables) != 1):
+            return False
+        table = state.tables[0]
+        count = min(pager["size"], pager["total"] - (pager["number"] - 1) * pager["size"])
+        return not table.truncated and (
+            len(table.rows) != count or page_signature(table) in self.readings.signatures
+        )
+
+    def _reposition(self, state: BrowserWorkflowState, data: dict[str, Any]) -> int | None:
+        """页码已前进但仍停在上一批行时，先退回已核实页，再用页码框定位一次。"""
+        if not (self.query.quality and self.query.all_pages and self.pager and self.last_signature
+                and data["agent_phase"] in {"page", "jump"} and len(state.tables) == 1):
+            return None
+        signals = data["page_signals"]
+        pager = signals.get("pager", {})
+        table = state.tables[0]
+        if (not pager.get("jump") or pager["total"] != self.pager["total"] or pager["size"] != self.pager["size"]
+                or table.columns != self.readings.columns or table.truncated
+                or signals.get("selections", {}) != self.selections
+                or page_signature(table) != self.last_signature):
+            return None
+        window = checked_window(self.query, signals)
+        if (window["from"], window["to"]) != (self.query.day, self.query.end):
+            return None
+        previous = self.pager["number"]
+        if pager["number"] == previous + 1:
+            # 连接超时可能连续发生，重定位次数只按当前目标页计算，仍受整轮时间与步数限制。
+            attempts = sum(phase(a) == "jump" and a.value == str(previous + 1) for a in self.history)
+            if data["agent_phase"] == "jump" and attempts + 1 >= MAX_REPOSITIONS:
+                return None
+            return int(previous)
+        if data["agent_phase"] == "jump" and pager["number"] == previous:
+            return int(previous) + 1
+        return None
 
     async def _step(
         self, previous: UUID, action: BrowserPageAction | None,
@@ -164,13 +245,33 @@ class BrowserAgent:
         self._active_task = data
         result = None
         try:
-            if action is None and (target := menu_target(self.query.goal)):
+            target = QUALITY_TOPIC if self.query.quality else menu_target(self.query.goal)
+            if action is None and target:
                 view = await navigate(self, identifier, binding, data, target)
             else:
                 view = await perform(self.service.browser, identifier, binding, data)
             if not isinstance(view, BrowserWorkflowState):
                 raise ApplicationError("BSK_FORMAT", "页面返回格式异常。", 409)
-            self._accept(view, data)
+            for _ in range(MAX_ROW_POLLS):
+                if not self._awaiting_rows(view, data):
+                    break
+                async with self.executor.factory() as db:
+                    if await self._binding(db, data) != binding:
+                        raise ApplicationError("BSK_SCOPE", "重新观察时配对设备已变化。", 409)
+                # 沿用原会话与标签，清除动作后只读，绝不重复点击下一页。
+                probe = {**data, "action": None}
+                refreshed = await perform(self.service.browser, identifier, binding, probe)
+                if not isinstance(refreshed, BrowserWorkflowState) or probe["bsk_context"] != data["bsk_context"]:
+                    raise ApplicationError("BSK_STALE", "重新观察时页面上下文发生变化。", 409)
+                data.update(page_signals=probe["page_signals"], recovery="等待页码对应的明细加载")
+                view = refreshed
+            if position := self._reposition(view, data):
+                # 两次定位均独立记账，旧行不进入本次数据来源。
+                data.update(agent_phase="reposition", data_epoch=0, recovery_page=position,
+                            recovery=f"核验并定位第 {position} 页")
+                view = view.model_copy(update={"tables": []})
+            else:
+                self._accept(view, data)
             data.update(status="completed", result=view.model_dump(mode="json"), completed_at=_now().isoformat(),
                         dispatched=False, message="", blocker=None)
             result = view
@@ -190,7 +291,8 @@ class BrowserAgent:
             if (result is not None and data.get("menu_path") and data["agent_phase"] in {"query", "jump"}
                     and not self.readings.issue and not self.readings.truncated):
                 # 首个有效查询页是持久化路径的最低条件，筛选不符时不得污染缓存。
-                key = route_key(self.scope, self.query.url, data["bsk_device"], data["menu_path"][-1])
+                topic = data.get("menu_topic", data["menu_path"][-1])
+                key = route_key(self.scope, self.query.url, data["bsk_device"], topic)
                 await remember(db, self.scope, key, data["menu_path"])
             record.payload = data
         return identifier, data, result
@@ -222,6 +324,11 @@ class BrowserAgent:
                 break
             if action:
                 self.history.append(action)
+            if data["agent_phase"] == "reposition":
+                pager = data["page_signals"]["pager"]
+                action = BrowserPageAction(kind="filter", label=f"{pager['jump']} {JUMP}",
+                                           value=str(data["recovery_page"]))
+                continue
             if self.readings.pages:
                 if self.readings.issue:
                     reason = "数据核对未通过"
@@ -240,6 +347,11 @@ class BrowserAgent:
                     break
             signals = data["page_signals"]
             try:
+                if self.query.quality and self.query.all_pages and not data.get("bsk_borrowed"):
+                    resize = batch_action(state, signals, self.history)
+                    if resize:
+                        action = resize
+                        continue
                 options = candidates(self.query, state, signals, self.history)
                 if not options:
                     reason = "当前页面未识别到下一页控件" if self.readings.pages else "未识别到可用查询控件"
@@ -278,6 +390,10 @@ class BrowserAgent:
                 total == 0 or stats.get("唯一编号数") == total
             ):
                 lines.append("页码连续，已读唯一记录数与筛选总数一致。")
+            elif (self.query.quality and not self.readings.truncated and not self.readings.issue
+                  and self.query.start == 1 and self.readings.volume == total
+                  and self.pager["number"] == self.pager["last"]):
+                lines.append("页码连续，已读检验项行数与筛选总数一致。")
             elif self.query.all_pages:
                 lines.append("未能核实全量覆盖，请仅按已读范围使用。")
         elif self.query.all_pages:
@@ -294,6 +410,8 @@ class BrowserAgent:
             lines.append(f"编号范围为{details}。")
         if "限制" in stats:
             lines.append(str(stats["限制"]) + "。")
+        if self.query.quality:
+            return await self._quality_answer(lines)
         if "总分钟" in stats:
             hours, mins = divmod(stats["总分钟"], 60)
             lines.append(f"记录停机时长合计 **{stats['总分钟']} 分钟（{hours} 小时 {mins} 分钟）**。")
@@ -377,6 +495,46 @@ class BrowserAgent:
                 lines.append("本次模型分析未完成，已保留程序核算结果。")
         return "\n\n".join(lines)
 
+    async def _quality_answer(self, lines: list[str]) -> str:
+        """统计留在本机，只允许模型看匿名类别的相对顺序。"""
+        if self.menu_path:
+            lines.insert(0, "查询路径为" + " → ".join(self.menu_path) + "，按检验日期统计不合格检验项。")
+        if not self.readings.volume or self.readings.issue or self.readings.truncated:
+            return "\n\n".join(lines)
+        if self.inspection_orders and "" not in self.inspection_orders:
+            lines.append(f"涉及 **{len(self.inspection_orders)} 张检验单**，同一单可有多项。")
+        results = self.quality_groups["检验结果"]
+        lines.append("检验结果为" + "，".join(f"{k} {v} 项" for k, v in results.most_common())
+                     + "。以下分类仅统计仍不合格的项目，排除复测合格项。缺少全部受检样本，无法推算不合格率。")
+        ranks: dict[int, list[str]] = {}
+        for column, counts in self.quality_groups.items():
+            if column == "检验结果" or not counts:
+                continue
+            table = [f"| {column}（共 {len(counts)} 类，最多前 10 类） | 项数 | 不合格项占比 |", "|---|---:|---:|"]
+            for i, (label, count) in enumerate(counts.most_common(10), 1):
+                safe = re.sub(r"[|\n\r<>\[\]＊*_~" + chr(96) + "]", " ", label)
+                table.append(f"| {safe} | {count} | {count / counts.total():.2%} |")
+                if column == "检验项目":
+                    ranks.setdefault(count, []).append(f"ITEM_{i:02d}")
+            lines.append("\n".join(table))
+        if not ranks:
+            return "\n\n".join(lines)
+        try:
+            advice = await ask(
+                self.executor, "针对排名靠前的不合格检验项目，用一句以建议开头的话提出具体复核方法。"
+                "不报告数量、代号、原因或具体名称，不重复排名。",
+                {"任务": "质量问题复核建议", "检验项目降序分组（同组并列）": list(ranks.values())},
+            )
+            if advice.startswith("建议") and not re.search(r"\d|ITEM|并列|首位|排名第|https?://|[<>]", advice):
+                lines.append(advice[:250])
+            else:
+                lines.append("建议对照原始检验记录与复测结果，核实高频项目的判定标准和抽样范围。")
+        except ApplicationError as error:
+            if error.code in {"ACCESS_REVOKED", "TOOL_NOT_ALLOWED"}:
+                raise
+            lines.append("模型建议未生成，以上统计已在本机核算。")
+        return "\n\n".join(lines)
+
 
 async def run_browser_query(executor: ChatAgentExecutor, goal: str) -> str | BrowserTaskClarification | None:
     """只有单一明确且有配对的本机查询可直达执行器。其他任务继续使用原有分流。"""
@@ -384,12 +542,19 @@ async def run_browser_query(executor: ChatAgentExecutor, goal: str) -> str | Bro
     if not settings.browserskill_enabled or not settings.browser_pilot_enabled:
         return None
     query = Query.from_goal(goal)
-    if not query:
+    related = re.search("质量|不合格|质检|工序|检验项目|产线|异常代码|明细", goal)
+    if not query and (_bare_page_urls(goal) or not related):
         return None
     async with executor.factory() as db:
-        scope = await executor._scope(db)
-        if not await device_for(db, scope):
+        scope, conversation = await executor._scope_row(db)
+        device = await device_for(db, scope)
+        if not device:
             return None
+        if not query:
+            entry, dates = await conversation_entry(db, scope, conversation, device.id)
+            query = Query.from_goal(goal, entry=entry, previous=dates)
+            if not query:
+                return None
     receipt = json.loads(await executor.invoke(BROWSER_TASK_TOOL, {"url": query.url, "operation": "workflow"}))
     if not receipt["ok"]:
         raise ApplicationError(receipt["error_code"], receipt.get("error_message") or "无法创建本机查询。", 409)

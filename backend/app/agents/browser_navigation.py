@@ -16,7 +16,7 @@ from app.agents.browser_query import ask
 from app.core.errors import ApplicationError
 from app.models.browser import BrowserRecord
 from app.schemas.auth import ResourceScope
-from app.schemas.browser_task import BrowserTaskResult
+from app.schemas.browser_task import BrowserTaskResult, BrowserWorkflowState
 from app.services.browser_read import _digest, _now, _owned
 from app.services.browser_tasks import _tab_key
 from app.services.browserskill import connect, invoke
@@ -41,6 +41,10 @@ if TYPE_CHECKING:
 MAX_MENU_STEPS = 55
 MENU_TTL = timedelta(days=7)
 MENU_KIND = "bsk_menu"
+QUALITY_TOPIC = "质量问题与不合格检验明细"
+_DETAIL = re.compile(r"不合格|缺陷|不良|质量(?:异常|问题)")
+_SUMMARY = re.compile(r"分析|统计|报表|概览|汇总|趋势|标准|方案|规则|字典|原因库|维护")
+_QUALITY_MODULE = re.compile("质量|品质|质检|品控|检验")
 HOME_POLLS = 24
 CHANGE_POLLS = 10
 POLL_SECONDS = 0.45
@@ -108,7 +112,8 @@ async def recall(db: AsyncSession, scope: ResourceScope, key: str, target: str) 
     """失效、损坏或不再安全的路径不参与排序。"""
     row = await db.scalar(_owned(scope, MENU_KIND).where(BrowserRecord.lookup == key))
     labels = row.payload.get("labels") if row else None
-    if (isinstance(labels, list) and 0 < len(labels) <= MAX_MENU_STEPS and labels[-1] == target
+    if (isinstance(labels, list) and 0 < len(labels) <= MAX_MENU_STEPS
+            and (labels[-1] == target or target == QUALITY_TOPIC)
             and all(isinstance(s, str) and safe_label(s) for s in labels)):
         return list(labels)
     return []
@@ -134,6 +139,8 @@ class MenuPlan:
     route: list[str] = field(default_factory=list)
     status: str = "miss"
     module: str = ""
+    destination: str = ""
+    rejected: set[str] = field(default_factory=set)
 
     def next_visible(self, items: dict[str, str]) -> bool:
         """原模块可能已展开，路径前缀吻合且下一项可唯一定位时无需等待菜单变化。"""
@@ -155,18 +162,41 @@ class MenuPlan:
                     break
                 self.roots.add(label)
                 previous = number
-        targets = [ref for ref, label in items.items() if label == self.target and ref not in folders]
+        self.destination = ""
+        if self.target == QUALITY_TOPIC:
+            leaves = {k: v for k, v in items.items() if k not in folders and v not in self.roots
+                      and v not in self.rejected and _DETAIL.search(v) and not _SUMMARY.search(v)}
+            if leaves:
+                if self.memory and self.memory[-1] in leaves.values():
+                    self.destination = self.memory[-1]
+                else:
+                    context = {"目标页面": self.target, "当前模块": self.module, "候选菜单": leaves}
+                    choice = await ask(executor, "选择一个最适合逐项核实质量问题的明细列表。优先不合格明细，"
+                                       "不要选概览和汇总。仅返回一个候选原始引用如 @e8，没有则返回无。", context)
+                    selected = ranked_labels(choice, leaves)
+                    if len(selected) == 1:
+                        self.destination = selected[0]
+                    else:
+                        self.rejected.update(leaves.values())
+        else:
+            self.destination = self.target
+        targets = [ref for ref, label in items.items() if label == self.destination and ref not in folders]
         if len(targets) > 1:
             raise ApplicationError("BSK_MENU", "当前有多个同名页面，无法确定目标。", 409)
         if targets:
-            self.route.append(self.target)
+            self.route.append(self.destination)
             if self.memory:
                 self.status = "hit" if self.memory == self.route else "stale"
-            return targets[0], self.target
+            return targets[0], self.destination
 
         children = {k: v for k, v in items.items() if k in folders and v not in self.roots
                     and (self.module, v) not in self.tried}
         roots = {k: v for k, v in items.items() if v in self.roots and ("", v) not in self.tried}
+        if self.target == QUALITY_TOPIC and any(_QUALITY_MODULE.search(v) for v in self.roots):
+            # 站点有专用质量模块时，找不到明细也不能遍历其他业务或主数据模块。
+            roots = {k: v for k, v in roots.items() if _QUALITY_MODULE.search(v)}
+            if not self.module:
+                children = {}
         group = bool(children and (self.module or not roots))
         choices = children if group else roots
         counts = Counter(choices.values())
@@ -187,7 +217,10 @@ class MenuPlan:
                 order = list(choices.values())
                 if len(choices) > 1:
                     context = {"目标页面": self.target, "当前模块": parent, "候选菜单": choices}
-                    ranked = ranked_labels(await ask(executor, _RANK, context), choices)
+                    instruction = _RANK
+                    if self.target == QUALITY_TOPIC:
+                        instruction += "优先考虑实际进行检验的模块，其次考虑过程控制和统计指标。"
+                    ranked = ranked_labels(await ask(executor, instruction, context), choices)
                     if not ranked:
                         retry = "上一次格式无效。按相关度排序，只返回候选菜单名称原文，用中文逗号分隔。"
                         ranked = ranked_labels(await ask(executor, _RANK + retry, context), choices)
@@ -262,17 +295,39 @@ async def navigate(
                 if error.code != "BSK_ACTION_FAILED":
                     raise
                 # 回执丢失只复查同一页，不能重放点击。
-            if label == target:
+            if label == plan.destination:
                 # 终点依赖查询控件和新路由，不要求新页面仍包含原菜单。直接沿用已核验的稳定快照。
-                state, text = await settle(client, sid, home, initial_query=True, departed=old_url)
+                state, text = await settle(
+                    client, sid, home, initial_query=True, departed=old_url, wait_initial_rows=agent.query.quality,
+                )
                 check_menu(state, text, tab)
                 destination = state["state"]["url"]
                 verify_page(destination, home)
                 if _tab_key(destination) == _tab_key(old_url):
                     raise ApplicationError("BSK_MENU", "未核实目标查询页的路由变化。", 409)
+                view = await result_for(client, sid, data, state, text)
+                if target == QUALITY_TOPIC:
+                    for _ in range(3):
+                        if isinstance(view, BrowserWorkflowState) and view.available_headers:
+                            break
+                        await asyncio.sleep(POLL_SECONDS)
+                        state, text = await observe(client, sid, home)
+                        check_menu(state, text, tab)
+                        if state["state"]["url"] != destination:
+                            raise ApplicationError("BSK_STALE", "等待明细表头期间页面发生变化。", 409)
+                        view = await result_for(client, sid, data, state, text)
+                    if not isinstance(view, BrowserWorkflowState) or not any(
+                        "检验日期" in columns and ("检验单号" in columns or "检验项目" in columns)
+                        for columns in view.available_headers
+                    ):
+                        # 语义匹配只是候选，落地后必须看见检验明细证据才能进入填写阶段。
+                        plan.rejected.add(label)
+                        plan.route.pop()
+                        plan.memory = []
+                        continue
                 data.update(verified_destination=destination, menu_path=plan.route, menu_memory=plan.status,
-                            bsk_tab=tab, bsk_context=state["context_id"])
-                return await result_for(client, sid, data, state, text)
+                            menu_topic=target, bsk_tab=tab, bsk_context=state["context_id"])
+                return view
             previous = {}
             old_menu = menu_items(snapshot)
             for delay in EARLY_POLLS + (POLL_SECONDS,) * CHANGE_POLLS:

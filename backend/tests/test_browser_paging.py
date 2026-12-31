@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from app.agents.browser_agent import BrowserAgent
-from app.agents.browser_query import Query, candidates, phase, requested_options
+from app.agents.browser_query import Query, batch_action, candidates, phase, requested_options
 from app.core.errors import ApplicationError
 from app.schemas.browser_task import BrowserWorkflowState, BrowserWorkflowTable
 from app.services.browser_metrics import MAX_PAGES, PageSet
@@ -87,6 +87,18 @@ async def test_query_shell_before_default_rows(monkeypatch: pytest.MonkeyPatch, 
     assert frames.await_count == 4
 
 
+async def test_quality_waits_for_initial_pager(monkeypatch: pytest.MonkeyPatch) -> None:
+    """首屏的零条占位不应触发填写，否则默认行到达时控件状态已变。"""
+    doc = {"state": {"url": URL}}
+    shell = (doc, '@e3 button "查询"\nStaticText "共 0 条"')
+    ready = (doc, '@e3 button "查询"\n' + PAGER)
+    frames = AsyncMock(side_effect=[shell] * 6 + [ready] * 2)
+    monkeypatch.setattr("app.services.browserskill_page.observe", frames)
+    monkeypatch.setattr("app.services.browserskill_page.asyncio.sleep", AsyncMock())
+    got = await settle(AsyncMock(), "s", URL, initial_query=True, departed=URL + "#home", wait_initial_rows=True)
+    assert got == ready
+
+
 async def test_late_option_cannot_be_accepted_as_selected(monkeypatch: pytest.MonkeyPatch) -> None:
     """列表关闭但所需值尚未回显时不得提前返回。"""
     frames = AsyncMock(return_value=({}, FORM))
@@ -119,6 +131,22 @@ def test_pager_requires_evidence() -> None:
     assert not pagination(PAGER.replace('@e23 button', '@e23 button [disabled]'))["next"]
     assert not pagination(PAGER.replace("10条/页", "0条/页"))
     assert not pagination(PAGER.replace("1 2 3", "1 2 9"))
+
+
+def test_batch_size_uses_only_pager_and_options() -> None:
+    """仅从可信分页器进入，页面其他位置的同名动作无效。"""
+    large = PAGER.replace("共 24 条", "共 54 条").replace('"1 2 3"', '"1 2 3 4 5 6"')
+    assert not batch_action(state(PAGER), page_signals(PAGER), [])
+    first = batch_action(state(large), page_signals(large), [])
+    assert first and phase(first) == "size_open" and first.label == "@e20 每页条数"
+    wrong = large + '\n@e31 button "50条/页"'
+    with pytest.raises(ApplicationError, match="分页容量"):
+        batch_action(state(wrong), page_signals(wrong), [first])
+    expanded = wrong + '\n@e32 button "50条/页" [ctx: 10条/页 50条/页]\n@e33 button "10条/页 50条/页"'
+    option = batch_action(state(expanded), page_signals(expanded), [first])
+    assert option and phase(option) == "size_select" and option.label == "@e32 50条/页"
+    with pytest.raises(ApplicationError, match="回显"):
+        batch_action(state(large), page_signals(large), [first, option])
 
 
 def test_dropdown_and_scoped_choices() -> None:
@@ -221,8 +249,13 @@ def test_refuse_drift_and_missing_rows() -> None:
         with pytest.raises(ApplicationError, match="页码"):
             agent._accept(view, {"agent_phase": "page", "page_signals": updated})
     second = dict(signals, pager={**signals["pager"], "number": 2})
+    probe = {"agent_phase": "page", "page_signals": second, "bsk_session": "test"}
+    assert agent._awaiting_rows(view, probe)
+    assert not agent._awaiting_rows(view, {**probe, "page_signals": signals})
+    assert not agent._awaiting_rows(view, {**probe, "agent_phase": "query"})
     with pytest.raises(ApplicationError, match="行数"):
         partial = view.model_copy(update={"tables": [table.model_copy(update={"rows": table.rows[:-1]})]})
+        assert agent._awaiting_rows(partial, probe)
         agent._accept(partial, {"agent_phase": "page", "page_signals": second})
     with pytest.raises(ApplicationError, match="筛选"):
         agent._accept(view, {"agent_phase": "page", "page_signals": dict(second, selections={})})
