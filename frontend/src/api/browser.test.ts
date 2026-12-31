@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  executeBrowserTask, getBrowserTask, getCloudBrowserFrame, listBrowserDevices, retryLocalBrowserTask, setBrowserTaskMode,
+  executeBrowserSkill, executeBrowserTask, getBrowserTask, getCloudBrowserFrame, listBrowserDevices, retryLocalBrowserTask,
+  setBrowserTaskMode,
 } from './browser'
 import { setSecurityContext } from './client'
 import { getSessionSlot } from './sessionSlot'
@@ -40,6 +41,22 @@ it('浏览器任务请求编码编号，并校验执行状态与设备数据', a
   expect(fetcher.mock.calls[2]?.[1]).toMatchObject({ method: 'POST', body: '{}' })
   expect(fetcher.mock.calls[4]?.[1]).toMatchObject({ method: 'POST', body: '{}' })
   await expect(getBrowserTask(waiting.id)).rejects.toMatchObject({ status: 502 })
+})
+
+it('借用选项只提交任务内的选择标识，解析归还回执并拒绝未知状态', async () => {
+  const task = {
+    id: 'a', url: 'https://example.test', operation: 'overview', mode: 'local', status: 'waiting_device',
+    cloud_session_id: null, local_enabled: true, cloud_enabled: true, browserskill: true,
+  }
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ ...task, tab_choices: { key: '窗口 1' } }))
+    .mockResolvedValueOnce(Response.json({ ...task, status: 'completed', tab_status: 'returned' }))
+    .mockResolvedValueOnce(Response.json({ ...task, tab_status: 'invalid' }))
+  vi.stubGlobal('fetch', fetcher)
+  expect((await getBrowserTask('a')).tab_choices).toEqual({ key: '窗口 1' })
+  expect((await executeBrowserSkill('a', true, 'key')).tab_status).toBe('returned')
+  expect(fetcher.mock.calls[1]?.[0]).toBe('/api/browser/bsk/tasks/a?confirmed=true&tab_choice=key')
+  await expect(getBrowserTask('a')).rejects.toMatchObject({ status: 502 })
 })
 
 it('云端画面使用当前登录和工作空间范围，直接读取 JPEG 并禁止缓存', async () => {

@@ -1,14 +1,17 @@
 """回归 BrowserSkill 0.7.1 的真实回执形状、授权和数据覆盖检查。"""
 
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
 from mcp import ClientSession
 from mcp.types import CallToolResult, TextContent
 
+from app.agents.browser_navigation import check_menu
 from app.core.errors import ApplicationError
 from app.schemas.browser_task import BrowserPageAction, BrowserPageOverview
+from app.services import browserskill_tasks as tasks
 from app.services.browserskill import invoke
 from app.services.browserskill_page import confirmation, controls, extract, interact, result_for, settle, verify_page
 
@@ -25,6 +28,82 @@ VOM = """@vom 1
     @e8 Date "日期" ="2026-12-28"
 """
 URL = "https://orders.test/detail"
+RELEASE = """@vom 1
+    @e1 link "Sign in"
+    @e2 button "登录"
+    @e3 searchbox "Search"
+    heading "BrowserSkill Extension 0.7.1"
+    StaticText "keep a password hidden after a show-password toggle"
+    @e30 link "@author" [ctx: password 密码 扫码登录 请先登录]
+    @e31 textbox "请选择密码" [readonly]
+    @e32 button "查询"
+    @e33 textbox "搜索" ="password" [ctx: Password]
+"""
+
+
+@pytest.mark.parametrize(("path", "controls"), [
+    ("/login?next=/detail", ""), ("/#/sign-in", ""),
+    ("/", '@e1 textbox "请输入密码" [empty]'),
+    ("/", '@e1 textbox [empty] placeholder="Password"'),
+    ("/", '@e1 textbox [password]'),
+    ("/", '@e1 textbox "Username"\n@e2 button "Sign in"'),
+    ("/", 'dialog "扫码登录"'),
+])
+def test_login_evidence(path: str, controls: str) -> None:
+    """登录路由、真实输入框和登录对话框仍要本人处理。"""
+    with pytest.raises(ApplicationError, match="登录") as caught:
+        check_menu({"tab_id": "t", "state": {"url": "https://orders.test" + path}}, controls, "t")
+    assert caught.value.code == "BSK_LOGIN"
+
+
+async def test_release_is_readable_after_login_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧卡片在原会话复查，正文和链接上下文不能让概览或菜单再次等待登录。"""
+    target = URL + "?next=/login"
+    state = {"tab_id": "t", "state": {"url": target, "title": "Release"}}
+    check_menu(state, RELEASE, "t")
+    observe = AsyncMock(return_value=(state, RELEASE))
+    send = AsyncMock()
+    monkeypatch.setattr(tasks, "connect", MagicMock())
+    monkeypatch.setattr(tasks, "observe", observe)
+    monkeypatch.setattr(tasks, "invoke", send)
+    monkeypatch.setattr("app.services.browserskill_page.observe", observe)
+    monkeypatch.setattr("app.services.browserskill_page.discover", AsyncMock(return_value=[]))
+    monkeypatch.setattr("app.services.browserskill_page.SETTLE_SECONDS", 0)
+    payload = {"operation": "overview", "url": target, "bsk_session": "sid", "blocker": "login_required"}
+    result = await tasks.perform(MagicMock(), uuid4(), "device", payload)
+    assert isinstance(result, BrowserPageOverview) and "BrowserSkill Extension" in result.text
+    assert "password" not in result.text
+    assert all(call.args[1] == "sid" for call in observe.await_args_list)
+    send.assert_awaited_once()
+    assert send.await_args.args[1:] == ("session", "stop")
+    assert await settle(AsyncMock(), "sid", target, initial_query=True) == (state, RELEASE)
+
+
+async def test_login_return_to_original_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """仅在原标签完成登录后才能从同源首页返回指定只读页。"""
+    state = {"tab_id": "t", "state": {"url": URL, "title": "Report"}}
+    login = (state, '@e1 textbox "密码"')
+    home = ({**state, "state": {"url": "https://orders.test/"}}, 'heading "首页"')
+    other = ({**home[0], "tab_id": "other"}, home[1])
+    observe = AsyncMock(side_effect=[login, login, other, home])
+    send = AsyncMock(return_value=({"final_url": URL}, ""))
+    monkeypatch.setattr(tasks, "connect", MagicMock())
+    monkeypatch.setattr(tasks, "observe", observe)
+    monkeypatch.setattr(tasks, "invoke", send)
+    monkeypatch.setattr(tasks, "settle", AsyncMock(return_value=(state, RELEASE)))
+    monkeypatch.setattr("app.services.browserskill_page.discover", AsyncMock(return_value=[]))
+    payload = {"operation": "overview", "url": URL, "bsk_session": "sid"}
+    task_id = uuid4()
+    for reason in ("密码", "密码", "标签"):
+        with pytest.raises(ApplicationError, match=reason):
+            await tasks.perform(MagicMock(), task_id, "device", payload)
+        payload["blocker"] = "login_required"
+        send.assert_not_awaited()
+    result = await tasks.perform(MagicMock(), task_id, "device", payload)
+    assert result.url == URL
+    navigate, stop = send.await_args_list
+    assert navigate.args[1:] == ("page", "navigate") and navigate.kwargs == {"session": "sid", "url": URL}
+    assert stop.args[1:] == ("session", "stop")
 
 
 def test_controls_preserve_identity_and_options() -> None:
@@ -42,6 +121,35 @@ def test_controls_preserve_identity_and_options() -> None:
     assert confirmation(controls('@e1 button "查询 · 修改"')[0])
     with pytest.raises(ApplicationError, match="跨站"):
         verify_page("https://wrong.test", URL)
+
+
+async def test_only_overview_accepts_stable_body_with_loading_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """附件区占位仅允许返回截断的正文概览，整页加载或表格读取仍须等待。"""
+    text = """@vom 1
+    main
+      heading "版本更新"
+      StaticText "新增扩展图标"
+      group
+        @e75 button "文件 4"
+        StaticText "Loading"
+"""
+    state = {"state": {"url": URL, "title": "Release"}}
+    observe = AsyncMock(return_value=(state, text))
+    monkeypatch.setattr("app.services.browserskill_page.observe", observe)
+    monkeypatch.setattr("app.services.browserskill_page.discover", AsyncMock(return_value=[]))
+    monkeypatch.setattr("app.services.browserskill_page.SETTLE_SECONDS", 0)
+    client = AsyncMock(spec=ClientSession)
+    assert await settle(client, "sid", URL, overview=True) == (state, text)
+    assert observe.await_count >= 4
+    result = await result_for(client, "sid", {"operation": "overview"}, state, text)
+    assert isinstance(result, BrowserPageOverview) and result.truncated
+    assert "新增扩展图标" in result.text and "Loading" not in result.text
+    with pytest.raises(ApplicationError, match="仍在变化"):
+        await settle(client, "sid", URL)
+    for pending in (text + '    StaticText "Loading"', text.replace('StaticText "新增扩展图标"', "")):
+        observe.return_value = (state, pending)
+        with pytest.raises(ApplicationError, match="仍在变化"):
+            await settle(client, "sid", URL, overview=True)
 
 
 async def test_initial_blank_frames_are_not_ready(monkeypatch: pytest.MonkeyPatch) -> None:

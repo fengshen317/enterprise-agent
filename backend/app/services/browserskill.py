@@ -18,6 +18,7 @@ from app.core.errors import ApplicationError
 ENDPOINT = "/api/browser/bsk/extension"
 CLI_TIMEOUT = 8
 STEP_TIMEOUT = 35
+BORROW_SECONDS = 30
 
 
 def environment(settings: Settings) -> dict[str, str]:
@@ -93,12 +94,13 @@ async def daemon(settings: Settings) -> AsyncIterator[None]:
 
 
 @asynccontextmanager
-async def connect(settings: Settings, workflow: UUID) -> AsyncIterator[ClientSession]:
+async def connect(settings: Settings, workflow: UUID, *, initial: bool = False) -> AsyncIterator[ClientSession]:
     """按工作流固定作用域，否则 stdio 断开会回收尚需续问的标签页。"""
     env = dict(environment(settings), BSK_SCOPE=f"sequence-{workflow.hex}")
     params = StdioServerParameters(command=settings.browserskill_cli, args=["mcp"], env=env)
     try:
-        async with asyncio.timeout(STEP_TIMEOUT), stdio_client(params) as streams, ClientSession(*streams) as session:
+        timeout = STEP_TIMEOUT + (BORROW_SECONDS if initial else 0)
+        async with asyncio.timeout(timeout), stdio_client(params) as streams, ClientSession(*streams) as session:
             await session.initialize()
             yield session
     except ExceptionGroup as errors:
@@ -115,7 +117,19 @@ async def connect(settings: Settings, workflow: UUID) -> AsyncIterator[ClientSes
 
 async def invoke(client: ClientSession, tool: str, action: str, **args: Any) -> tuple[dict[str, Any], str]:
     """分开解析 JSON 回执和可见页面，拒绝透传脚本、文件以及调试动作。"""
-    if (tool, action) == ("interact", "press"):
+    if tool == "tabs":
+        # 只向服务端匹配器开放三个固定命令，禁止关闭、切换和覆盖扩展的确认设置。
+        valid = (
+            (action == "list" and set(args) == {"session", "scope"} and args["scope"] == "user")
+            or (type(args.get("tab_id")) is int and (
+                (action == "borrow" and set(args) == {"session", "tab_id", "confirmation_timeout_ms"}
+                 and args["confirmation_timeout_ms"] == BORROW_SECONDS * 1000)
+                or (action == "return" and set(args) == {"session", "tab_id"})
+            ))
+        )
+        if not valid or not args.get("session"):
+            raise ApplicationError("BSK_FORBIDDEN", "未授权的标签页操作。", 403)
+    elif (tool, action) == ("interact", "press"):
         params = args.get("params", {})
         if params.get("key") != "Enter" or set(params) != {"key", "ref"} or not params["ref"].startswith("@e"):
             raise ApplicationError("BSK_FORBIDDEN", "仅允许在经过验证的分页输入框确认页码。", 403)

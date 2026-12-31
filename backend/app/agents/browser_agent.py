@@ -29,6 +29,7 @@ from app.services.browser_metrics import PageSet
 from app.services.browser_read import READ_TTL, BrowserReadService, _digest, _now
 from app.services.browser_tasks import BrowserTaskService
 from app.services.browserskill_page import DATE_FIELDS
+from app.services.browserskill_tabs import release_borrowed
 from app.services.browserskill_tasks import device_for, perform
 from app.services.chat_agent import ChatAgentExecutor
 
@@ -60,6 +61,7 @@ class BrowserAgent:
     focus: str = ""
     pager: dict[str, Any] = field(default_factory=dict)
     selections: dict[str, str] | None = None
+    _active_task: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
 
     async def _binding(self, db: AsyncSession, data: dict[str, Any]) -> str:
         """在每步派发前及结果保存前核对未取消的 Run、设备、空间和授权页。"""
@@ -159,6 +161,7 @@ class BrowserAgent:
     ) -> tuple[UUID, dict[str, Any], BrowserWorkflowState | None]:
         """网络等待期间不占用事务，执行失败保留原因与最后一条可验证结果。"""
         identifier, binding, data = await self._claim(previous, action)
+        self._active_task = data
         result = None
         try:
             if action is None and (target := menu_target(self.query.goal)):
@@ -172,9 +175,12 @@ class BrowserAgent:
                         dispatched=False, message="", blocker=None)
             result = view
         except ApplicationError as error:
-            login = error.code == "BSK_LOGIN" and action is None
-            data.update(status="waiting_device" if login else "cancelled",
-                        blocker="login_required" if login else "page_unavailable",
+            pending = error.code in {"BSK_LOGIN", "BSK_CHOOSE_TAB"} and action is None
+            if pending and data.get("menu_steps") == []:
+                # 入口等待用户选择或登录时，卡片先恢复首页控件，交回普通多步任务续接。
+                data.pop("agent_phase", None)
+            data.update(status="waiting_device" if pending else "cancelled",
+                        blocker="login_required" if error.code == "BSK_LOGIN" and pending else "page_unavailable",
                         dispatched=bool(data.get("bsk_sent")), message=error.message)
         async with self.executor.factory.begin() as db:
             record = await self.service._get(db, self.scope, identifier, lock=True)
@@ -190,6 +196,19 @@ class BrowserAgent:
         return identifier, data, result
 
     async def run(self, task: BrowserTaskClarification) -> str | BrowserTaskClarification:
+        """跨页共用一次借用，在终态、取消或模型异常时归还；登录卡仍需使用原会话。"""
+        waiting = False
+        try:
+            result = await self._read(task)
+            waiting = isinstance(result, BrowserTaskClarification)
+            return result
+        finally:
+            if not waiting and self._active_task.get("tab_status") == "borrowed":
+                await release_borrowed(
+                    self.service.browser.settings, UUID(self._active_task["workflow_id"]), self._active_task,
+                )
+
+    async def _read(self, task: BrowserTaskClarification) -> str | BrowserTaskClarification:
         """每一步只允许一个实际动作，达到目标、发生异常或无进展即终止。"""
         previous = task.browser_task_id
         action: BrowserPageAction | None = None
@@ -197,7 +216,7 @@ class BrowserAgent:
         for _ in range(self.query.limit + SETUP_STEPS):
             previous, data, state = await self._step(previous, action)
             if state is None:
-                if data["blocker"] == "login_required":
+                if data["status"] == "waiting_device":
                     return task.model_copy(update={"question": data["message"]})
                 reason = data["message"]
                 break

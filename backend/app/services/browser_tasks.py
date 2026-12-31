@@ -267,6 +267,9 @@ class BrowserTaskService:
                         carry.update(routing(bound, arguments.action, True))
                         for key in ("bsk_session", "bsk_tab", "bsk_context"):
                             carry[key] = previous.payload[key]
+                        if previous.payload.get("bsk_borrowed"):
+                            carry.update(bsk_borrowed=previous.payload["bsk_borrowed"],
+                                         tab_status=previous.payload["tab_status"])
                         if arguments.action and arguments.action.kind == "click" and not re.search(
                             r"下一页|上一页|\b(next|previous)\b", arguments.action.label, re.I
                         ):
@@ -376,7 +379,9 @@ class BrowserTaskService:
                 raise ApplicationError("BROWSER_TARGET_REQUIRED", "请先提供需要在云端打开的网址", 422)
             payload = dict(record.payload)
             if mode == "cloud":
-                for key in ("browserskill", "bsk_device", "confirm_action"):
+                for key in (
+                    "browserskill", "bsk_device", "confirm_action", "bsk_candidates", "tab_choices", "bsk_choice",
+                ):
                     payload.pop(key, None)
             elif (self.browser.settings.browserskill_enabled and view.url and view.operation != "fill_preview"
                   and view.mode != "local" and (device := await device_for(db, scope))):

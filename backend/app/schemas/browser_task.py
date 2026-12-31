@@ -183,6 +183,8 @@ class BrowserTaskView(BaseModel):
     message: str = ""
     blocker: BrowserTaskBlocker | None = None
     browserskill: bool = False
+    tab_choices: dict[str, str] = Field(default_factory=dict)
+    tab_status: Literal["borrowed", "returned", "fallback", "unconfirmed"] | None = None
     confirm_action: str = ""
     dispatched: bool = False
 

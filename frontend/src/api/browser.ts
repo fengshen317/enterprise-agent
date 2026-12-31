@@ -2,6 +2,8 @@ import { ApiError, requestJpeg, requestJson } from './client'
 
 const path = '/api/browser'
 const cloudRequestTimeoutMs = 45_000
+// 首次借用还需等待浏览器中的原生确认，留出服务端归还和落库时间。
+const browserSkillTimeoutMs = 75_000
 
 export interface BrowserCapabilities {
   local_enabled: boolean
@@ -57,6 +59,8 @@ export interface BrowserWorkflowState {
 
 export interface BrowserTask extends BrowserCapabilities {
   browserskill?: boolean
+  tab_choices?: Record<string, string>
+  tab_status?: 'borrowed' | 'returned' | 'fallback' | 'unconfirmed' | null
   confirm_action?: string
   dispatched?: boolean
   id: string
@@ -166,10 +170,16 @@ function parseTask(value: unknown, id: string): BrowserTask {
     || typeof value.local_enabled !== 'boolean' || typeof value.cloud_enabled !== 'boolean') return invalid()
   const parse = { overview: parseOverview, read: parseTablePreview, fill_preview: parseFillPreview, workflow: parseWorkflow }
   const result = value.result == null ? null : parse[value.operation](value.result)
+  const choices = value.tab_choices ?? {}
+  const status = value.tab_status
+  if (!record(choices) || !strings(Object.values(choices))
+    || !(status == null || status === 'borrowed' || status === 'returned'
+      || status === 'fallback' || status === 'unconfirmed')) return invalid()
   return {
     id, url: value.url, operation: value.operation, mode: value.mode, status: value.status,
     ...(value.browserskill === true ? {
       browserskill: true, confirm_action: String(value.confirm_action ?? ''), dispatched: value.dispatched === true,
+      tab_choices: choices as Record<string, string>, tab_status: status,
     } : {}),
     cloud_session_id: value.cloud_session_id, result, local_enabled: value.local_enabled, cloud_enabled: value.cloud_enabled,
     message: value.message, blocker: value.blocker,
@@ -218,9 +228,12 @@ export async function revokeBrowserSkill(id: string): Promise<void> {
   await requestJson(path + '/bsk/devices/' + encodeURIComponent(id), { method: 'DELETE' })
 }
 
-export async function executeBrowserSkill(id: string, confirmed = false): Promise<BrowserTask> {
-  const url = path + '/bsk/tasks/' + encodeURIComponent(id) + (confirmed ? '?confirmed=true' : '')
-  return parseTask(await requestJson(url, { method: 'POST', body: '{}' }, cloudRequestTimeoutMs), id)
+export async function executeBrowserSkill(id: string, confirmed = false, choice?: string): Promise<BrowserTask> {
+  const query = new URLSearchParams()
+  if (confirmed) query.set('confirmed', 'true')
+  if (choice) query.set('tab_choice', choice)
+  const url = path + '/bsk/tasks/' + encodeURIComponent(id) + (query.size ? '?' + query.toString() : '')
+  return parseTask(await requestJson(url, { method: 'POST', body: '{}' }, browserSkillTimeoutMs), id)
 }
 
 export async function listBrowserDevices(): Promise<BrowserDevice[]> {

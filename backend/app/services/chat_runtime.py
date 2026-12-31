@@ -31,6 +31,8 @@ from app.schemas.knowledge import KnowledgeSearchArgs
 from app.schemas.system_log import Outcome
 from app.services import chat_memory
 from app.services.agent_assembler import AgentAssembler
+from app.services.browser_read import BrowserReadService
+from app.services.browserskill_tasks import finish_workflow
 from app.services.chat_agent import ChatAgentExecutor
 from app.services.chat_attachments import PreparedAttachment
 from app.services.chat_store import ACTIVE, ChatStore
@@ -530,6 +532,7 @@ class ChatRuntime:
         content = ""
         clarification: ClarificationRequest | None = None
         claimed = False
+        browser_workflow = False
         status, code, error = "completed", None, None
         started = monotonic()
         channel = {"channel": "wechat"} if request_id.startswith("wechat-") else {}
@@ -541,13 +544,14 @@ class ChatRuntime:
 
         async def generate() -> None:
             """生成正文时共享累计内容，取消仍可保留已接收片段。"""
-            nonlocal content, claimed, clarification
+            nonlocal content, claimed, clarification, browser_workflow
             if not await self.store.run_authorized(run_id):
                 raise ApplicationError("ACCESS_REVOKED", "资源权限已失效，生成已停止", 403)
             state = await self.store.begin_run(run_id)
             if state is None:
                 return
             claimed = True
+            browser_workflow = state.browser_workflow_active
             if state.work_report_ready and (report := await self.store.completed_work_report(run_id)):
                 content = f"已恢复已生成的《{report.title}》，可在下方查看报表和数据来源。"
                 return
@@ -743,6 +747,12 @@ class ChatRuntime:
             status, code, error = "failed", "PROCESS_RESTARTED", "服务重启中断了本步骤，可以从已完成的步骤继续"
         if not claimed and status == "completed":
             return
+        if browser_workflow and (status != "completed" or clarification is None):
+            # 仍要用户确认下一步时保留标签。释放连接失败不能覆盖已经生成的答案。
+            try:
+                await finish_workflow(BrowserReadService(self.database.session_factory, self.settings), run_id)
+            except (SQLAlchemyError, ApplicationError, ValueError, KeyError):
+                logger.warning("browser_release_failed", extra={"run_id": str(run_id)})
         # 终态提交期间保留已确认正文，避免前端先回到旧快照再显示结果。
         publish_preview("")
         try:

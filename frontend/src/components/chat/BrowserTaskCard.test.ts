@@ -80,6 +80,51 @@ it('BrowserSkill 读取只派发一次，完成后接续原问题', async () => 
   wrapper.unmount()
 })
 
+it('BrowserSkill 多个同址标签先选择，借用完成后显示归还回执', async () => {
+  const target: BrowserTask = {
+    ...waiting, browserskill: true, message: '请选择', tab_choices: { one: '页面一', two: '页面二' },
+  }
+  vi.mocked(getBrowserTask).mockResolvedValue(target)
+  vi.mocked(executeBrowserSkill).mockResolvedValue({
+    ...waiting, browserskill: true, status: 'completed', tab_status: 'returned',
+  })
+  const wrapper = mountCard()
+  await flushPromises()
+  expect(executeBrowserSkill).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('请选择标签页')
+  await wrapper.findAll('button').find(b => b.text() === '借用 页面二')!.trigger('click')
+  await flushPromises()
+  expect(executeBrowserSkill).toHaveBeenCalledExactlyOnceWith(taskId, true, 'two')
+  expect(wrapper.text()).toContain('已归还借用的标签页')
+  expect(wrapper.emitted('answer')).toHaveLength(1)
+  wrapper.unmount()
+})
+
+it('BrowserSkill 复查登录时禁用按钮，仍需登录时给出原因，成功只续答一次', async () => {
+  const target: BrowserTask = { ...waiting, browserskill: true, blocker: 'login_required', message: '请登录' }
+  vi.mocked(getBrowserTask).mockResolvedValue(target)
+  let finish!: (value: BrowserTask) => void
+  vi.mocked(executeBrowserSkill).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce({ ...waiting, browserskill: true, status: 'completed' })
+  const wrapper = mountCard()
+  await flushPromises()
+  const button = wrapper.findAll('button').find(b => b.text() === '已登录，继续')!
+  await button.trigger('click')
+  expect(button.text()).toContain('正在检测登录状态')
+  expect(button.attributes('disabled')).toBeDefined()
+  expect(wrapper.text()).not.toContain('等待你登录')
+  finish({ ...target, message: '检测到密码输入框，请在原任务窗口完成登录。' })
+  await flushPromises()
+  expect(wrapper.text()).toContain('复查后仍需登录')
+  expect(wrapper.text()).toContain('密码输入框')
+  expect(wrapper.emitted('answer')).toBeUndefined()
+  await button.trigger('click')
+  await flushPromises()
+  expect(executeBrowserSkill).toHaveBeenCalledTimes(2)
+  expect(wrapper.emitted('answer')).toHaveLength(1)
+  wrapper.unmount()
+})
+
 it('BrowserSkill 涉及页面写入时等用户确认且不通过旧扩展重放', async () => {
   const target = { ...waiting, browserskill: true, confirm_action: '填写物料编码 M123' }
   vi.mocked(getBrowserTask).mockResolvedValue(target)

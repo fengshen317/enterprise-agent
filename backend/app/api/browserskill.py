@@ -35,9 +35,10 @@ router = APIRouter(prefix="/api/browser/bsk", tags=["BrowserSkill"])
 @router.post("/tasks/{task_id}")
 async def execute_task(
     task_id: UUID, request: Request, response: Response, scope: ScopeDependency, confirmed: bool = False,
+    tab_choice: UUID | None = None,
 ) -> BrowserTaskView:
     """仅让已经登录的任务持有人执行卡片展示的固定步骤。"""
-    return await execute(service(request, response), scope, task_id, confirmed)
+    return await execute(service(request, response), scope, task_id, confirmed, tab_choice.hex if tab_choice else None)
 
 
 class Exchange(BaseModel):

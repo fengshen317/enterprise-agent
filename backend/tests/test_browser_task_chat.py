@@ -401,6 +401,83 @@ async def test_single_message_browser_query(
 
 
 @pytest.mark.integration
+async def test_manual_workflow_returns_borrow_once(
+    workflow_chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """问答续接只读取服务端保存的步骤，归还回执持久化后不会重复派发。"""
+    from app.models.conversation import Run
+    from app.services import browserskill_tasks as tasks
+
+    app, client, _ = workflow_chat
+    await pair_browser_agent(app)
+    conversation = await new_conversation(client)
+    run = await submit(client, conversation, "https://example.test/orders")
+    run_id = UUID(run["run"]["id"])
+    card = (await settled(client, str(run_id)))["clarification"]
+    identifier = UUID(card["browser_task_id"])
+    browser = app.state.browser_read_service
+    async with browser.factory.begin() as db:
+        row = await db.get_one(BrowserRecord, identifier)
+        row.payload = {
+            **row.payload, "operation": "workflow", "status": "completed", "workflow_id": str(identifier),
+            "bsk_borrowed": 7, "bsk_session": "s", "tab_status": "borrowed",
+        }
+        saved = await db.get_one(Run, run_id)
+        saved.clarification_context = {"browser_workflow_id": str(identifier)}
+
+    async def release(settings: object, workflow: UUID, payload: dict[str, Any]) -> None:
+        """只替代外部浏览器回执，授权范围和状态仍使用测试数据库。"""
+        assert workflow == identifier and payload["bsk_borrowed"] == 7
+        payload["tab_status"] = "returned"
+
+    send = AsyncMock(side_effect=release)
+    monkeypatch.setattr(tasks, "release_borrowed", send)
+    await tasks.finish_workflow(browser, run_id)
+    await tasks.finish_workflow(browser, run_id)
+    send.assert_awaited_once()
+    assert (await client.get(f"/api/browser/tasks/{identifier}")).json()["tab_status"] == "returned"
+
+
+@pytest.mark.integration
+async def test_skill_login_retry_claim(
+    workflow_chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """复查期间刷新应看见执行中，动作已经派发但回执不明时不再提供登录重试。"""
+    app, client, _ = workflow_chat
+    await pair_browser_agent(app)
+    conversation = await new_conversation(client)
+    run = await submit(client, conversation, "https://example.test/orders")
+    card = (await settled(client, run["run"]["id"]))["clarification"]
+    identifier = card["browser_task_id"]
+    path = f"/api/browser/tasks/{identifier}"
+    await client.post(path + "/mode", json={"mode": "local"})
+    endpoint = f"/api/browser/bsk/tasks/{identifier}"
+    attempts = 0
+
+    async def perform(browser: BrowserReadService, task_id: UUID, binding: str, data: dict[str, Any]) -> None:
+        """模拟执行中刷新和重复点击，不接触外部设备。"""
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            data.update(bsk_session="s", bsk_tab=7)
+            raise ApplicationError("BSK_LOGIN", "请登录", 409)
+        assert attempts == 2 and data["bsk_session"] == "s" and data["bsk_tab"] == 7
+        assert data["blocker"] == "login_required"
+        refreshed = (await client.get(path)).json()
+        assert refreshed["dispatched"] and refreshed["blocker"] is None
+        assert (await client.post(endpoint)).json()["dispatched"]
+        data["bsk_sent"] = True
+        raise ApplicationError("BSK_LOGIN", "页面已跳转到登录页", 409)
+
+    monkeypatch.setattr("app.services.browserskill_tasks.perform", perform)
+    first = (await client.post(endpoint)).json()
+    assert first["blocker"] == "login_required" and not first["dispatched"]
+    second = (await client.post(endpoint + "?confirmed=true")).json()
+    assert second["blocker"] == "page_unavailable" and second["dispatched"]
+    assert (await client.post(endpoint)).json() == second and attempts == 2
+
+
+@pytest.mark.integration
 async def test_skill_routes_only_new_local_tasks(
     workflow_chat: tuple[FastAPI, httpx.AsyncClient, ControlledProvider], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

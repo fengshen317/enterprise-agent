@@ -56,8 +56,23 @@ const sessionId = computed(() => canOperate.value && task.value?.status === 'wai
   ? task.value.cloud_session_id : null)
 const cloudLoginTaskId = computed(() => sessionId.value && task.value?.blocker === 'login_required'
   ? task.value.id : null)
-const visibleStatus = computed(() => task.value?.blocker === 'login_required'
-  ? '等待你登录' : task.value ? statusLabels[task.value.status] : busy.value ? '加载中…' : '待确认')
+const skillLoginChecking = computed(() => busy.value === 'retry-local'
+  && task.value?.browserskill && task.value.blocker === 'login_required')
+const skillLoginRetried = ref(false)
+const tabChoices = computed(() => Object.entries(task.value?.tab_choices ?? {}))
+const tabHints = {
+  borrowed: '本步使用已打开的标签页。',
+  returned: '已归还借用的标签页。',
+  fallback: '原窗口不可用，标签页已归还到其他窗口。',
+  unconfirmed: '未能确认标签页是否归还，请在浏览器中核对。',
+}
+const visibleStatus = computed(() => {
+  if (skillLoginChecking.value) return '正在检测登录状态…'
+  if (task.value?.browserskill && busy.value === 'retry-local') return '正在执行…'
+  if (tabChoices.value.length && !task.value?.dispatched) return '请选择标签页'
+  if (task.value?.blocker === 'login_required') return skillLoginRetried.value ? '复查后仍需登录' : '等待你登录'
+  return task.value ? statusLabels[task.value.status] : busy.value ? '加载中…' : '待确认'
+})
 const canChooseMode = computed(() => task.value?.status === 'choose_mode' || task.value?.status === 'waiting_device'
   || (task.value?.status === 'waiting_cloud' && !task.value.cloud_session_id))
 const operationTitles: Record<BrowserTask['operation'], string> = {
@@ -204,16 +219,19 @@ watch(() => canOperate.value && !busy.value && task.value?.status === 'completed
 const skillTask = computed(() => canOperate.value && task.value?.browserskill
   && task.value.status === 'waiting_device' && task.value.id === props.taskId ? task.value : null)
 
-async function runBrowserSkill(confirmed = false): Promise<void> {
+async function runBrowserSkill(confirmed = false, choice?: string): Promise<void> {
   const target = skillTask.value
-  if (!target || target.dispatched || !current()) return
-  await update('retry-local', () => executeBrowserSkill(target.id, confirmed))
+  if (!target || target.dispatched || busy.value || !current()) return
+  skillLoginRetried.value = false
+  const ok = await update('retry-local', () => choice
+    ? executeBrowserSkill(target.id, confirmed, choice) : executeBrowserSkill(target.id, confirmed))
+  skillLoginRetried.value = ok && target.blocker === 'login_required' && skillTask.value?.blocker === 'login_required'
 }
 
 watch(() => skillTask.value?.id, (id, _, onCleanup) => {
   if (!id) return
   const target = skillTask.value
-  if (target && !target.confirm_action && !target.message) void runBrowserSkill()
+  if (target && !target.confirm_action && !target.message && !tabChoices.value.length) void runBrowserSkill()
   const timer = window.setInterval(() => {
     if (skillTask.value?.dispatched && !skillTask.value.blocker) void update('poll', () => getBrowserTask(id))
   }, pollIntervalMs)
@@ -333,6 +351,13 @@ onBeforeUnmount(() => { alive = false })
       </span>
     </header>
     <p
+      v-if="task?.browserskill && task.tab_status"
+      class="browser-task__hint"
+      role="status"
+    >
+      {{ tabHints[task.tab_status] }}
+    </p>
+    <p
       v-if="error"
       class="browser-task__error"
       role="alert"
@@ -395,7 +420,9 @@ onBeforeUnmount(() => { alive = false })
           class="browser-task__hint"
           role="status"
         >
-          BrowserSkill · {{ task.message || task.confirm_action || '正在读取本机浏览器…' }}
+          BrowserSkill · {{ skillLoginChecking ? '正在检查原任务窗口，页面可读取后会自动继续。'
+            : busy === 'retry-local' ? '优先使用已打开的页面。如浏览器提示借用，请在浏览器中确认。'
+              : task.message || task.confirm_action || '正在读取本机浏览器…' }}
         </p>
         <p
           v-if="task.confirm_action && task.message"
@@ -404,13 +431,25 @@ onBeforeUnmount(() => { alive = false })
           {{ task.confirm_action }}
         </p>
         <div class="browser-task__actions">
+          <template v-if="!task.dispatched && tabChoices.length">
+            <button
+              v-for="[choice, label] in tabChoices"
+              :key="choice"
+              type="button"
+              :disabled="disabled || !!busy"
+              @click="runBrowserSkill(true, choice)"
+            >
+              借用 {{ label }}
+            </button>
+          </template>
           <button
-            v-if="!task.dispatched && (task.confirm_action || task.message || error)"
+            v-else-if="!task.dispatched && (task.confirm_action || task.message || error)"
             type="button"
             :disabled="disabled || !!busy"
             @click="runBrowserSkill(true)"
           >
-            {{ task.confirm_action ? '确认执行此步' : task.blocker === 'login_required' ? '已登录，继续' : '重新读取' }}
+            {{ skillLoginChecking ? '正在检测登录状态…'
+              : task.confirm_action ? '确认执行此步' : task.blocker === 'login_required' ? '已登录，继续' : '重新读取' }}
           </button>
           <RouterLink :to="{ path: '/capabilities', query: { tab: 'connectors', connector: 'browser' } }">
             管理配对设备

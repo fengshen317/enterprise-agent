@@ -27,10 +27,12 @@ from app.services.browserskill_page import (
     _PRIVATE,
     EARLY_POLLS,
     observe,
+    require_readable_page,
     result_for,
     settle,
     verify_page,
 )
+from app.services.browserskill_tabs import open_target
 from app.services.chat_agent import ChatAgentExecutor
 
 if TYPE_CHECKING:
@@ -208,10 +210,7 @@ def check_menu(state: dict[str, Any], text: str, tab: str) -> None:
     """登录或标签切换后不能继续导航。"""
     if state["tab_id"] != tab:
         raise ApplicationError("BSK_STALE", "菜单探索期间标签页已切换。", 409)
-    if re.search("password|密码|扫码登录|请先登录", text, re.I) or re.search(
-        r"/(?:login|signin|sign-in)(?:[/?#]|$)", state["state"]["url"], re.I
-    ):
-        raise ApplicationError("BSK_LOGIN", "请在 BrowserSkill 任务窗口完成登录后继续。", 409)
+    require_readable_page(state["state"]["url"], text)
 
 
 async def navigate(
@@ -226,18 +225,15 @@ async def navigate(
         plan = MenuPlan(target, await recall(db, agent.scope, key, target))
     trace: list[str] = []
     data["menu_steps"] = trace
-    async with connect(settings, workflow) as client:
-        started, _ = await invoke(client, "session", "start", browser=binding, focus=False)
-        if started["browser_instance_id"] != binding:
-            raise ApplicationError("BSK_SCOPE", "配对设备已变化。", 409)
-        sid = data["bsk_session"] = started["session_id"]
-        nav, _ = await invoke(client, "page", "navigate", session=sid, url=home)
-        verify_page(nav["final_url"], home)
+    async with connect(settings, workflow, initial=True) as client:
+        sid = await open_target(client, binding, data, home)
         previous: dict[str, str] = {}
         for delay in EARLY_POLLS + (POLL_SECONDS,) * HOME_POLLS:
             await asyncio.sleep(delay)
             state, text = await observe(client, sid, home)
-            check_menu(state, text, state["tab_id"])
+            check_menu(state, text, data.setdefault("bsk_tab", state["tab_id"]))
+            if data.get("bsk_borrowed") and _tab_key(state["state"]["url"]) != _tab_key(home):
+                raise ApplicationError("BSK_STALE", "借用期间首页已变化，未操作其他页面。", 409)
             current = menu_items(text)
             if current and current == previous and not _BUSY.search(text):
                 break

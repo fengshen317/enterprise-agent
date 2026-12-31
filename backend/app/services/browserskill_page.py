@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from mcp import ClientSession
 
@@ -24,6 +25,12 @@ from app.schemas.browser_task import (
 from app.services.browserskill import invoke
 
 _NODE = re.compile(r'^\s*(@e\d+) (\w+) "((?:[^"\\]|\\.)*)"(.*)$')
+_LOGIN_ROUTE = re.compile(r"(?:^|/)(?:log-?in|sign-?in)(?:\.(?:html?|aspx?|php))?/?$", re.I)
+_LOGIN_CONTROL = re.compile(
+    r'^\s*(?:@e\d+ )?(textbox|password|button|dialog|alertdialog|form)(?: "((?:[^"\\]|\\.)*)")?(?= |$)(.*)$'
+)
+_LOGIN_LABEL = re.compile(r"(?:请先|扫码|立即|账号|密码|用户)?登\s*录|sign\s*in|log\s*in", re.I)
+_IDENTITY = re.compile(r"账号|帐号|用户名|手机号|验证码|user\s*name|e-?mail|phone|one.time code", re.I)
 _OPTION = re.compile(r'(?:^| \| )(?:(\S+?)=)?"((?:[^"\\]|\\.)*)"\*?')
 _PRIVATE = re.compile(r"密码|验证码|令牌|口令|登录|银行卡|身份证|密钥|password|otp|token|secret", re.I)
 _BLOCKED = re.compile(r"删除|清空|审批|提交|支付|保存|发布|发送|转账|下单|delete|submit|save|pay|send", re.I)
@@ -31,6 +38,9 @@ _QUERY = re.compile(r"^(查询|筛选|搜索|展开|收起|下一页|上一页|n
 _INPUT = {"textbox", "searchbox", "spinbutton", "date", "datetime", "time"}
 _CLICK = {"button", "tab", "menuitem", "radio", "option", "treeitem", "combobox", "link"}
 _BUSY = re.compile(r'加载中|正在查询|请稍候|loading\b|\[busy\]', re.I)
+_LOADING_GROUP = re.compile(
+    r'^( *)group *\n\1  @e\d+ button "[^"\n]+" *\n\1  StaticText "(?:Loading|加载中)[.…]*" *$', re.M | re.I,
+)
 DATE_FIELDS = {"请选择日期", "选择日期", "日期", "查询日期", "报表日期", "统计日期", "业务日期", "日期选择"}
 SEARCH_ACTIONS = {"查询", "搜索", "search", "筛选", "filter"}
 _WINDOW_FIELDS = {"开始时间", "结束时间", "开始日期", "结束日期"}
@@ -224,6 +234,46 @@ def verify_page(url: str, target: str) -> None:
         raise ApplicationError("BSK_NAVIGATION", "页面已跨站，请在本机返回原站点后继续。", 409)
 
 
+def login_reason(url: str, text: str) -> str:
+    """只根据登录路由与可识别的控件暂停，正文、链接上下文和输入值不能证明需要登录。"""
+    parts = urlsplit(url)
+    route = parts.fragment.removeprefix("!").partition("?")[0]
+    if _LOGIN_ROUTE.search(parts.path) or (route.startswith("/") and _LOGIN_ROUTE.search(route)):
+        return "当前仍是登录页"
+
+    identity = login_button = False
+    for line in text.splitlines():
+        match = _LOGIN_CONTROL.fullmatch(line)
+        if not match:
+            continue
+        role, label, info = match.groups()
+        label = (label or "").strip()
+        if role in {"textbox", "password"}:
+            if "[readonly]" in info or "[disabled]" in info:
+                continue
+            # BrowserSkill 0.7.1 可能只提供 textbox 和占位符，不保留 HTML 的 type。
+            metadata = info.partition(" [ctx:")[0].partition(' ="')[0]
+            placeholder = re.search(r' placeholder="([^"]*)"', metadata)
+            field = label + " " + (placeholder[1] if placeholder else "")
+            if (role == "password" or "[password]" in metadata or 'type="password"' in metadata
+                    or re.search(r"密码|口令|\bpassword\b", field, re.I)):
+                return "检测到密码输入框"
+            identity |= bool(_IDENTITY.search(field))
+        elif _LOGIN_LABEL.fullmatch(label):
+            if role != "button":
+                return "检测到登录表单或弹窗"
+            login_button = True
+    if identity and login_button:
+        return "检测到账号输入框和登录按钮"
+    return ""
+
+
+def require_readable_page(url: str, text: str) -> None:
+    """登录阻塞时只回传原因，不回传任何输入内容。"""
+    if reason := login_reason(url, text):
+        raise ApplicationError("BSK_LOGIN", f"{reason}，请在 BrowserSkill 原任务窗口完成登录后继续。", 409)
+
+
 async def observe(client: ClientSession, sid: str, target: str) -> tuple[dict[str, Any], str]:
     """每次操作前重新核对当前文档和任务标签页。"""
     # 单框架页面变动时可能只返回 delta，重新读取整帧，不重放动作。
@@ -289,10 +339,33 @@ def picker_ready(
     return bool(signals["menus"] and signals["menus"] != previous["menus"])
 
 
+def _partial_overview_ready(text: str) -> bool:
+    """只允许独立按钮组保留加载占位，正文区必须已有标题和可读内容。"""
+    body = _LOADING_GROUP.sub("", text)
+    if body == text or _BUSY.search(body):
+        return False
+    main_depth = None
+    heading = False
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        depth = len(line) - len(line.lstrip())
+        if main_depth is None:
+            if line.strip() == "main":
+                main_depth = depth
+        elif depth <= main_depth:
+            break
+        elif line.lstrip().startswith('heading "'):
+            heading = True
+        elif heading and line.lstrip().startswith('StaticText "') and not _PRIVATE.search(line):
+            return True
+    return False
+
+
 async def settle(
     client: ClientSession, sid: str, url: str, before: str = "", *, initial_query: bool = False,
     departed: str = "", expected_page: int | None = None, dropdown: bool = False, selection: str = "",
-    previous_total: int | None = None,
+    previous_total: int | None = None, overview: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """在可核实回执的步骤提前观察，只有同一文档的两次稳定快照才可用于后续动作。"""
     last = ""
@@ -308,7 +381,13 @@ async def settle(
         document = (state.get("tab_id"), state.get("context_id"), current_url)
         consecutive = consecutive + 1 if last == text and document == last_document else 1
         last, last_document = text, document
-        if consecutive >= 2 and text != before and not _BUSY.search(text):
+        if consecutive == 2:
+            require_readable_page(current_url or url, text)
+        if consecutive >= 2 and text != before:
+            if _BUSY.search(text) and not (
+                overview and consecutive >= UNPAGED_READY_FRAMES and _partial_overview_ready(text)
+            ):
+                continue
             if previous_total is not None and attempt < len(early):
                 # 表单或焦点变化不能证明新数据已加载。仅对总数明确变化的非空第一页提前取数。
                 pager = pagination(text)
@@ -320,8 +399,6 @@ async def settle(
                 continue
             # 报表壳可能连续多帧不变。只再次观察，不重新导航或重复点击。
             if initial_query:
-                if re.search(r"(?i)password|密码|扫码登录|请先登录", text):
-                    raise ApplicationError("BSK_LOGIN", "请在 BrowserSkill 任务窗口完成登录后继续。", 409)
                 if departed and current_url == departed:
                     continue
                 # SPA 的查询栏会早于默认数据渲染。分页器未出现时多看两帧，兼容确实没有分页的表格。
@@ -393,6 +470,7 @@ async def result_for(
     title = state["state"]["title"][:240]
     operation = payload["operation"]
     if operation == "overview":
+        text, pending_groups = _LOADING_GROUP.subn("", text)
         lines: list[str] = []
         omit_depth = None
         for line in text.splitlines():
@@ -406,7 +484,9 @@ async def result_for(
         content = "\n".join(lines)
         headers: list[list[str]] = []
         budget = MAX_OVERVIEW_HEADER_TEXT
-        truncated = len(content) > MAX_OVERVIEW_TEXT or bool(state.get("observation", {}).get("truncated"))
+        truncated = bool(
+            pending_groups or len(content) > MAX_OVERVIEW_TEXT or state.get("observation", {}).get("truncated")
+        )
         for item in await discover(client, sid, url):
             columns = item["columns"]
             if len(headers) >= MAX_OVERVIEW_TABLES or len(columns) > MAX_CELLS or any(
